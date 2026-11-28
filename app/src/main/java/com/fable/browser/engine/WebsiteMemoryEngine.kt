@@ -255,6 +255,17 @@ object WebsiteMemoryEngine {
                 .put("items", outArr)
                 .toString()
         }
+        if (op == "clickPlay") {
+            var anyClicked = false
+            var lbl = ""
+            for (o in parsed) {
+                if (o.optBoolean("clicked", false)) {
+                    anyClicked = true
+                    if (lbl.isEmpty()) lbl = o.optString("label")
+                }
+            }
+            return JSONObject().put("ok", true).put("clicked", anyClicked).put("label", lbl).toString()
+        }
         if (op == "liveAudit") {
             var anyOk = false
             var totalHits = 0
@@ -266,6 +277,10 @@ object WebsiteMemoryEngine {
             var storageHits = 0
             var b64Hits = 0
             var idbHits = 0
+            var canvasHits = 0
+            var gameHits = 0
+            var wrapperHits = 0
+            var deepFreezeOk = false
             var canvasTexts = 0
             var physicsCount = 0
             var authVerdict = ""
@@ -303,6 +318,10 @@ object WebsiteMemoryEngine {
                 storageHits += o.optInt("storageHits", 0)
                 b64Hits += o.optInt("b64Hits", 0)
                 idbHits += o.optInt("idbHits", 0)
+                canvasHits += o.optInt("canvasHits", 0)
+                gameHits += o.optInt("gameHits", 0)
+                wrapperHits += o.optInt("wrapperHits", 0)
+                if (o.optBoolean("deepFreezeOk", false)) deepFreezeOk = true
                 canvasTexts += o.optInt("canvasTexts", 0)
                 physicsCount += o.optInt("physicsCount", 0)
                 if (o.optBoolean("authWritable", false)) authWritable = true
@@ -350,6 +369,10 @@ object WebsiteMemoryEngine {
                 .put("storageHits", storageHits)
                 .put("b64Hits", b64Hits)
                 .put("idbHits", idbHits)
+                .put("canvasHits", canvasHits)
+                .put("gameHits", gameHits)
+                .put("wrapperHits", wrapperHits)
+                .put("deepFreezeOk", deepFreezeOk)
                 .put("canvasTexts", canvasTexts)
                 .put("physicsCount", physicsCount)
                 .put("authVerdict", authVerdict)
@@ -506,7 +529,7 @@ object WebsiteMemoryEngine {
 
     fun buildBootstrapScriptInternal(channelId: String = CHANNEL_ID): String {
         val chJson = JSONObject.quote(channelId)
-                val sb = StringBuilder(220_000)
+                val sb = StringBuilder(260_000)
         sb.append(JS_PART_1.replace("__CH_ARG__", chJson))
         sb.append("\n").append(JS_PART_2)
         sb.append("\n").append(JS_PART_3)
@@ -518,6 +541,7 @@ object WebsiteMemoryEngine {
         sb.append("\n").append(JS_PART_9)
         sb.append("\n").append(JS_PART_10)
         sb.append("\n").append(JS_PART_11)
+        sb.append("\n").append(JS_PART_12)
         return sb.toString()
     }
 
@@ -1003,50 +1027,162 @@ return outSub;
 } catch (_) {}
 var canvasHudNums = [];
 var canvasHudSet = new Set();
-function recordCanvasText(rawTxt) {
+var canvasHudEntries = new Map();
+function parseDisplayNumbers(rawTxt) {
+var outN = [];
+if (typeof rawTxt !== "string" || !rawTxt || rawTxt.length > 96) return outN;
+var reNum = /-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?(?:[kKmMbBtT](?![a-zA-Z]))?/g;
+var ms = rawTxt.match(reNum);
+if (!ms) return outN;
+for (var i = 0; i < ms.length && outN.length < 4; i++) {
+var tok = ms[i].replace(/,/g, "");
+var mult = 1;
+var lastCh = tok.charAt(tok.length - 1).toLowerCase();
+if (lastCh === "k") { mult = 1e3; tok = tok.slice(0, -1); }
+else if (lastCh === "m") { mult = 1e6; tok = tok.slice(0, -1); }
+else if (lastCh === "b") { mult = 1e9; tok = tok.slice(0, -1); }
+else if (lastCh === "t") { mult = 1e12; tok = tok.slice(0, -1); }
+var n = Number(tok) * mult;
+if (Number.isFinite(n) && Math.abs(n) <= 1e15) outN.push(n);
+}
+return outN;
+}
+function recordCanvasText(rawTxt, xPos, yPos, isOffscreen) {
 try {
-if (typeof rawTxt !== "string" || !rawTxt || rawTxt.length > 64) return;
-var ms = rawTxt.match(/-?\d+(?:[.,]\d+)?/g);
-if (!ms) return;
-for (var ci = 0; ci < ms.length && ci < 4; ci++) {
-var cleaned = ms[ci].replace(/,/g, "");
-var n = Number(cleaned);
-if (!Number.isFinite(n) || n === 0 || Math.abs(n) > 1e12) continue;
+if (typeof rawTxt !== "string" || !rawTxt || rawTxt.length > 96) return;
+var nums = parseDisplayNumbers(rawTxt);
+if (!nums.length) return;
+var rx = Number.isFinite(Number(xPos)) ? Math.round(Number(xPos) / 4) * 4 : 0;
+var ry = Number.isFinite(Number(yPos)) ? Math.round(Number(yPos) / 4) * 4 : 0;
+var nowT = origDateNow();
+for (var ci = 0; ci < nums.length; ci++) {
+var n = nums[ci];
 var key = String(n);
-if (!canvasHudSet.has(key)) {
-if (canvasHudNums.length >= 64) { var rm = canvasHudNums.shift(); canvasHudSet.delete(rm); }
+if (n !== 0 && !canvasHudSet.has(key)) {
+if (canvasHudNums.length >= 96) { var rm = canvasHudNums.shift(); canvasHudSet.delete(rm); }
 canvasHudNums.push(key);
 canvasHudSet.add(key);
 }
+var slotKey = (isOffscreen ? "off@" : "c2d@") + rx + "," + ry + "#" + ci;
+var prevE = canvasHudEntries.get(slotKey);
+if (prevE) {
+if (prevE.num !== n) { prevE.prevNum = prevE.num; prevE.num = n; prevE.updates++; }
+prevE.text = rawTxt.slice(0, 40);
+prevE.ts = nowT;
+} else {
+if (canvasHudEntries.size >= 160) {
+var oldestK = canvasHudEntries.keys().next().value;
+if (oldestK !== undefined) canvasHudEntries.delete(oldestK);
+}
+canvasHudEntries.set(slotKey, { slotKey: slotKey, num: n, prevNum: n, text: rawTxt.slice(0, 40), x: rx, y: ry, ts: nowT, updates: 1, isOffscreen: !!isOffscreen });
+}
 }
 } catch (_) {}
 }
+function hookCanvasProto(protoObj, isOffscreen) {
+if (!protoObj) return;
+if (typeof protoObj.fillText === "function") {
+var origFT = protoObj.fillText;
+protoObj.fillText = mask(function fillText(text, x, y) {
+recordCanvasText(String(text), x, y, isOffscreen);
+return origFT.apply(this, arguments);
+}, origFT, "fillText");
+}
+if (typeof protoObj.strokeText === "function") {
+var origST = protoObj.strokeText;
+protoObj.strokeText = mask(function strokeText(text, x, y) {
+recordCanvasText(String(text), x, y, isOffscreen);
+return origST.apply(this, arguments);
+}, origST, "strokeText");
+}
+}
 try {
-if (typeof CanvasRenderingContext2D === "function" && CanvasRenderingContext2D.prototype) {
-if (typeof CanvasRenderingContext2D.prototype.fillText === "function") {
-var origFillText = CanvasRenderingContext2D.prototype.fillText;
-CanvasRenderingContext2D.prototype.fillText = mask(function fillText(text) {
-recordCanvasText(String(text));
-return origFillText.apply(this, arguments);
-}, origFillText, "fillText");
-}
-if (typeof CanvasRenderingContext2D.prototype.strokeText === "function") {
-var origStrokeText = CanvasRenderingContext2D.prototype.strokeText;
-CanvasRenderingContext2D.prototype.strokeText = mask(function strokeText(text) {
-recordCanvasText(String(text));
-return origStrokeText.apply(this, arguments);
-}, origStrokeText, "strokeText");
-}
-}
+if (typeof CanvasRenderingContext2D === "function") hookCanvasProto(CanvasRenderingContext2D.prototype, false);
+if (typeof OffscreenCanvasRenderingContext2D === "function") hookCanvasProto(OffscreenCanvasRenderingContext2D.prototype, true);
 } catch (_) {}
 var idbSaveCache = [];
-function recordIdbValue(storeName, keyVal, valObj) {
+var idbSaveIndex = new Map();
+function recordIdbValue(dbName, storeName, keyVal, valObj) {
 try {
 if (valObj === null || valObj === undefined) return;
-if (typeof valObj === "number" || typeof valObj === "object") {
-if (idbSaveCache.length >= 48) idbSaveCache.shift();
-idbSaveCache.push({ store: String(storeName || "idb"), key: String(keyVal || ""), ref: typeof valObj === "object" ? mkRef(valObj) : null, prim: typeof valObj === "number" ? valObj : null });
+if (typeof valObj !== "number" && typeof valObj !== "object" && typeof valObj !== "string") return;
+var dN = String(dbName || "");
+var sN = String(storeName || "idb");
+var kN = keyVal !== undefined && keyVal !== null ? String(keyVal) : "";
+var mapKey = dN + "|" + sN + "|" + kN;
+var rec = {
+dbName: dN, store: sN, key: kN, rawKey: keyVal,
+ref: (valObj && typeof valObj === "object") ? mkRef(valObj) : null,
+strongObj: (valObj && typeof valObj === "object" && idbSaveCache.length < 48) ? valObj : null,
+prim: typeof valObj === "number" ? valObj : null,
+strVal: typeof valObj === "string" ? valObj.slice(0, 32768) : null
+};
+if (idbSaveIndex.has(mapKey)) {
+var idx0 = idbSaveIndex.get(mapKey);
+if (idx0 >= 0 && idx0 < idbSaveCache.length) { idbSaveCache[idx0] = rec; return; }
 }
+if (idbSaveCache.length >= 96) {
+var dropped = idbSaveCache.shift();
+if (dropped) idbSaveIndex.delete(dropped.dbName + "|" + dropped.store + "|" + dropped.key);
+idbSaveIndex.clear();
+for (var ri = 0; ri < idbSaveCache.length; ri++) {
+idbSaveIndex.set(idbSaveCache[ri].dbName + "|" + idbSaveCache[ri].store + "|" + idbSaveCache[ri].key, ri);
+}
+}
+idbSaveIndex.set(mapKey, idbSaveCache.length);
+idbSaveCache.push(rec);
+} catch (_) {}
+}
+var idbHydratedOnce = false;
+function hydrateExistingIdb() {
+if (idbHydratedOnce) return;
+idbHydratedOnce = true;
+try {
+if (!window.indexedDB || typeof window.indexedDB.databases !== "function") return;
+window.indexedDB.databases().then(function(dbs) {
+if (!Array.isArray(dbs)) return;
+var limDb = Math.min(dbs.length, 6);
+for (var di = 0; di < limDb; di++) {
+(function(dbInfo) {
+if (!dbInfo || !dbInfo.name) return;
+try {
+var req = window.indexedDB.open(dbInfo.name);
+req.onsuccess = function() {
+var db = req.result;
+if (!db || !db.objectStoreNames) return;
+try {
+var names = Array.from(db.objectStoreNames).slice(0, 5);
+if (!names.length) { db.close(); return; }
+var tx = db.transaction(names, "readonly");
+names.forEach(function(sn) {
+try {
+var st = tx.objectStore(sn);
+var kReq = typeof st.getAllKeys === "function" ? st.getAllKeys(null, 24) : null;
+var vReq = typeof st.getAll === "function" ? st.getAll(null, 24) : null;
+if (vReq) {
+vReq.onsuccess = function() {
+var vals = vReq.result || [];
+var keys = (kReq && Array.isArray(kReq.result)) ? kReq.result : [];
+for (var vi = 0; vi < vals.length && vi < 24; vi++) {
+var vv = vals[vi];
+if (vv && typeof vv === "object" && (vv instanceof ArrayBuffer || ArrayBuffer.isView(vv) || (typeof Blob === "function" && vv instanceof Blob))) continue;
+recordIdbValue(dbInfo.name, sn, keys[vi] !== undefined ? keys[vi] : ("#" + vi), vv);
+}
+};
+}
+} catch (_) {}
+});
+tx.oncomplete = function() { try { db.close(); } catch (_) {} };
+tx.onerror = function() { try { db.close(); } catch (_) {} };
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_2 = """
+} catch (_) { try { db.close(); } catch (_) {} }
+};
+} catch (_) {}
+})(dbs[di]);
+}
+}).catch(function(){});
 } catch (_) {}
 }
 try {
@@ -1055,13 +1191,43 @@ if (typeof IDBObjectStore === "function" && IDBObjectStore.prototype) {
 if (typeof IDBObjectStore.prototype[mName] === "function") {
 var origIdbM = IDBObjectStore.prototype[mName];
 IDBObjectStore.prototype[mName] = mask(function() {
-try { recordIdbValue(this && this.name, arguments[1], arguments[0]); } catch (_) {}
+try {
+var dName = (this && this.transaction && this.transaction.db && this.transaction.db.name) || "";
+recordIdbValue(dName, this && this.name, arguments[1], arguments[0]);
+} catch (_) {}
 return origIdbM.apply(this, arguments);
 }, origIdbM, mName);
 }
 });
+["get", "getAll"].forEach(function(gName) {
+if (typeof IDBObjectStore.prototype[gName] === "function") {
+var origIdbG = IDBObjectStore.prototype[gName];
+IDBObjectStore.prototype[gName] = mask(function() {
+var storeRef = this;
+var reqKey = arguments[0];
+var req = origIdbG.apply(this, arguments);
+try {
+if (req && typeof req.addEventListener === "function") {
+req.addEventListener("success", function() {
+try {
+var dName = (storeRef && storeRef.transaction && storeRef.transaction.db && storeRef.transaction.db.name) || "";
+var sName = (storeRef && storeRef.name) || "idb";
+if (gName === "getAll" && Array.isArray(req.result)) {
+for (var gi = 0; gi < req.result.length && gi < 24; gi++) recordIdbValue(dName, sName, "#" + gi, req.result[gi]);
+} else {
+recordIdbValue(dName, sName, reqKey, req.result);
 }
 } catch (_) {}
+});
+}
+} catch (_) {}
+return req;
+}, origIdbG, gName);
+}
+});
+}
+} catch (_) {}
+try { setTimeout(hydrateExistingIdb, 60); } catch (_) {}
 function liveWasmEntries() {
 var live = [];
 var kept = [];
@@ -1219,9 +1385,6 @@ case "bigger":       return cur > v1;
 case "smaller":      return cur < v1;
 case "between":      return cur >= v1 && cur <= v2;
 case "unknown":      return true;
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_2 = """
 case "increased":    return hasPrev && cur > prev + eps;
 case "decreased":    return hasPrev && cur < prev - eps;
 case "increased_by": return hasPrev && Math.abs((cur - prev) - v1) <= (eps > 0 ? eps : 1e-6);
@@ -1531,6 +1694,9 @@ return true;
 function readLiveXorKey(h, bi) {
 if (!h || !h.xorMode) return { ok: true, key: 0 };
 if (h.xorMode === 1) return { ok: true, key: h.xorKey >>> 0 };
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_3 = """
 if (h.xorMode === 2) {
 var b = bi || getBufferForHit(h);
 if (!b || h.xorKeyOff < 0 || h.xorKeyOff + 4 > b.byteLen) return { ok: false, key: 0 };
@@ -1601,10 +1767,23 @@ var gotB = getJsonPathVal(decB.obj, h.jpath);
 if (!gotB.ok) return { ok: false, val: "<removed>" };
 return { ok: true, val: gotB.val };
 }
+if (h.kind === "canvas2d") {
+var ce = canvasHudEntries.get(h.slotKey);
+if (!ce) return { ok: false, val: "<stale canvas>" };
+return { ok: true, val: h.dt === "str" ? ce.text : ce.num };
+}
+if (h.kind === "lsuri" || h.kind === "ssuri") {
+var stU = h.kind === "lsuri" ? window.localStorage : window.sessionStorage;
+var rawU = stU.getItem(h.key);
+if (rawU === null) return { ok: false, val: "<removed>" };
+var decU = decodeUriJsonSafe(rawU);
+if (!decU) return { ok: false, val: "<bad uri>" };
+var gotU = getJsonPathVal(decU, h.jpath);
+return gotU.ok ? { ok: true, val: gotU.val } : { ok: false, val: "<removed>" };
+}
 if (h.kind === "idb") {
-if (h.objRef) {
-var io = h.objRef.deref();
-if (!io) return { ok: false, val: "<gc>" };
+var io = (h.objRef ? h.objRef.deref() : null) || h.strongObj;
+if (io) {
 var gotI = getJsonPathVal(io, h.jpath);
 return gotI.ok ? { ok: true, val: gotI.val } : { ok: false, val: "<removed>" };
 }
@@ -1725,7 +1904,7 @@ return { violated: true, nextVal: fe.parsedVal };
 return { violated: false, nextVal: curVal };
 }
 function safeMaxForType(dt, kind) {
-if (kind === "js" || kind === "dom" || kind === "map" || kind === "ls" || kind === "ss" || kind === "lsjson" || kind === "ssjson") return 9007199254740991;
+if (kind === "js" || kind === "dom" || kind === "map" || kind === "ls" || kind === "ss" || kind === "lsjson" || kind === "ssjson" || kind === "lsb64" || kind === "ssb64" || kind === "lsuri" || kind === "ssuri" || kind === "idb") return 9007199254740991;
 if (dt === "i8") return 127;
 if (dt === "u8") return 255;
 if (dt === "i16") return 32767;
@@ -1747,9 +1926,6 @@ if (sz <= 0 || h.off + sz > bi.byteLen) return null;
 return new Uint8Array(bi.buf, bi.byteOff + h.off, sz).slice();
 }
 function binaryBytesDiffer(h, targetBytes) {
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_3 = """
 if (!targetBytes || !targetBytes.length) return false;
 var bi = getBufferForHit(h);
 if (!bi || h.off + targetBytes.length > bi.byteLen) return null;
@@ -1968,6 +2144,45 @@ if (storageProtoHook && storageProtoHook.origSetItem) storageProtoHook.origSetIt
 else stJ.setItem(h.key, outStr);
 return true;
 }
+if (h.kind === "lsuri" || h.kind === "ssuri") {
+var stUw = h.kind === "lsuri" ? window.localStorage : window.sessionStorage;
+var rawUw = stUw.getItem(h.key);
+if (rawUw === null) return false;
+var parsedUw = decodeUriJsonSafe(rawUw);
+if (!parsedUw) return false;
+var nextUw = parseTargetVal(h, valStr);
+if (!setJsonPathVal(parsedUw, h.jpath, nextUw)) return false;
+var encUw = encodeURIComponent(JSON.stringify(parsedUw));
+if (storageProtoHook && storageProtoHook.origSetItem) storageProtoHook.origSetItem.call(stUw, h.key, encUw);
+else stUw.setItem(h.key, encUw);
+return true;
+}
+if (h.kind === "idb") {
+var ioW = (h.objRef ? h.objRef.deref() : null) || h.strongObj;
+if (!ioW) return false;
+var nextIw = parseTargetVal(h, valStr);
+if (!setJsonPathVal(ioW, h.jpath, nextIw)) return false;
+if (h.idbDb && h.idbStore && window.indexedDB) {
+try {
+var openReq = window.indexedDB.open(h.idbDb);
+openReq.onsuccess = function() {
+var db = openReq.result;
+try {
+var tx = db.transaction(h.idbStore, "readwrite");
+var st = tx.objectStore(h.idbStore);
+if (st.keyPath) st.put(ioW);
+else if (h.idbKey !== undefined && h.idbKey !== "") st.put(ioW, h.idbKey);
+tx.oncomplete = function() { try { db.close(); } catch (_) {} };
+tx.onerror = function() { try { db.close(); } catch (_) {} };
+} catch (_) { try { db.close(); } catch (_) {} }
+};
+} catch (_) {}
+}
+return true;
+}
+if (h.kind === "canvas2d") {
+return false;
+}
 if (h.kind === "wasm" || h.kind === "ta" || h.kind === "ab") {
 var bi = getBufferForHit(h);
 if (!bi) return false;
@@ -2020,6 +2235,9 @@ targetObj: targetObj,
 origSetItem: origSetItem,
 origRemoveItem: origRemoveItem,
 origClear: origClear,
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_4 = """
 lsKeys: new Map(),
 ssKeys: new Map()
 };
@@ -2417,9 +2635,6 @@ if (rec.xorMode === 3 && typeof curInit === "number") {
 var lk0 = readLiveXorKey(rec, null);
 if (lk0.ok) curInit = ((curInit | 0) ^ (lk0.key | 0)) | 0;
 }
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_4 = """
 ownerEntry.backingVal = (ownerEntry.rule === "eq") ? ownerEntry.parsedVal : curInit;
 Object.defineProperty(obj, key, {
 configurable: true,
@@ -2687,6 +2902,9 @@ fe.mode = "trap";
 var tagS = (rec.kind === "ls" || rec.kind === "lsjson") ? "ls" : "ss";
 var sh = ensureStorageHook(tagS);
 if (sh) {
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_5 = """
 var setS = sh.keys.get(rec.key);
 if (!setS) { setS = new Set(); sh.keys.set(rec.key, setS); }
 setS.add(fe);
@@ -3076,9 +3294,6 @@ pushHit(off4, "f64", 8, dv2);
 }
 }
 }
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_5 = """
 return;
 }
 var dv = new DataView(buf, byteOff, scanLen);
@@ -3273,6 +3488,9 @@ if (ek.indexOf("__react") === 0 || ek.indexOf("__vue") === 0 || ek.indexOf("__sv
 ek === "game" || ek === "engine" || ek === "scene" || ek === "state" || ek === "store") {
 try {
 var ev = el[ek];
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_6 = """
 if (ev && typeof ev === "object" && !visited.has(ev)) {
 queue.push({ obj: ev, path: "dom." + ek.slice(0, 18), depth: 1 });
 }
@@ -3323,10 +3541,13 @@ skippedXOriginCount++;
 return true;
 }
 }
+var WRAPPER_PATH_RE = /(?:^|[:.\[\]_\-])(__next_data__|__next|__nuxt|webpackchunk|webpackjson|crazygames|pokisdk|gtag|analytics|adsbygoogle|googlesyndication|prebid|pbjs|onetrust|cookiebot|sentry|datadog|intercom|hotjar|__emotion|chakra|palette|breakpoints|datalayer|fbq|_hjsettings|__react_devtools)(?:${'$'}|[.\[\]_\-\d])/i;
 function collectJsAndTypedArrays(dt, sc, v1, v2, s1, aob, out, cap, scannedBufs, deadlineMs, stateFlags) {
 var visited = new WeakSet();
-var queue = [{ obj: window, path: "window", depth: 0 }];
+var queue = [];
 seedEngineAndFrameworkRoots(window, queue, visited);
+queue.push({ obj: window, path: "window", depth: 0 });
+var deferredWrapperQueue = [];
 var maxNodes = 65000;
 var nodesVisited = 0;
 var qHead = 0;
@@ -3335,7 +3556,7 @@ var closureSeeded = false;
 taRegistry = [];
 while (nodesVisited < maxNodes && out.length < cap) {
 if (qHead >= queue.length) {
-if (closureSeeded) break;
+if (!closureSeeded) {
 closureSeeded = true;
 var keptC = [];
 for (var ci = 0; ci < closureObjRefs.length; ci++) {
@@ -3355,6 +3576,10 @@ var cs = closureSetRefs[csi].deref();
 if (cs) { keptS.push(closureSetRefs[csi]); try { if (!visited.has(cs)) queue.push({ obj: cs, path: "cset#" + csi, depth: 1 }); } catch (_) {} }
 }
 closureSetRefs = keptS;
+} else if (deferredWrapperQueue.length > 0 && out.length < Math.min(cap, 4000)) {
+var takeW = Math.min(deferredWrapperQueue.length, 40);
+for (var dwi = 0; dwi < takeW; dwi++) queue.push(deferredWrapperQueue.shift());
+}
 if (qHead >= queue.length) break;
 }
 if ((nodesVisited & 511) === 0 && deadlineMs && Date.now() >= deadlineMs) {
@@ -3541,7 +3766,13 @@ out.push({ id: "js:" + nextPath, kind: "js", objRef: mkRef(obj), key: k, dt: "st
 if (SKIP_SUBTREE_KEYS.has(k)) continue;
 if (typeof val === "function" && cur.depth > 1) continue;
 try {
-if (!visited.has(val)) queue.push({ obj: val, path: nextPath, depth: cur.depth + 1 });
+if (!visited.has(val)) {
+if (cur.depth === 0 && WRAPPER_PATH_RE.test(k)) {
+if (deferredWrapperQueue.length < 64) deferredWrapperQueue.push({ obj: val, path: nextPath, depth: cur.depth + 1 });
+} else {
+queue.push({ obj: val, path: nextPath, depth: cur.depth + 1 });
+}
+}
 } catch (_) {}
 }
 }
@@ -3562,7 +3793,7 @@ if (raw === null || raw.length > 65536) continue;
 var trimmed = raw.trim();
 if ((trimmed[0] === "{" || trimmed[0] === "[") && dt !== "aob") {
 try {
-var jroot = JSON.parse(trimmed);
+var jroot = origJsonParse(trimmed);
 if (jroot && typeof jroot === "object") {
 var jq = [{ node: jroot, jp: [] }];
 var jv = 0;
@@ -3605,6 +3836,22 @@ continue;
 }
 } catch (_) {}
 }
+if (trimmed.length >= 12 && trimmed.length <= 65536 && dt !== "aob" && trimmed[0] !== "{" && trimmed[0] !== "[") {
+if ((trimmed.indexOf("%7B") === 0 || trimmed.indexOf("%7b") === 0 || trimmed.indexOf("%5B") === 0 || trimmed.indexOf("%5b") === 0)) {
+var uriObj = decodeUriJsonSafe(trimmed);
+if (uriObj && typeof uriObj === "object") {
+scanJsonTreeForHits(uriObj, tag + "uri", tag + ":uri:" + k, k, dt, sc, v1, v2, s1, out, cap);
+continue;
+}
+}
+if (/^[A-Za-z0-9+/=_-]+${'$'}/.test(trimmed)) {
+var b64Dec = decodeB64JsonSafe(trimmed);
+if (b64Dec && b64Dec.obj && typeof b64Dec.obj === "object") {
+scanJsonTreeForHits(b64Dec.obj, tag + "b64", tag + ":b64:" + k, k, dt, sc, v1, v2, s1, out, cap);
+continue;
+}
+}
+}
 if (raw.length > 256) continue;
 if (dt === "str") {
 if (s1 && raw.indexOf(s1) !== -1) out.push({ id: tag + ":" + k, kind: tag, key: k, dt: "str", prev: raw });
@@ -3614,12 +3861,6 @@ if (trimmed !== "" && Number.isFinite(num) && matchNum(num, 0, false, dt === "au
 out.push({ id: tag + ":" + k, kind: tag, key: k, dt: "f64", prev: num });
 } else if (dt === "auto" && s1 && raw.indexOf(s1) !== -1) {
 out.push({ id: tag + ":" + k, kind: tag, key: k, dt: "str", prev: raw });
-}
-}
-if (trimmed.length >= 12 && trimmed.length <= 48000 && dt !== "aob" && trimmed[0] !== "{" && trimmed[0] !== "[" && /^[A-Za-z0-9+/=_-]+${'$'}/.test(trimmed)) {
-var b64Dec = decodeB64JsonSafe(trimmed);
-if (b64Dec && b64Dec.obj && typeof b64Dec.obj === "object") {
-scanJsonTreeForHits(b64Dec.obj, tag + "b64", tag + ":b64:" + k, k, dt, sc, v1, v2, s1, out, cap);
 }
 }
 }
@@ -3638,9 +3879,6 @@ var inp = inputs[ii];
 if (!inp || seenEl.has(inp)) continue;
 seenEl.add(inp);
 var tp = (inp.type || "").toLowerCase();
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_6 = """
 if (tp === "password" || tp === "hidden" && !/coin|gold|score|hp|gem|money|cash|lvl|level/i.test(inp.id + " " + inp.name)) continue;
 var isCE = inp.isContentEditable && inp.tagName !== "INPUT" && inp.tagName !== "TEXTAREA";
 var rawV = isCE ? String(inp.textContent || "") : String(inp.value !== undefined ? inp.value : "");
@@ -3657,51 +3895,62 @@ out.push({ id: "dom:" + tagLbl + (isCE ? ".text" : ".value"), kind: "dom", elRef
 }
 }
 }
-var dataEls = doc.querySelectorAll("[data-coins],[data-gold],[data-score],[data-hp],[data-health],[data-gems],[data-money],[data-cash],[data-level],[data-ammo],[data-value],[data-count],[data-points],[data-xp]");
-for (var di = 0; di < dataEls.length && di < 120 && out.length < cap; di++) {
-var del = dataEls[di];
-if (!del || !del.attributes) continue;
-var dTag = del.id ? ("#" + del.id) : (del.tagName.toLowerCase() + "#d" + di);
-for (var ai = 0; ai < del.attributes.length && out.length < cap; ai++) {
-var attr = del.attributes[ai];
+function isChromeDomEl(el) {
+try { return !!(el && el.closest && el.closest("nav,header,footer,[role='banner'],[role='navigation'],[class*='cookie'],[id*='cookie'],[class*='ad-']")); } catch (_) { return false; }
+}
+var allLeafCand = doc.querySelectorAll("span,div,p,b,strong,td,th,button,label,h1,h2,h3,h4,output,var,data,em,small,li");
+var dataScanned = 0;
+var leafScanned = 0;
+for (var li = 0; li < allLeafCand.length && li < 900 && out.length < cap; li++) {
+var elL = allLeafCand[li];
+if (!elL || seenEl.has(elL)) continue;
+var inChrome = isChromeDomEl(elL);
+if (elL.attributes && elL.attributes.length > 0 && dataScanned < 250) {
+for (var ai = 0; ai < elL.attributes.length && out.length < cap; ai++) {
+var attr = elL.attributes[ai];
 if (!attr || attr.name.indexOf("data-") !== 0) continue;
+if (/^data-(testid|react|next|v-|radix|headless|slot|state|sentry|ga|gtm|ad)/i.test(attr.name)) continue;
+dataScanned++;
 var av = String(attr.value || "");
+var dTag = elL.id ? ("#" + elL.id) : (elL.tagName.toLowerCase() + "#d" + li);
 if (dt === "str") {
 if (s1 && av.indexOf(s1) !== -1 && av.length <= 256) {
-out.push({ id: "dom:" + dTag + "[" + attr.name + "]", kind: "dom", elRef: mkRef(del), domProp: "", domAttr: attr.name, dt: "str", prev: av, uiInteractive: true });
+out.push({ id: "dom:" + dTag + "[" + attr.name + "]", kind: "dom", elRef: mkRef(elL), domProp: "", domAttr: attr.name, dt: "str", prev: av, uiInteractive: true, isWrapperDom: inChrome });
 }
 } else if (dt !== "aob") {
 var ac = cleanNumStr(av);
 var an = Number(ac);
 if (ac.trim() !== "" && Number.isFinite(an) && matchNum(an, 0, false, dt === "auto" ? "f64" : dt, sc, v1, v2)) {
-out.push({ id: "dom:" + dTag + "[" + attr.name + "]", kind: "dom", elRef: mkRef(del), domProp: "", domAttr: attr.name, dt: Number.isInteger(an) ? "i32" : "f64", prev: an, uiInteractive: true });
+out.push({ id: "dom:" + dTag + "[" + attr.name + "]", kind: "dom", elRef: mkRef(elL), domProp: "", domAttr: attr.name, dt: Number.isInteger(an) ? "i32" : "f64", prev: an, uiInteractive: true, isWrapperDom: inChrome });
 }
 }
 }
 }
-if (dt !== "aob") {
-var hudEls = doc.querySelectorAll("[id*='coin'],[id*='gold'],[id*='score'],[id*='money'],[id*='cash'],[id*='gem'],[id*='hp'],[id*='health'],[id*='ammo'],[id*='level'],[id*='point'],[class*='coin'],[class*='score'],[class*='gold'],[class*='money'],[class*='counter'],[id*='speed'],[id*='vel'],[id*='grav'],[id*='jump'],[class*='speed'],[class*='hud'],[class*='stat']");
-for (var hi = 0; hi < hudEls.length && hi < 80 && out.length < cap; hi++) {
-var hel = hudEls[hi];
-if (!hel || seenEl.has(hel) || hel.children.length > 0) continue;
-seenEl.add(hel);
-var txtH = String(hel.textContent || "").trim();
-if (!txtH || txtH.length > 48) continue;
-var hTag = hel.id ? ("#" + hel.id) : ("hud#" + hi);
+if (dt === "aob" || leafScanned >= 600) continue;
+if (elL.children && elL.children.length > 0) continue;
+seenEl.add(elL);
+leafScanned++;
+var txtH = String(elL.textContent || "").trim();
+if (!txtH || txtH.length > 64) continue;
+var clsStr = (typeof elL.className === "string" ? elL.className : "").trim().split(/\s+/)[0] || "";
+var hTag = elL.id ? ("#" + elL.id) : (clsStr ? ("." + clsStr.slice(0, 20) + "#" + li) : (elL.tagName.toLowerCase() + "#" + li));
 if (dt === "str") {
 if (s1 && txtH.indexOf(s1) !== -1) {
-out.push({ id: "dom:" + hTag + ".text", kind: "dom", elRef: mkRef(hel), domProp: "textContent", domAttr: "", dt: "str", prev: txtH, uiInteractive: false });
+out.push({ id: "dom:" + hTag + ".text", kind: "dom", elRef: mkRef(elL), domProp: "textContent", domAttr: "", dt: "str", prev: txtH, uiInteractive: false, isWrapperDom: inChrome });
 }
 } else {
-var hc = cleanNumStr(txtH);
-var hn = Number(hc);
-if (hc.trim() !== "" && Number.isFinite(hn) && matchNum(hn, 0, false, dt === "auto" ? "f64" : dt, sc, v1, v2)) {
-out.push({ id: "dom:" + hTag + ".text", kind: "dom", elRef: mkRef(hel), domProp: "textContent", domAttr: "", dt: Number.isInteger(hn) ? "i32" : "f64", prev: hn, uiInteractive: false });
+var pNums = parseDisplayNumbers(txtH);
+for (var pni = 0; pni < pNums.length && out.length < cap; pni++) {
+var hn = pNums[pni];
+if (matchNum(hn, 0, false, dt === "auto" ? "f64" : dt, sc, v1, v2)) {
+out.push({ id: "dom:" + hTag + ".text", kind: "dom", elRef: mkRef(elL), domProp: "textContent", domAttr: "", dt: Number.isInteger(hn) ? "i32" : "f64", prev: hn, uiInteractive: false, isWrapperDom: inChrome });
+break;
 }
 }
 }
 }
 scanHtml5ExtendedDom(doc, seenEl, dt, sc, v1, v2, s1, out, cap);
+scanCanvasHudEntries(dt, sc, v1, v2, s1, out, cap);
 } catch (_) {}
 }
 function captureUnknownSnapshots(dt, deadlineMs, stateFlags) {
@@ -3765,6 +4014,9 @@ if (term.dt !== "auto") {
 var sz = term.dt === "i8" ? 1 : (term.dt === "i16" ? 2 : ((term.dt === "i32" || term.dt === "u32" || term.dt === "f32") ? 4 : 8));
 if (off + sz > byteLen) return null;
 var v = readViewVal(dv, off, term.dt);
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_7 = """
 if (matchNum(v, 0, false, term.dt, "exact", term.val, 0)) return { dt: term.dt, val: v, len: sz };
 return null;
 }
@@ -4099,28 +4351,33 @@ var UI_PATH_RE = /(?:^|[.\[\]_\-])(node|parent|children|label|string|richtext|bi
 var GAME_KEY_RE = /(?:^|[.\[\]_\-])(coin|coins|gold|gem|gems|hp|health|maxhp|life|lives|move|moves|step|steps|score|points|ammo|mana|mp|energy|stamina|star|stars|target|targets|goal|goals|count|level|stage|wave|dmg|damage|atk|attack|def|defense|speed|xp|exp|money|cash|credit|credits|diamond|diamonds|token|tokens|time|timer|cd|cooldown|shield|armor|fuel|power|qty|amount|remain|remaining|left|turn|turns|bomb|booster|hint|hints|heart|hearts|key|keys|item|items|inv|inventory|bag|wallet|bank|balance|ruby|rubies|crystal|crystals|trophy|rank|combo|streak|multiplier|progress)(?:${'$'}|[.\[\]_\-\d])/i;
 function classifyHitAuthority(h) {
 if (!h) return { role: "game", score: 50 };
+var inChildFrame = (FRAME_ID && FRAME_ID !== "f0");
+var fBoost = inChildFrame ? 4 : 0;
 if (h.kind === "wasm") return { role: "wasm", score: 100 };
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_7 = """
-if (h.kind === "ab" || h.kind === "ta") return { role: "buf", score: 92 };
-if (h.kind === "dom") {
-if (h.uiInteractive) return { role: "ui_state", score: GAME_KEY_RE.test(h.id) ? 82 : 72 };
-return { role: "ui", score: 26 };
+if (h.kind === "ab" || h.kind === "ta") return { role: "buf", score: 94 };
+if (h.kind === "canvas2d") return { role: "canvas_hud", score: 74 + fBoost };
+if (h.kind === "ls" || h.kind === "ss" || h.kind === "lsjson" || h.kind === "ssjson" || h.kind === "lsb64" || h.kind === "ssb64" || h.kind === "lsuri" || h.kind === "ssuri" || h.kind === "idb") {
+if (WRAPPER_PATH_RE.test(String(h.id || ""))) return { role: "wrapper", score: 14 };
+return { role: "store", score: Math.min(96, (GAME_KEY_RE.test(h.id) ? 90 : 82) + fBoost) };
 }
-if (h.kind === "ls" || h.kind === "ss" || h.kind === "lsjson" || h.kind === "ssjson") {
-return { role: "store", score: GAME_KEY_RE.test(h.id) ? 88 : 76 };
+if (h.kind === "dom") {
+if (h.isWrapperDom) return { role: "wrapper", score: 12 };
+if (h.uiInteractive) return { role: "ui_state", score: Math.min(92, (GAME_KEY_RE.test(h.id) ? 84 : 76) + fBoost) };
+return { role: "ui", score: GAME_KEY_RE.test(h.id) ? (44 + fBoost) : (28 + fBoost) };
 }
 var idStr = String(h.id || "");
 var keyStr = String(h.key || "");
+if (WRAPPER_PATH_RE.test(idStr) || WRAPPER_PATH_RE.test(keyStr)) {
+return { role: "wrapper", score: 10 };
+}
 var isStrDuringNum = (h.dt === "str" && lastType !== "str");
 if (isStrDuringNum || UI_PATH_RE.test(idStr) || UI_PATH_RE.test(keyStr)) {
 return { role: "ui", score: isStrDuringNum ? 8 : 16 };
 }
-if (GAME_KEY_RE.test(keyStr)) return { role: "game", score: 96 };
-if (GAME_KEY_RE.test(idStr)) return { role: "game", score: 88 };
-if (h.kind === "map") return { role: "game", score: 84 };
-return { role: "game", score: 78 };
+if (GAME_KEY_RE.test(keyStr)) return { role: "game", score: Math.min(99, 96 + fBoost) };
+if (GAME_KEY_RE.test(idStr)) return { role: "game", score: Math.min(96, 88 + fBoost) };
+if (h.kind === "map") return { role: "game", score: Math.min(92, 84 + fBoost) };
+return { role: "game", score: Math.min(86, 78 + fBoost) };
 }
 function formatHitsResult(maxRet, meta) {
 var hideUi = !!(meta && meta.hideUi);
@@ -4132,7 +4389,7 @@ var scanLim = Math.min(hits.length, Math.max((maxRet || 300) * 6, 1500));
 for (var si = 0; si < scanLim; si++) {
 var hh = hits[si];
 var cl = classifyHitAuthority(hh);
-if (hideUi && cl.role === "ui") { uiFilteredOut++; continue; }
+if (hideUi && (cl.role === "ui" || cl.role === "wrapper")) { uiFilteredOut++; continue; }
 scored.push({ h: hh, role: cl.role, score: cl.score });
 }
 scored.sort(function(a, b) { return b.score - a.score; });
@@ -4245,6 +4502,9 @@ if (!trd.ok) continue;
 if (!th.hist) th.hist = [th.prev];
 th.hist.push(trd.val);
 if (th.hist.length > 8) th.hist.shift();
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_8 = """
 th.prev = trd.val;
 snapCnt++;
 }
@@ -4608,9 +4868,6 @@ var resAll = formatHitsResult(cmd.maxReturn || 300, { elapsedMs: 0 });
 resAll.wrote = wrote;
 return resAll;
 }
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_8 = """
 if (cmd.op === "writeBatch") {
 var entriesW = Array.isArray(cmd.entries) ? cmd.entries : [];
 var wroteB = 0;
@@ -4736,6 +4993,9 @@ if (wm) {
 var wid = Number(wm[1]), woff = parseInt(wm[2], 16), wdt = wm[3];
 var liveM = liveWasmEntries();
 var foundM = null;
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_9 = """
 for (var mi = 0; mi < liveM.length; mi++) { if (liveM[mi].id === wid) { foundM = liveM[mi]; break; } }
 if (!foundM || woff >= foundM.mem.buffer.byteLength) return { ok: false, frameId: FRAME_ID, error: "WASM offset invalid" };
 var recW = { id: locR, kind: "wasm", bufIdx: wid, memRef: foundM.ref, abRef: null, off: woff, dt: wdt, len: 4, prev: 0, scale: 0 };
@@ -4845,6 +5105,10 @@ scannedBufs.add(mb);
 scanBuffer(mb, 0, mb.byteLength, "wasm", mems[mi].id, "wasm#" + mems[mi].id, dt, sc, v1, v2, s1, aob, out, cap, mems[mi].ref, deadlineMs, stateFlags);
 }
 if (!stateFlags.timedOut) {
+scanStorage(dt, sc, v1, v2, s1, out, cap);
+scanDomUiState(dt, sc, v1, v2, s1, out, cap);
+}
+if (!stateFlags.timedOut) {
 collectJsAndTypedArrays(dt, sc, v1, v2, s1, aob, out, cap, scannedBufs, deadlineMs, stateFlags);
 }
 var memsAfter = liveWasmEntries();
@@ -4858,10 +5122,6 @@ scanBuffer(mb2, 0, mb2.byteLength, "wasm", memsAfter[mi2].id, "wasm#" + memsAfte
 var rawBufs = liveRawBuffers(scannedBufs);
 for (var bi = 0; bi < rawBufs.length && out.length < cap && !stateFlags.timedOut; bi++) {
 registerAndScanFullBuffer(rawBufs[bi], "", dt, sc, v1, v2, s1, aob, out, cap, scannedBufs, deadlineMs, stateFlags);
-}
-if (!stateFlags.timedOut) {
-scanStorage(dt, sc, v1, v2, s1, out, cap);
-scanDomUiState(dt, sc, v1, v2, s1, out, cap);
 }
 var hasBinaryExact = false;
 for (var fbi0 = 0; fbi0 < out.length; fbi0++) { if (out[fbi0].kind === "wasm" || out[fbi0].kind === "ab" || out[fbi0].kind === "ta") { hasBinaryExact = true; break; } }
@@ -5089,9 +5349,6 @@ visN++;
 if (cP.depth > 0 && isSkippedBuiltinObject(oP)) continue;
 var ksP;
 try { ksP = cP.depth <= 2 ? Object.getOwnPropertyNames(oP) : Object.keys(oP); } catch (_) { continue; }
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_9 = """
 for (var kpi = 0; kpi < Math.min(ksP.length, 250) && pItems.length < 60; kpi++) {
 var kk = ksP[kpi];
 if (SKIP_KEYS.has(kk) || INTERNAL_KEY_RE.test(kk)) continue;
@@ -5197,6 +5454,9 @@ totalKb += kb;
 var isSh = isSharedBuf(memsR[rmi].mem.buffer);
 regs.push({ start: qualifyId("wasm#" + memsR[rmi].id), end: "0x" + memsR[rmi].mem.buffer.byteLength.toString(16).toUpperCase(), kb: kb, perms: isSh ? "rw-sab-wasm" : "rw-wasm", label: prefixLbl + "WebAssembly.Memory #" + memsR[rmi].id });
 }
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_10 = """
 var seenR = new WeakSet();
 for (var rmi2 = 0; rmi2 < memsR.length; rmi2++) seenR.add(memsR[rmi2].mem.buffer);
 var rawR = liveRawBuffers(seenR);
@@ -5224,6 +5484,7 @@ return { ok: true, frameId: FRAME_ID, count: regs.length, totalKb: totalKb, work
 if (cmd.op === "scanPhysics") return handleScanPhysics(cmd);
 if (cmd.op === "probePhysics") return handleProbePhysics(cmd);
 if (cmd.op === "analyzeProtection") return handleAnalyzeProtection(cmd);
+if (cmd.op === "clickPlay") return handleClickPlay();
 if (cmd.op === "liveAudit") return handleLiveAudit(cmd);
 return { ok: false, error: "Unknown op" };
 } catch (e) {
@@ -5311,9 +5572,6 @@ d.box.ok = true;
 d.box.out = handleCmd(d);
 }
 }, false);
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_10 = """
 function syncFrozenGroupPeers(groupId, skipLocalId) {
 if (!groupId) return;
 frozenMap.forEach(function(peerFe, peerId) {
@@ -5652,6 +5910,9 @@ writable = writeHitValue(rec, String(probeV), true);
 var rd1 = readHitCurrent(rec);
 if (writable && rd1.ok) {
 restoredImm = isNum ? (Math.abs(Number(rd1.val) - origVal) <= 0.01) : (String(rd1.val) === String(origVal));
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_11 = """
 for (var ppi = 0; ppi < peerSnap.length; ppi++) {
 var pNow = readHitCurrent(peerSnap[ppi].rec);
 if (pNow.ok && typeof pNow.val === "number" && Math.abs(pNow.val - probeV) <= 0.01 && peerSnap[ppi].role !== "ui") propGame++;
@@ -5754,20 +6015,23 @@ if (!bestRes) bestRes = sr;
 }
 var physRes = handleScanPhysics({ maxReturn: 25, timeoutMs: 900 });
 var items = (bestRes && Array.isArray(bestRes.items)) ? bestRes.items : [];
-var wasmHits = 0, jsHits = 0, domHits = 0, storageHits = 0, b64Hits = 0, idbHits = 0;
+var wasmHits = 0, jsHits = 0, domHits = 0, storageHits = 0, b64Hits = 0, idbHits = 0, canvasHits = 0, wrapperHits = 0, gameHits = 0;
 for (var k = 0; k < items.length; k++) {
 var kk = items[k].kind;
+var rlK = items[k].role || "";
+if (rlK === "wrapper") wrapperHits++; else gameHits++;
 if (kk === "wasm" || kk === "ab" || kk === "ta") wasmHits++;
+else if (kk === "canvas2d") canvasHits++;
 else if (kk === "js" || kk === "map") jsHits++;
 else if (kk === "dom") domHits++;
 else if (kk === "lsb64" || kk === "ssb64") { storageHits++; b64Hits++; }
 else if (kk === "idb") { storageHits++; idbHits++; }
 else storageHits++;
 }
-var html5Hits = domHits + storageHits + (canvasHudNums.length > 0 ? 1 : 0);
+var html5Hits = domHits + storageHits + canvasHits + (canvasHits === 0 && canvasHudNums.length > 0 ? 1 : 0);
 var topItem = null;
 for (var ti0 = 0; ti0 < items.length; ti0++) {
-if (items[ti0].role !== "ui") { topItem = items[ti0]; break; }
+if (items[ti0].role !== "ui" && items[ti0].role !== "wrapper" && items[ti0].kind !== "canvas2d") { topItem = items[ti0]; break; }
 }
 if (!topItem && items.length > 0) topItem = items[0];
 var typeInspectOk = false;
@@ -5775,6 +6039,7 @@ var mirrorsCount = 0;
 var authVerdict = "";
 var authWritable = false;
 var authAccepted = false;
+var deepFreezeOk = false;
 if (topItem && topItem.addr) {
 var ti = handleCmd({ op: "inspectTypes", id: topItem.addr });
 typeInspectOk = !!(ti && ti.ok);
@@ -5785,6 +6050,21 @@ if (au && au.ok) {
 authVerdict = String(au.verdict || "");
 authWritable = !!au.writable;
 authAccepted = !!au.accepted;
+}
+if (cmd.deepFreeze && authWritable && authAccepted) {
+var locDF = stripOwnFramePrefix(topItem.addr);
+var recDF = watchRefs.get(locDF);
+if (recDF) {
+var origDF = readHitCurrent(recDF);
+if (origDF.ok && typeof origDF.val === "number" && Number.isFinite(origDF.val)) {
+var probeDF = String(origDF.val + 2);
+var fRes = handleCmd({ op: "setFreeze", id: topItem.addr, val: probeDF, rule: "eq", enabled: true });
+var rdDF = readHitCurrent(recDF);
+deepFreezeOk = !!(fRes && fRes.ok && rdDF.ok && Math.abs(Number(rdDF.val) - (origDF.val + 2)) <= 0.01);
+handleCmd({ op: "unfreeze", id: topItem.addr });
+writeHitValue(recDF, String(origDF.val), true);
+}
+}
 }
 }
 var pRoles = [];
@@ -5816,6 +6096,7 @@ workerCount: liveWorkerCount(), sabCount: sabCnt, canvasTexts: canvasHudNums.len
 queryUsed: usedQ, totalHits: bestRes ? (bestRes.total || 0) : 0,
 wasmHits: wasmHits, jsHits: jsHits, html5Hits: html5Hits, domHits: domHits,
 storageHits: storageHits, b64Hits: b64Hits, idbHits: idbHits,
+canvasHits: canvasHits, gameHits: gameHits, wrapperHits: wrapperHits, deepFreezeOk: deepFreezeOk,
 physicsCount: physRes ? (physRes.total || 0) : 0, physicsRoles: pRoles,
 topHit: topItem ? topItem.addr : "", topKind: topItem ? topItem.kind : "",
 topRole: topItem ? (topItem.role || "") : "", topType: topItem ? (topItem.type || "") : "",
@@ -5824,9 +6105,6 @@ authVerdict: authVerdict, authWritable: authWritable, authAccepted: authAccepted
 scanMs: Date.now() - t0, failureReason: failReason
 };
 }
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_11 = """
 function decodeB64JsonSafe(rawStr) {
 try {
 if (typeof atob !== "function") return null;
@@ -5835,7 +6113,7 @@ var norm = urlSafe ? rawStr.replace(/-/g, "+").replace(/_/g, "/") : rawStr;
 while ((norm.length & 3) !== 0) norm += "=";
 var dec = atob(norm);
 if (!dec || (dec[0] !== "{" && dec[0] !== "[")) return null;
-var obj = JSON.parse(dec);
+var obj = origJsonParse(dec);
 if (!obj || typeof obj !== "object") return null;
 return { obj: obj, urlSafe: urlSafe };
 } catch (_) { return null; }
@@ -5873,17 +6151,90 @@ jq.push({ node: jval, jp: nextJp });
 }
 }
 }
+function decodeUriJsonSafe(rawStr) {
+try {
+var dec = decodeURIComponent(rawStr);
+if (!dec || (dec[0] !== "{" && dec[0] !== "[")) return null;
+var obj = origJsonParse(dec);
+return (obj && typeof obj === "object") ? obj : null;
+} catch (_) { return null; }
+}
+function scanCanvasHudEntries(dt, sc, v1, v2, s1, out, cap) {
+if (!canvasHudEntries.size || dt === "aob" || out.length >= cap) return;
+var cutoff = origDateNow() - 120000;
+canvasHudEntries.forEach(function(ce) {
+if (out.length >= cap || ce.ts < cutoff) return;
+var idStr = "canvas2d:" + ce.slotKey + "(" + ce.text.replace(/[\r\n]/g, " ").slice(0, 22) + ")";
+if (dt === "str") {
+if (s1 && ce.text.indexOf(s1) !== -1) {
+out.push({ id: idStr, kind: "canvas2d", slotKey: ce.slotKey, dt: "str", prev: ce.text });
+}
+} else if (matchNum(ce.num, ce.prevNum, ce.updates > 1, dt === "auto" ? "f64" : dt, sc, v1, v2)) {
+out.push({ id: idStr, kind: "canvas2d", slotKey: ce.slotKey, dt: Number.isInteger(ce.num) ? "i32" : "f64", prev: ce.num });
+}
+});
+}
+function handleClickPlay() {
+var clicked = false;
+var label = "";
+try {
+var doc = window.document;
+if (!doc || typeof doc.querySelectorAll !== "function") return { ok: true, frameId: FRAME_ID, clicked: false };
+var sels = [
+"[data-testid*='play' i]", "button[class*='play' i]", "div[class*='play-button' i]",
+"button[aria-label*='play' i]", "#play-btn", "#playButton", ".play-btn"
+];
+for (var si = 0; si < sels.length && !clicked; si++) {
+var els = doc.querySelectorAll(sels[si]);
+for (var ei = 0; ei < els.length && ei < 6; ei++) {
+var el = els[ei];
+if (!el || typeof el.click !== "function") continue;
+var txt = String(el.textContent || el.getAttribute("aria-label") || "").trim();
+if (txt.length > 40) continue;
+if (!txt || /play|start|continue|launch/i.test(txt)) {
+el.click();
+clicked = true;
+label = txt || sels[si];
+break;
+}
+}
+}
+if (!clicked) {
+var btns = doc.querySelectorAll("button,[role='button']");
+for (var bi = 0; bi < btns.length && bi < 60; bi++) {
+var b = btns[bi];
+var bt = String(b.textContent || "").trim();
+if (/^(play|play now|start|start game|tap to play)${'$'}/i.test(bt)) {
+b.click();
+clicked = true;
+label = bt;
+break;
+}
+}
+}
+} catch (_) {}
+return { ok: true, frameId: FRAME_ID, clicked: clicked, label: label };
+}
 function scanIdbCacheForHits(dt, sc, v1, v2, s1, out, cap) {
+try { hydrateExistingIdb(); } catch (_) {}
 if (!idbSaveCache.length || dt === "aob") return;
 for (var i = 0; i < idbSaveCache.length && out.length < cap; i++) {
 var entry = idbSaveCache[i];
-var idBase = "idb:" + entry.store + "/" + (entry.key || ("#" + i));
-if (entry.ref) {
-var obj = entry.ref.deref();
-if (!obj) continue;
+var idBase = "idb:" + (entry.dbName ? (entry.dbName + "/") : "") + entry.store + "/" + (entry.key || ("#" + i));
+var obj = (entry.ref ? entry.ref.deref() : null) || entry.strongObj;
+if (!obj && entry.strVal) {
+var sTrim = entry.strVal.trim();
+if (sTrim[0] === "{" || sTrim[0] === "[") {
+try { obj = origJsonParse(sTrim); } catch (_) {}
+} else if (/^[A-Za-z0-9+/=_-]+${'$'}/.test(sTrim)) {
+var bDec = decodeB64JsonSafe(sTrim);
+if (bDec && bDec.obj) obj = bDec.obj;
+}
+}
+if (obj && typeof obj === "object") {
 var jq = [{ node: obj, jp: [] }];
 var jv = 0;
-while (jq.length > 0 && jv < 200 && out.length < cap) {
+while (jq.length > 0 && jv < 240 && out.length < cap) {
 var jc = jq.shift(); jv++;
 var jn = jc.node;
 var ks = Array.isArray(jn) ? null : Object.keys(jn);
@@ -5893,14 +6244,14 @@ var k = Array.isArray(jn) ? j : ks[j];
 var v = jn[k];
 var np = jc.jp.concat([k]);
 if (typeof v === "number" && Number.isFinite(v) && dt !== "str" && matchNum(v, 0, false, dt === "auto" ? "f64" : dt, sc, v1, v2)) {
-out.push({ id: idBase + "${'$'}." + np.join("."), kind: "idb", objRef: entry.ref, jpath: np, dt: Number.isInteger(v) ? "i32" : "f64", prev: v });
-} else if (v && typeof v === "object" && np.length < 4) {
+out.push({ id: idBase + "${'$'}." + np.join("."), kind: "idb", objRef: mkRef(obj), strongObj: obj, idbDb: entry.dbName, idbStore: entry.store, idbKey: entry.rawKey, jpath: np, dt: Number.isInteger(v) ? "i32" : "f64", prev: v });
+} else if (v && typeof v === "object" && np.length < 5) {
 jq.push({ node: v, jp: np });
 }
 }
 }
 } else if (typeof entry.prim === "number" && dt !== "str" && matchNum(entry.prim, 0, false, dt === "auto" ? "f64" : dt, sc, v1, v2)) {
-out.push({ id: idBase, kind: "idb", objRef: null, jpath: [], dt: Number.isInteger(entry.prim) ? "i32" : "f64", prev: entry.prim });
+out.push({ id: idBase, kind: "idb", objRef: null, idbDb: entry.dbName, idbStore: entry.store, idbKey: entry.rawKey, jpath: [], dt: Number.isInteger(entry.prim) ? "i32" : "f64", prev: entry.prim });
 }
 }
 }
@@ -5971,20 +6322,48 @@ scanRoot(rootDoc, "", 0);
 }
 function seedHtml5FrameworkState(win, enqueue) {
 try {
+if (typeof win.cr_getC2Runtime === "function") { try { enqueue(win.cr_getC2Runtime(), "c2Runtime"); } catch (_) {} }
+if (typeof win.C3_GetRuntime === "function") { try { enqueue(win.C3_GetRuntime(), "c3Runtime"); } catch (_) {} }
+if (win.__PIXI_APP__) enqueue(win.__PIXI_APP__, "pixiApp");
+if (win.__PIXI_STAGE__) enqueue(win.__PIXI_STAGE__, "pixiStage");
+if (win.ig && win.ig.game) enqueue(win.ig.game, "ig.game");
+if (win.me && win.me.game) enqueue(win.me.game, "me.game");
+if (win.${'$'}gameParty) enqueue(win.${'$'}gameParty, "rpgParty");
+if (win.${'$'}gameVariables) enqueue(win.${'$'}gameVariables, "rpgVars");
 var doc = win.document;
 if (!doc || typeof doc.querySelectorAll !== "function") return;
-var roots = doc.querySelectorAll("#root,#app,#game,#game-container,canvas");
-for (var i = 0; i < roots.length && i < 8; i++) {
+var roots = doc.querySelectorAll("#root,#app,#__next,#game,#game-container,canvas,[id*='game']");
+for (var i = 0; i < roots.length && i < 12; i++) {
 var el = roots[i];
 if (!el) continue;
 if (el.__vue__) enqueue(el.__vue__, "vue#" + i);
 if (el.__vue_app__) enqueue(el.__vue_app__, "vueApp#" + i);
 if (el.__vueParentComponent) enqueue(el.__vueParentComponent, "vueComp#" + i);
+if (el._x_dataStack) enqueue(el._x_dataStack, "alpine#" + i);
+if (el.__svelte_meta || el.${'$'}${'$'}) enqueue(el.${'$'}${'$'} || el.__svelte_meta, "svelte#" + i);
 var ks = Object.keys(el);
-for (var j = 0; j < ks.length && j < 20; j++) {
+for (var j = 0; j < ks.length && j < 24; j++) {
 var k = ks[j];
 if (k.indexOf("__reactFiber") === 0 || k.indexOf("__reactProps") === 0 || k.indexOf("__reactContainer") === 0) {
-enqueue(el[k], "react#" + i + "." + k.slice(0, 12));
+var fRoot = el[k];
+enqueue(fRoot, "react#" + i);
+// Walk React Fiber memoizedState hook chains (useState/useReducer) up to 32 hooks deep!
+var fNodes = [fRoot];
+var fVisited = 0;
+while (fNodes.length > 0 && fVisited < 24) {
+var fn = fNodes.shift();
+fVisited++;
+if (!fn || typeof fn !== "object") continue;
+var hs = fn.memoizedState;
+var hStep = 0;
+while (hs && typeof hs === "object" && hStep < 32) {
+enqueue(hs, "reactHook#" + i + "_" + fVisited + "_" + hStep);
+hs = hs.next;
+hStep++;
+}
+if (fn.child) fNodes.push(fn.child);
+if (fn.sibling && fNodes.length < 24) fNodes.push(fn.sibling);
+}
 }
 }
 }
@@ -5992,6 +6371,9 @@ enqueue(el[k], "react#" + i + "." + k.slice(0, 12));
 }
 function isWebsiteChromePath(fullPath) {
 var p = String(fullPath || "").toLowerCase();
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_12 = """
 return /^(window\.)?(screen|navigator|location|history|performance|visualviewport|document|style|inner|outer|scroll|page[xy]|client|offset|crazygames|pokisdk|gtag|analytics|adsbygoogle|gpt|pbjs)/i.test(p) ||
 /(header|navbar|footer|sidebar|cookiebanner|consent|adunit|tooltip|dropdown|modal|carousel)/i.test(p);
 }

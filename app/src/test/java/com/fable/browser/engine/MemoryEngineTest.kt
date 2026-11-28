@@ -258,4 +258,22 @@ class MemoryEngineTest {
         assertEquals("none", mergedA.optString("failureReason"))
         assertTrue(mergedA.optBoolean("typeInspectOk"))
     }
+
+    @Test
+    fun mergeMultiFrameClickPlayAndNovaLiveAuditFields() {
+        val cp1 = """{"ok":true,"clicked":false}"""
+        val cp2 = """{"ok":true,"clicked":true,"label":"Play Now"}"""
+        val mergedCp = org.json.JSONObject(WebsiteMemoryEngine.mergeMultiFrameResults(listOf(cp1, cp2), "clickPlay"))
+        assertTrue(mergedCp.optBoolean("clicked"))
+        assertEquals("Play Now", mergedCp.optString("label"))
+
+        val la1 = """{"ok":true,"frameId":"f0","totalHits":10,"gameHits":3,"wrapperHits":7,"canvasHits":1,"deepFreezeOk":false}"""
+        val la2 = """{"ok":true,"frameId":"f1","totalHits":15,"gameHits":15,"wrapperHits":0,"canvasHits":2,"deepFreezeOk":true}"""
+        val mergedLa = org.json.JSONObject(WebsiteMemoryEngine.mergeMultiFrameResults(listOf(la1, la2), "liveAudit"))
+        assertEquals(25, mergedLa.optInt("totalHits"))
+        assertEquals(18, mergedLa.optInt("gameHits"))
+        assertEquals(7, mergedLa.optInt("wrapperHits"))
+        assertEquals(3, mergedLa.optInt("canvasHits"))
+        assertTrue(mergedLa.optBoolean("deepFreezeOk"))
+    }
 }

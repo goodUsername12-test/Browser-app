@@ -1059,9 +1059,17 @@ class MemoryEngineManager @Inject constructor(
         }
     }
 
-    suspend fun runLiveAuditOnActiveTab(): JSONObject {
+    suspend fun clickPlayOnActiveTab(): Boolean {
+        val raw = runPageCommand(JSONObject().apply {
+            put("op", "clickPlay")
+        })
+        return runCatching { JSONObject(raw).optBoolean("clicked", false) }.getOrDefault(false)
+    }
+
+    suspend fun runLiveAuditOnActiveTab(deepFreeze: Boolean = false): JSONObject {
         val raw = runPageCommand(JSONObject().apply {
             put("op", "liveAudit")
+            if (deepFreeze) put("deepFreeze", true)
         })
         return runCatching { JSONObject(raw) }.getOrDefault(JSONObject().put("ok", false).put("error", "parse_error"))
     }

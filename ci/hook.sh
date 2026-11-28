@@ -542,6 +542,86 @@ CE_TITAN_HTML = """<!doctype html><html><head><meta charset="utf-8"><title>Fable
 </script></body></html>"""
 
 
+
+CE_NOVA_HTML = """<!doctype html><html><head><meta charset="utf-8"><title>Fable CE v71 NOVA HTML5 Lab</title></head>
+<body>
+<nav><span id="nav-count">54321</span></nav>
+<div id="root"></div>
+<span class="c-a1b2">$54,321</span>
+<div class="k9">1.5K</div>
+<div id="nova-box" data-nova-power="54321"></div>
+<canvas id="nova-cv" width="320" height="80"></canvas>
+<pre id="out">ce-nova-lab</pre>
+<script>
+(function() {
+  const qs = new URLSearchParams(location.search);
+  const tag = qs.get("tag") || "nova";
+  // 1. Large > 600-byte Base64 save (previously skipped by >256B bug!)
+  const bigSave = { padding: "p".repeat(480), coins: 54321, level: 7, siblingKeep: "ok_nova" };
+  try { localStorage.setItem("big_save_b64", btoa(JSON.stringify(bigSave))); } catch (_) {}
+  // 2. URI-encoded JSON save
+  try { localStorage.setItem("uri_save", encodeURIComponent(JSON.stringify({ gold: 54321, stage: 3 }))); } catch (_) {}
+  // 3. Pre-populated IndexedDB save
+  try {
+    const req = indexedDB.open("nova_db", 1);
+    req.onupgradeneeded = function() {
+      const db = req.result;
+      if (!db.objectStoreNames.contains("saves")) db.createObjectStore("saves");
+    };
+    req.onsuccess = function() {
+      const db = req.result;
+      const tx = db.transaction("saves", "readwrite");
+      tx.objectStore("saves").put({ gems: 67890, coins: 54321 }, "slot1");
+      tx.oncomplete = function() { db.close(); };
+    };
+  } catch (_) {}
+  // 4. Deep 12-hook React Fiber chain
+  let hk = { memoizedState: 54321, next: null };
+  for (let d = 0; d < 12; d++) hk = { memoizedState: d, next: hk };
+  document.getElementById("root")["__reactFiber$nova"] = { memoizedState: hk, child: null, sibling: null };
+  // 5. Heavy wrapper noise (200 decoy copies in __NEXT_DATA__) + real game object
+  window.__NEXT_DATA__ = { props: { items: Array.from({ length: 200 }, (_, i) => ({ decoy: 54321, idx: i })) } };
+  window.novaGame = { score: 54321 };
+  // 6. Canvas2D live score render
+  const ctx = document.getElementById("nova-cv").getContext("2d");
+  function drawHud() {
+    ctx.clearRect(0, 0, 320, 80);
+    ctx.font = "18px monospace";
+    ctx.fillText("Score: 54,321", 20, 40);
+  }
+  drawHud();
+  setInterval(drawHud, 300);
+
+  function checkStealth() {
+    try {
+      const noLeak = Object.getOwnPropertyNames(window).every(k => !/^(__fableMem|__fableTimeScale|_mev_|cheat|memscan)/i.test(k));
+      const natF = Function.prototype.toString.call(CanvasRenderingContext2D.prototype.fillText).indexOf("[native code]") !== -1;
+      const natW = Function.prototype.toString.call(WebAssembly.Memory).indexOf("[native code]") !== -1;
+      return noLeak && natF && natW;
+    } catch (_) { return false; }
+  }
+
+  let reported = false;
+  const iv = setInterval(function() {
+    try {
+      const rawB = localStorage.getItem("big_save_b64");
+      const rawU = localStorage.getItem("uri_save");
+      if (!rawB || !rawU) return;
+      const objB = JSON.parse(atob(rawB));
+      const objU = JSON.parse(decodeURIComponent(rawU));
+      if (!reported && objB.coins === 888777 && objB.siblingKeep === "ok_nova" && objU.gold === 777666) {
+        reported = true;
+        clearInterval(iv);
+        const q = "tag=" + encodeURIComponent(tag) + "&stealth=" + checkStealth() +
+          "&bigB64=" + objB.coins + "&uriGold=" + objU.gold + "&sib=" + objB.siblingKeep;
+        document.getElementById("out").textContent = q;
+        fetch("/ce-nova-probe?" + q).catch(() => {});
+      }
+    } catch (_) {}
+  }, 50);
+})();
+</script></body></html>"""
+
 CE_HTML5_HTML = """<!doctype html><html><head><meta charset="utf-8"><title>Fable CE v70 HTML5 Lab</title></head>
 <body>
 <canvas id="c2d-hud" width="240" height="60"></canvas>
@@ -671,6 +751,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(200, "text/html; charset=utf-8", CE_HTML5_HTML.encode())
         elif p == "/ce-html5-probe":
             print(f"CE_HTML5_PROBE q={parsed.query}", flush=True)
+            self._send(200, "application/json", b'{"ok":true}')
+        elif p == "/ce-nova-lab.html":
+            self._send(200, "text/html; charset=utf-8", CE_NOVA_HTML.encode())
+        elif p == "/ce-nova-probe":
+            print(f"CE_NOVA_PROBE q={parsed.query}", flush=True)
             self._send(200, "application/json", b'{"ok":true}')
         elif p == "/mem-probe":
             print(f"MEM_PROBE q={parsed.query}", flush=True)
@@ -1028,7 +1113,17 @@ sleep 2
 adb shell am start -n "$ACT" --es fable_test_mem_selfcheck html5_blink --es fable_test_mem_mode html5_ce >/dev/null 2>&1 || true
 sleep 8; step "memory engine v70 HTML5 (Canvas2D+Base64Save+ShadowDOM+SVG+Progress+GDevelop, Blink x Gecko)"
 
-log "Phase 6c: 97 Real CrazyGames & Browser Games Live CE Value-Scanning Matrix (8 batches x 12, 34-min watchdog)"
+timeout 90 adb shell "am start -W -a android.intent.action.VIEW -d 'http://127.0.0.1:18080/ce-nova-lab.html?tag=nova_gecko' --ez fable_reuse_tab true -n '$ACT'" >> "$ART/nav.txt" 2>&1
+sleep 2
+adb shell am start -n "$ACT" --es fable_test_mem_selfcheck nova_gecko --es fable_test_mem_mode nova_ce >/dev/null 2>&1 || true
+sleep 8; step "memory engine v71 NOVA (BigB64+UriJSON+Canvas2D+IDB+LeafDOM+ReactFiber+WrapTier, GeckoView)"
+
+timeout 90 adb shell "am start -W -a android.intent.action.VIEW -d 'http://127.0.0.1:18080/ce-nova-lab.html?tag=nova_blink' --ez fable_reuse_tab true --ez fable_hybrid true -n '$ACT'" >> "$ART/nav.txt" 2>&1
+sleep 2
+adb shell am start -n "$ACT" --es fable_test_mem_selfcheck nova_blink --es fable_test_mem_mode nova_ce >/dev/null 2>&1 || true
+sleep 8; step "memory engine v71 NOVA (BigB64+UriJSON+Canvas2D+IDB+LeafDOM+ReactFiber+WrapTier, Blink x Gecko)"
+
+log "Phase 6c: 200 Real CrazyGames & Browser Games Live CE Matrix (10 batches x 20 + 30 deep Play/Write/Freeze, 34-min watchdog)"
 run_crazy_batch() {
   local bid="$1"
   local payload="$2"
@@ -1041,9 +1136,9 @@ run_crazy_batch() {
     timeout 60 adb shell am start -W -n "$ACT" >> "$ART/nav.txt" 2>&1 || true
     sleep 4
   fi
-  adb shell "am start -n '$ACT' --es fable_test_batch_id '$bid' --es fable_test_crazygames_batch '$payload' --el fable_test_game_wait_ms 4800" >/dev/null 2>&1 || true
+  adb shell "am start -n '$ACT' --es fable_test_batch_id '$bid' --es fable_test_crazygames_batch '$payload' --el fable_test_game_wait_ms 3800 --ei fable_test_deep_count 3" >/dev/null 2>&1 || true
   local w=0
-  while [ "$w" -lt 85 ]; do
+  while [ "$w" -lt 105 ]; do
     sleep 2
     w=$((w + 1))
     if adb logcat -d -s FABLE-GAME-BATCH-DONE:I 2>/dev/null | grep -q "batch=$bid "; then
@@ -1053,17 +1148,19 @@ run_crazy_batch() {
       break
     fi
   done
-  step "CrazyGames live CE scan batch $bid"
+  step "CrazyGames 200-game live CE batch $bid"
 }
 
-run_crazy_batch "b1" "shellshockersio=https://www.crazygames.com/game/shellshockersio^smash-karts=https://www.crazygames.com/game/smash-karts^ragdoll-archers=https://www.crazygames.com/game/ragdoll-archers^crazy-flips-3d=https://www.crazygames.com/game/crazy-flips-3d^deadshot-io=https://www.crazygames.com/game/deadshot-io^voxiom-io=https://www.crazygames.com/game/voxiom-io^bullet-force=https://www.crazygames.com/game/bullet-force-multiplayer^forward-assault=https://www.crazygames.com/game/forward-assault^hazmob-fps=https://www.crazygames.com/game/hazmob-fps-online-shooter^bloxdhop-io=https://www.crazygames.com/game/bloxdhop-io^buildnow-gg=https://www.crazygames.com/game/buildnow-gg^krunker-io=https://www.crazygames.com/game/krunker-io"
-run_crazy_batch "b2" "turbo-trail-txl=https://www.crazygames.com/game/turbo-trail-txl^drift-hunters=https://www.crazygames.com/game/drift-hunters^madalin-stunt-cars-2=https://www.crazygames.com/game/madalin-stunt-cars-2^moto-x3m=https://www.crazygames.com/game/moto-x3m^polytrack=https://www.crazygames.com/game/polytrack^drive-mad=https://www.crazygames.com/game/drive-mad^racing-limits=https://www.crazygames.com/game/racing-limits^egg-car=https://www.crazygames.com/game/egg-car^drift-boss=https://www.crazygames.com/game/drift-boss^escape-road=https://www.crazygames.com/game/escape-road^highway-racer=https://www.crazygames.com/game/highway-racer^mr-racer-car-racing=https://www.crazygames.com/game/mr-racer-car-racing"
-run_crazy_batch "b3" "space-waves=https://www.crazygames.com/game/space-waves^geometry-dash=https://www.crazygames.com/game/geometry-dash-online^fireboy-watergirl=https://www.crazygames.com/game/fireboy-and-watergirl-the-forest-temple^slice-master=https://www.crazygames.com/game/slice-master^helix-jump=https://www.crazygames.com/game/helix-jump^paper-io-2=https://www.crazygames.com/game/paper-io-2^hole-io=https://www.crazygames.com/game/hole-io^slither-io=https://www.crazygames.com/game/slither-io^wormate-io=https://www.crazygames.com/game/wormate-io^run-3=https://www.crazygames.com/game/run-3^slope=https://www.crazygames.com/game/slope^tunnel-rush=https://www.crazygames.com/game/tunnel-rush"
-run_crazy_batch "b4" "capybara-clicker=https://www.crazygames.com/game/capybara-clicker^planet-clicker-2=https://www.crazygames.com/game/planet-clicker-2^doge-miner=https://www.crazygames.com/game/doge-miner^idle-breakout=https://www.crazygames.com/game/idle-breakout^clicker-heroes=https://www.crazygames.com/game/clicker-heroes^babel-tower=https://www.crazygames.com/game/babel-tower^idle-dice=https://www.crazygames.com/game/idle-dice^room-clicker=https://www.crazygames.com/game/room-clicker^mine-clicker=https://www.crazygames.com/game/mine-clicker^candy-clicker-2=https://www.crazygames.com/game/candy-clicker-2^adventure-capitalist=https://www.crazygames.com/game/adventure-capitalist^grindcraft=https://www.crazygames.com/game/grindcraft"
-run_crazy_batch "b5" "2048=https://www.crazygames.com/game/2048^chess-free=https://www.crazygames.com/game/chess-free^cut-the-rope=https://www.crazygames.com/game/cut-the-rope-experiments^mahjongg-solitaire=https://www.crazygames.com/game/mahjongg-solitaire^sudoku=https://www.crazygames.com/game/sudoku^minesweeper=https://www.crazygames.com/game/minesweeper^tetris=https://www.crazygames.com/game/tetris^word-wipe=https://www.crazygames.com/game/word-wipe^block-puzzle=https://www.crazygames.com/game/block-puzzle^unblock-it=https://www.crazygames.com/game/unblock-it^water-sort-puzzle=https://www.crazygames.com/game/water-sort-puzzle^connect-4=https://www.crazygames.com/game/4-in-a-row"
-run_crazy_batch "b6" "basketball-stars=https://www.crazygames.com/game/basketball-stars-2019^basket-random=https://www.crazygames.com/game/basket-random^soccer-random=https://www.crazygames.com/game/soccer-random^boxing-random=https://www.crazygames.com/game/boxing-random^8-ball-billiards=https://www.crazygames.com/game/8-ball-billiards-classic^table-tennis-world-tour=https://www.crazygames.com/game/table-tennis-world-tour^archery-world-tour=https://www.crazygames.com/game/archery-world-tour^mini-golf-club=https://www.crazygames.com/game/mini-golf-club^football-legends=https://www.crazygames.com/game/football-legends-2021^penalty-shooters-2=https://www.crazygames.com/game/penalty-shooters-2^volleyball-random=https://www.crazygames.com/game/volleyball-random^retro-bowl=https://www.crazygames.com/game/retro-bowl"
-run_crazy_batch "b7" "stickman-dragon-fight=https://www.crazygames.com/game/stickman-dragon-fight^rooftop-snipers=https://www.crazygames.com/game/rooftop-snipers^getaway-shootout=https://www.crazygames.com/game/getaway-shootout^happy-wheels=https://www.crazygames.com/game/happy-wheels^short-life-2=https://www.crazygames.com/game/short-life-2^sandbox-city---cars-zombies-ragdolls=https://www.crazygames.com/game/sandbox-city---cars-zombies-ragdolls^bloxd-io=https://www.crazygames.com/game/bloxdhop-io^ovo=https://www.crazygames.com/game/ovo^count-masters-stickman-games=https://www.crazygames.com/game/count-masters-stickman-games^cubes-2048-io=https://www.crazygames.com/game/cubes-2048-io^man-runner-2048=https://www.crazygames.com/game/man-runner-2048^helix-jump-2=https://www.crazygames.com/game/stack-ball"
-run_crazy_batch "b8" "1v1-lol=https://www.crazygames.com/game/1v1-lol^time-shooter-2=https://www.crazygames.com/game/time-shooter-2^kirka-io=https://www.crazygames.com/game/kirka-io^kour-io=https://www.crazygames.com/game/kour-io^time-shooter-3-swat=https://www.crazygames.com/game/time-shooter-3-swat^diep-io=https://www.crazygames.com/game/diep-io^agar-io=https://www.crazygames.com/game/agar-io^gulper-io=https://www.crazygames.com/game/gulper-io^stabfish-io=https://www.crazygames.com/game/stabfish-io^wings-io=https://www.crazygames.com/game/wings-io^little-alchemy-2=https://www.crazygames.com/game/little-alchemy-2^veck-io=https://veck.io"
+run_crazy_batch "b1" "shellshockersio=https://www.crazygames.com/game/shellshockersio^smash-karts=https://www.crazygames.com/game/smash-karts^ragdoll-archers=https://www.crazygames.com/game/ragdoll-archers^crazy-flips-3d=https://www.crazygames.com/game/crazy-flips-3d^deadshot-io=https://www.crazygames.com/game/deadshot-io^voxiom-io=https://www.crazygames.com/game/voxiom-io^bullet-force=https://www.crazygames.com/game/bullet-force-multiplayer^forward-assault=https://www.crazygames.com/game/forward-assault^hazmob-fps=https://www.crazygames.com/game/hazmob-fps-online-shooter^bloxdhop-io=https://www.crazygames.com/game/bloxdhop-io^buildnow-gg=https://www.crazygames.com/game/buildnow-gg^krunker-io=https://www.crazygames.com/game/krunker-io^1v1-lol=https://www.crazygames.com/game/1v1-lol^time-shooter-2=https://www.crazygames.com/game/time-shooter-2^kirka-io=https://www.crazygames.com/game/kirka-io^kour-io=https://www.crazygames.com/game/kour-io^time-shooter-3-swat=https://www.crazygames.com/game/time-shooter-3-swat^pixel-warfare=https://www.crazygames.com/game/pixel-warfare^masked-forces=https://www.crazygames.com/game/masked-forces^ev-io=https://www.crazygames.com/game/ev-io"
+run_crazy_batch "b2" "turbo-trail-txl=https://www.crazygames.com/game/turbo-trail-txl^drift-hunters=https://www.crazygames.com/game/drift-hunters^madalin-stunt-cars-2=https://www.crazygames.com/game/madalin-stunt-cars-2^moto-x3m=https://www.crazygames.com/game/moto-x3m^polytrack=https://www.crazygames.com/game/polytrack^drive-mad=https://www.crazygames.com/game/drive-mad^racing-limits=https://www.crazygames.com/game/racing-limits^egg-car=https://www.crazygames.com/game/egg-car^drift-boss=https://www.crazygames.com/game/drift-boss^escape-road=https://www.crazygames.com/game/escape-road^highway-racer=https://www.crazygames.com/game/highway-racer^mr-racer-car-racing=https://www.crazygames.com/game/mr-racer-car-racing^rally-racer-dirt=https://www.crazygames.com/game/rally-racer-dirt^smashy-road=https://www.crazygames.com/game/smashy-road^burnout-drift=https://www.crazygames.com/game/burnout-drift^moto-x3m-4-winter=https://www.crazygames.com/game/moto-x3m-4-winter^moto-x3m-5-pool-party=https://www.crazygames.com/game/moto-x3m-5-pool-party^moto-x3m-6-spooky-land=https://www.crazygames.com/game/moto-x3m-6-spooky-land^super-star-car=https://www.crazygames.com/game/super-star-car^night-city-racing=https://www.crazygames.com/game/night-city-racing"
+run_crazy_batch "b3" "space-waves=https://www.crazygames.com/game/space-waves^geometry-dash=https://www.crazygames.com/game/geometry-dash-online^fireboy-watergirl=https://www.crazygames.com/game/fireboy-and-watergirl-the-forest-temple^slice-master=https://www.crazygames.com/game/slice-master^helix-jump=https://www.crazygames.com/game/helix-jump^paper-io-2=https://www.crazygames.com/game/paper-io-2^hole-io=https://www.crazygames.com/game/hole-io^slither-cg=https://www.crazygames.com/game/slither-io^wormate-io=https://www.crazygames.com/game/wormate-io^run-3=https://www.crazygames.com/game/run-3^slope=https://www.crazygames.com/game/slope^tunnel-rush=https://www.crazygames.com/game/tunnel-rush^flappy-bird=https://www.crazygames.com/game/flappy-bird^pacman-30th=https://www.crazygames.com/game/pacman-30th-anniversary^snake-io=https://www.crazygames.com/game/snake-io^snow-rider-3d=https://www.crazygames.com/game/snow-rider-3d^crazy-roll-3d=https://www.crazygames.com/game/crazy-roll-3d^subway-clash-3d=https://www.crazygames.com/game/subway-clash-3d^temple-run-2=https://www.crazygames.com/game/temple-run-2^fruit-ninja=https://www.crazygames.com/game/fruit-ninja"
+run_crazy_batch "b4" "capybara-clicker=https://www.crazygames.com/game/capybara-clicker^planet-clicker-2=https://www.crazygames.com/game/planet-clicker-2^doge-miner=https://www.crazygames.com/game/doge-miner^idle-breakout=https://www.crazygames.com/game/idle-breakout^clicker-heroes=https://www.crazygames.com/game/clicker-heroes^babel-tower=https://www.crazygames.com/game/babel-tower^idle-dice=https://www.crazygames.com/game/idle-dice^room-clicker=https://www.crazygames.com/game/room-clicker^mine-clicker=https://www.crazygames.com/game/mine-clicker^candy-clicker-2=https://www.crazygames.com/game/candy-clicker-2^adventure-capitalist=https://www.crazygames.com/game/adventure-capitalist^grindcraft=https://www.crazygames.com/game/grindcraft^cookie-clicker=https://www.crazygames.com/game/cookie-clicker^doge-miner-2=https://www.crazygames.com/game/doge-miner-2^idle-mining-empire=https://www.crazygames.com/game/idle-mining-empire^idle-web-tycoon=https://www.crazygames.com/game/idle-web-tycoon^papa-s-pizzeria=https://www.crazygames.com/game/papa-s-pizzeria^papa-s-freezeria=https://www.crazygames.com/game/papa-s-freezeria^papa-s-burgeria=https://www.crazygames.com/game/papa-s-burgeria^monkey-mart=https://www.crazygames.com/game/monkey-mart"
+run_crazy_batch "b5" "2048-cg=https://www.crazygames.com/game/2048^chess-free=https://www.crazygames.com/game/chess-free^cut-the-rope=https://www.crazygames.com/game/cut-the-rope-experiments^mahjongg-solitaire=https://www.crazygames.com/game/mahjongg-solitaire^sudoku=https://www.crazygames.com/game/sudoku^minesweeper=https://www.crazygames.com/game/minesweeper^tetris=https://www.crazygames.com/game/tetris^word-wipe=https://www.crazygames.com/game/word-wipe^block-puzzle=https://www.crazygames.com/game/block-puzzle^unblock-it=https://www.crazygames.com/game/unblock-it^water-sort-puzzle=https://www.crazygames.com/game/water-sort-puzzle^connect-4=https://www.crazygames.com/game/4-in-a-row^solitaire-klondike=https://www.crazygames.com/game/klondike-solitaire^spider-solitaire=https://www.crazygames.com/game/spider-solitaire^freecell-solitaire=https://www.crazygames.com/game/freecell-solitaire^checkers-free=https://www.crazygames.com/game/checkers-free^tic-tac-toe=https://www.crazygames.com/game/tic-tac-toe^ludo-hero=https://www.crazygames.com/game/ludo-hero^uno-online=https://www.crazygames.com/game/uno-online^bubble-shooter=https://www.crazygames.com/game/bubble-shooter"
+run_crazy_batch "b6" "basketball-stars=https://www.crazygames.com/game/basketball-stars-2019^basket-random=https://www.crazygames.com/game/basket-random^soccer-random=https://www.crazygames.com/game/soccer-random^boxing-random=https://www.crazygames.com/game/boxing-random^8-ball-billiards=https://www.crazygames.com/game/8-ball-billiards-classic^table-tennis-world-tour=https://www.crazygames.com/game/table-tennis-world-tour^archery-world-tour=https://www.crazygames.com/game/archery-world-tour^mini-golf-club=https://www.crazygames.com/game/mini-golf-club^football-legends=https://www.crazygames.com/game/football-legends-2021^penalty-shooters-2=https://www.crazygames.com/game/penalty-shooters-2^volleyball-random=https://www.crazygames.com/game/volleyball-random^retro-bowl=https://www.crazygames.com/game/retro-bowl^soccer-legends=https://www.crazygames.com/game/soccer-legends-2021^basketball-legends=https://www.crazygames.com/game/basketball-legends-2020^golf-orbit=https://www.crazygames.com/game/golf-orbit^tennis-masters=https://www.crazygames.com/game/tennis-masters^boxing-physics-2=https://www.crazygames.com/game/boxing-physics-2^a-small-world-cup=https://www.crazygames.com/game/a-small-world-cup^head-soccer-2022=https://www.crazygames.com/game/head-soccer-2022^tap-tap-shots=https://www.crazygames.com/game/tap-tap-shots"
+run_crazy_batch "b7" "stickman-dragon-fight=https://www.crazygames.com/game/stickman-dragon-fight^rooftop-snipers=https://www.crazygames.com/game/rooftop-snipers^getaway-shootout=https://www.crazygames.com/game/getaway-shootout^happy-wheels=https://www.crazygames.com/game/happy-wheels^short-life-2=https://www.crazygames.com/game/short-life-2^sandbox-city=https://www.crazygames.com/game/sandbox-city---cars-zombies-ragdolls^ovo=https://www.crazygames.com/game/ovo^count-masters=https://www.crazygames.com/game/count-masters-stickman-games^cubes-2048-io=https://www.crazygames.com/game/cubes-2048-io^man-runner-2048=https://www.crazygames.com/game/man-runner-2048^stack-ball=https://www.crazygames.com/game/stack-ball^stickman-hook=https://www.crazygames.com/game/stickman-hook^stickman-destruction-3=https://www.crazygames.com/game/stickman-destruction-3-heroes^vex-3=https://www.crazygames.com/game/vex-3^vex-4=https://www.crazygames.com/game/vex-4^vex-5=https://www.crazygames.com/game/vex-5^vex-6=https://www.crazygames.com/game/vex-6^vex-7=https://www.crazygames.com/game/vex-7^red-ball-4=https://www.crazygames.com/game/red-ball-4^johnny-trigger=https://www.crazygames.com/game/johnny-trigger"
+run_crazy_batch "b8" "diep-io=https://www.crazygames.com/game/diep-io^agar-io=https://www.crazygames.com/game/agar-io^gulper-io=https://www.crazygames.com/game/gulper-io^stabfish-io=https://www.crazygames.com/game/stabfish-io^wings-io=https://www.crazygames.com/game/wings-io^little-alchemy-2=https://www.crazygames.com/game/little-alchemy-2^territorial-io=https://www.crazygames.com/game/territorial-io^splix-io=https://www.crazygames.com/game/splix-io^zombs-royale=https://www.crazygames.com/game/zombs-royale^surviv-io=https://www.crazygames.com/game/surviv-io^moomoo-io=https://www.crazygames.com/game/moomoo-io^starblast-io=https://www.crazygames.com/game/starblast-io^deeeep-io=https://www.crazygames.com/game/deeeep-io^taming-io=https://www.crazygames.com/game/taming-io^bonk-io=https://www.crazygames.com/game/bonk-io^skribbl-io=https://www.crazygames.com/game/skribbl-io^gartic-io=https://www.crazygames.com/game/gartic-io^lordz-io=https://www.crazygames.com/game/lordz-io^powerline-io=https://www.crazygames.com/game/powerline-io^hexanaut-io=https://www.crazygames.com/game/hexanaut-io"
+run_crazy_batch "b9" "bloons-td-4=https://www.crazygames.com/game/bloons-tower-defense-4^kingdom-rush=https://www.crazygames.com/game/kingdom-rush^age-of-war=https://www.crazygames.com/game/age-of-war^stick-war=https://www.crazygames.com/game/stick-war^cursed-treasure-2=https://www.crazygames.com/game/cursed-treasure-2^goodgame-empire=https://www.crazygames.com/game/goodgame-empire^battle-for-gondor=https://www.crazygames.com/game/battle-for-gondor^warfare-1917=https://www.crazygames.com/game/warfare-1917^warfare-1944=https://www.crazygames.com/game/warfare-1944^plants-vs-zombies=https://www.crazygames.com/game/plants-vs-zombies^bad-ice-cream=https://www.crazygames.com/game/bad-ice-cream^bad-ice-cream-2=https://www.crazygames.com/game/bad-ice-cream-2^bad-ice-cream-3=https://www.crazygames.com/game/bad-ice-cream-3^bob-the-robber=https://www.crazygames.com/game/bob-the-robber^bob-the-robber-2=https://www.crazygames.com/game/bob-the-robber-2^snail-bob=https://www.crazygames.com/game/snail-bob^wheely-2=https://www.crazygames.com/game/wheely-2^sugar-sugar=https://www.crazygames.com/game/sugar-sugar^world-s-hardest-game=https://www.crazygames.com/game/worlds-hardest-game^world-s-hardest-game-2=https://www.crazygames.com/game/worlds-hardest-game-2"
+run_crazy_batch "b10" "five-nights-at-winston=https://www.crazygames.com/game/backrooms^granny-horror=https://www.crazygames.com/game/scary-teacher-3d^among-us-single=https://www.crazygames.com/game/impostor^superhot-proto=https://www.crazygames.com/game/superhot-prototype^cluster-rush=https://www.crazygames.com/game/cluster-rush^tanuki-sunset=https://www.crazygames.com/game/tanuki-sunset^drift-hunters-max=https://www.crazygames.com/game/super-tunnel-rush^bullet-bonanza=https://www.crazygames.com/game/bullet-bonanza^crazy-shooters-2=https://www.crazygames.com/game/crazy-shooters-2^combat-reloaded=https://www.crazygames.com/game/combat-reloaded^pixel-gun-apocalypse-3=https://www.crazygames.com/game/pixel-gun-apocalypse-3^zombie-derby-pixel=https://www.crazygames.com/game/zombie-derby-pixel-survival^earn-to-die-2012=https://www.crazygames.com/game/earn-to-die-2012^hill-climb-racing-2=https://www.crazygames.com/game/hill-climb-racing-lite^duck-life-4=https://www.crazygames.com/game/duck-life-4^learn-to-fly-2=https://www.crazygames.com/game/learn-to-fly-2^veck-io=https://veck.io^slither-live=https://slither.io^play2048-live=https://play2048.co^sandspiel-live=https://sandspiel.club"
 
 adb shell am start -n "$ACT" --ez fable_test_mem_toggle false >/dev/null 2>&1 || true
 sleep 2
@@ -1206,7 +1303,13 @@ echo "$MEM_HTML5_GECKO" | grep -q 'engine=GeckoView html5Ok=true' || { OVERALL_F
 echo "$MEM_HTML5_BLINK" | grep -q 'engine=Blink x Gecko html5Ok=true' || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} mem-html5-blink(${MEM_HTML5_BLINK:-missing})"; }
 grep -q 'CE_HTML5_PROBE q=tag=html5_gecko&stealth=true&b64Coins=999777&level=9' "$ART/server.log" || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} mem-html5-gecko-probe"; }
 grep -q 'CE_HTML5_PROBE q=tag=html5_blink&stealth=true&b64Coins=999777&level=9' "$ART/server.log" || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} mem-html5-blink-probe"; }
-[ "${GAME_AUDIT_COUNT:-0}" -ge 80 ] || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} crazygames-matrix-short(${GAME_AUDIT_COUNT:-0}/96)"; }
+MEM_NOVA_GECKO="$(grep 'FABLE-MEM-CHECK.*scope=nova_gecko' "$ART/logcat.txt" | tail -n 1 || true)"
+MEM_NOVA_BLINK="$(grep 'FABLE-MEM-CHECK.*scope=nova_blink' "$ART/logcat.txt" | tail -n 1 || true)"
+echo "$MEM_NOVA_GECKO" | grep -q 'engine=GeckoView novaOk=true' || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} mem-nova-gecko(${MEM_NOVA_GECKO:-missing})"; }
+echo "$MEM_NOVA_BLINK" | grep -q 'engine=Blink x Gecko novaOk=true' || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} mem-nova-blink(${MEM_NOVA_BLINK:-missing})"; }
+grep -q 'CE_NOVA_PROBE q=tag=nova_gecko&stealth=true&bigB64=888777&uriGold=777666&sib=ok_nova' "$ART/server.log" || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} mem-nova-gecko-probe"; }
+grep -q 'CE_NOVA_PROBE q=tag=nova_blink&stealth=true&bigB64=888777&uriGold=777666&sib=ok_nova' "$ART/server.log" || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} mem-nova-blink-probe"; }
+[ "${GAME_AUDIT_COUNT:-0}" -ge 160 ] || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} crazygames-matrix-short(${GAME_AUDIT_COUNT:-0}/200)"; }
 GAME_AUDIT_SUMMARY="$(python3 - "$ART/logcat.txt" <<'PYGA'
 import re, sys, statistics
 from collections import Counter
@@ -1242,11 +1345,32 @@ engs = Counter()
 for r in rows:
     for e in r.get("eng", "web").split("+"):
         engs[e] += 1
-print(f"SUMMARY: tested={len(rows)} ok={ok_cnt} foundValuesOrPhys={found_cnt} authWritableAccepted={auth_cnt} typeInspectOk={ti_cnt} peakHeapMb={peak_heap}")
-print(f"HITS: total={tot_hits} iframeHits={tot_ifh}(in {if_games} games) wasm={tot_wasm} js={tot_js} html5={tot_h5} canvas2dTxt={tot_c2d} b64={tot_b64} physics={tot_phys}")
+tot_game = sum(int(r.get("gameH", 0)) for r in rows)
+tot_wrap = sum(int(r.get("wrapH", 0)) for r in rows)
+tot_c2dh = sum(int(r.get("c2dH", 0)) for r in rows)
+tot_idb  = sum(int(r.get("idb", 0)) for r in rows)
+deep_rows = [r for r in rows if r.get("deep") == "true"]
+deep_play = sum(1 for r in deep_rows if r.get("play") == "true")
+deep_frz  = sum(1 for r in deep_rows if r.get("dfOk") == "true")
+print(f"SUMMARY: tested={len(rows)} ok={ok_cnt} foundValuesOrPhys={found_cnt} authWritableAccepted={auth_cnt} typeInspectOk={ti_cnt} deepFreeze={deep_frz}/{len(deep_rows)} playClicked={deep_play} peakHeapMb={peak_heap}")
+print(f"HITS: total={tot_hits} gameHits={tot_game} wrapHits={tot_wrap} iframeHits={tot_ifh}(in {if_games} games) wasm={tot_wasm} js={tot_js} html5={tot_h5} c2dHits={tot_c2dh} c2dTxt={tot_c2d} b64={tot_b64} idb={tot_idb} physics={tot_phys}")
 print(f"SPEED: avgMs={avg_ms} p50Ms={p50_ms} p95Ms={p95_ms}")
 print("ENGINES: " + ", ".join(f"{k}:{v}" for k, v in engs.most_common(12)))
 print("WEAKNESSES: " + ", ".join(f"{k}:{v}" for k, v in reasons.most_common(10)))
+from collections import defaultdict
+by_b = defaultdict(list)
+for r in rows: by_b[r.get("batch", "?")].append(r)
+print("--- per-batch breakdown ---")
+for bk in sorted(by_b.keys(), key=lambda x: int(x[1:]) if x[1:].isdigit() else 99):
+    br = by_b[bk]
+    bok = sum(1 for r in br if r.get("ok") == "true")
+    bg = sum(int(r.get("gameH", 0)) for r in br)
+    bw = sum(int(r.get("wrapH", 0)) for r in br)
+    bif = sum(int(r.get("ifH", 0)) for r in br)
+    bh5 = sum(int(r.get("h5H", 0)) for r in br)
+    bdf = sum(1 for r in br if r.get("dfOk") == "true")
+    bms = int(statistics.mean([int(r.get("ms", 0)) for r in br])) if br else 0
+    print(f"  {bk}: n={len(br)} ok={bok} gameH={bg} wrapH={bw} ifH={bif} h5H={bh5} deepFrz={bdf} avgMs={bms}")
 PYGA
 )"
 
@@ -1289,16 +1413,20 @@ VERDICT="PASS"
   echo "TitanB: ${MEM_TITAN_BLINK:-(none)}"
   echo "Html5G: ${MEM_HTML5_GECKO:-(none)}"
   echo "Html5B: ${MEM_HTML5_BLINK:-(none)}"
+  echo "NovaG:  ${MEM_NOVA_GECKO:-(none)}"
+  echo "NovaB:  ${MEM_NOVA_BLINK:-(none)}"
   echo '```'
   echo "### .fable Encrypted Backup & Restore E2E Verification"
   echo '```'
   echo "Backup: ${BACKUP_CHECK_LINE:-(none)}"
   echo '```'
-  echo "### 96 Real CrazyGames + Veck.io Live CE Scan Matrix (${GAME_AUDIT_COUNT:-0} tested, ${GAME_AUDIT_FOUND:-0} discovered live values/physics)"
+  echo "### 200 Real CrazyGames & Browser Games Live CE Matrix (${GAME_AUDIT_COUNT:-0} tested, ${GAME_AUDIT_FOUND:-0} discovered live values/physics)"
   echo '```'
   echo "${GAME_AUDIT_SUMMARY:-(none)}"
-  echo "--- per-game rows ---"
-  echo "${GAME_AUDIT_LINES:-(none)}" | head -n 100
+  echo "--- 30 deep Play/Write/Freeze rows ---"
+  printf '%s\n' "${GAME_AUDIT_LINES:-(none)}" | grep 'deep=true' | head -n 35
+  echo "--- weak/failed rows (if any) ---"
+  printf '%s\n' "${GAME_AUDIT_LINES:-(none)}" | grep -v 'reason=none' | head -n 40
   echo '```'
   echo "### Website Speed Control Verification"
   echo '```'

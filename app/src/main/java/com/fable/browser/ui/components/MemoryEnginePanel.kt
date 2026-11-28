@@ -959,14 +959,19 @@ fun MemoryEnginePanel(
                         if (state.results.isNotEmpty()) {
                             val filteredResults = remember(state.results, sourceFilter, state.minAuthorityFilter, state.hideUiNoise) {
                                 val base = when (sourceFilter) {
+                                    "game" -> state.results.filter { it.role != "ui" && it.role != "wrapper" }
                                     "wasm" -> state.results.filter { it.kind == "wasm" }
                                     "buf" -> state.results.filter { it.kind == "ab" || it.kind == "ta" }
-                                    "js" -> state.results.filter { it.kind == "js" || it.kind == "map" || it.kind.startsWith("ls") || it.kind.startsWith("ss") }
+                                    "html5" -> state.results.filter { it.kind == "dom" || it.kind == "canvas2d" }
+                                    "canvas" -> state.results.filter { it.kind == "canvas2d" }
+                                    "store" -> state.results.filter { it.kind.startsWith("ls") || it.kind.startsWith("ss") || it.kind == "idb" }
+                                    "js" -> state.results.filter { it.kind == "js" || it.kind == "map" }
                                     "iframe" -> state.results.filter { it.addr.startsWith("@") }
+                                    "wrapper" -> state.results.filter { it.role == "wrapper" }
                                     else -> state.results
                                 }
                                 base.filter {
-                                    (!state.hideUiNoise || it.role != "ui") &&
+                                    (!state.hideUiNoise || (it.role != "ui" && it.role != "wrapper")) &&
                                     (state.minAuthorityFilter <= 0 || it.score >= state.minAuthorityFilter)
                                 }
                             }
@@ -976,29 +981,42 @@ fun MemoryEnginePanel(
                             val effCount = if (selCount > 0) selCount else visibleSlice.size
 
                             if (state.scope == MemScope.PAGE_WASM) {
+                                val gameCntR = state.results.count { it.role != "ui" && it.role != "wrapper" }
                                 val wasmCntR = state.results.count { it.kind == "wasm" }
                                 val bufCntR = state.results.count { it.kind == "ab" || it.kind == "ta" }
-                                val jsCntR = state.results.count { it.kind == "js" || it.kind == "map" || it.kind.startsWith("ls") || it.kind.startsWith("ss") }
+                                val h5CntR = state.results.count { it.kind == "dom" || it.kind == "canvas2d" }
+                                val c2dCntR = state.results.count { it.kind == "canvas2d" }
+                                val stCntR = state.results.count { it.kind.startsWith("ls") || it.kind.startsWith("ss") || it.kind == "idb" }
+                                val jsCntR = state.results.count { it.kind == "js" || it.kind == "map" }
                                 val iframeCntR = state.results.count { it.addr.startsWith("@") }
+                                val wrapCntR = state.results.count { it.role == "wrapper" }
                                 val filterOpts = buildList {
                                     add("all" to "All (${state.results.size})")
+                                    if (gameCntR > 0 && gameCntR < state.results.size) add("game" to "Game ($gameCntR)")
                                     if (wasmCntR > 0) add("wasm" to "WASM ($wasmCntR)")
                                     if (bufCntR > 0) add("buf" to "Buf ($bufCntR)")
+                                    if (h5CntR > 0) add("html5" to "HTML5 ($h5CntR)")
+                                    if (c2dCntR > 0) add("canvas" to "Canvas ($c2dCntR)")
+                                    if (stCntR > 0) add("store" to "Store ($stCntR)")
                                     if (jsCntR > 0) add("js" to "JS ($jsCntR)")
                                     if (iframeCntR > 0) add("iframe" to "Iframe ($iframeCntR)")
+                                    if (wrapCntR > 0) add("wrapper" to "Wrap ($wrapCntR)")
                                 }
                                 if (filterOpts.size > 2) {
                                     Spacer(Modifier.height((4f * s).dp))
-                                    Row(horizontalArrangement = Arrangement.spacedBy((3f * s).dp), modifier = Modifier.fillMaxWidth()) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy((4f * s).dp),
+                                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                                    ) {
                                         filterOpts.forEach { (key, lbl) ->
                                             val active = sourceFilter == key
                                             Surface(
                                                 shape = RoundedCornerShape((6f * s).dp),
                                                 color = if (active) Color(0xFF0284C7) else Color(0xFF1E293B),
-                                                modifier = Modifier.weight(1f).heightIn(min = (22f * s).dp).clickable { sourceFilter = key }
+                                                modifier = Modifier.heightIn(min = (22f * s).dp).clickable { sourceFilter = key }
                                             ) {
-                                                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = (3f * s).dp)) {
-                                                    Text(text = lbl, color = Color.White, fontSize = fsTiny, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = (7f * s).dp, vertical = (2f * s).dp)) {
+                                                    Text(text = lbl, color = Color.White, fontSize = fsTiny, maxLines = 1)
                                                 }
                                             }
                                         }
@@ -1133,7 +1151,10 @@ fun MemoryEnginePanel(
                                                 val roleTag = when (item.role) {
                                                     "wasm" -> "[WASM] "
                                                     "buf" -> "[BUF] "
+                                                    "canvas_hud" -> "[CANVAS] "
+                                                    "ui_state" -> "[DOM] "
                                                     "ui" -> "[UI?] "
+                                                    "wrapper" -> "[WRAP] "
                                                     "store" -> "[STORE] "
                                                     else -> if (item.score >= 88) "[GAME] " else ""
                                                 }
@@ -1147,6 +1168,10 @@ fun MemoryEnginePanel(
                                                     text = tagPrefix,
                                                     color = when (item.role) {
                                                         "ui" -> Color(0xFFFBBF24)
+                                                        "wrapper" -> Color(0xFF94A3B8)
+                                                        "canvas_hud" -> Color(0xFFF59E0B)
+                                                        "ui_state" -> Color(0xFF38BDF8)
+                                                        "store" -> Color(0xFF34D399)
                                                         "wasm" -> Color(0xFF67E8F9)
                                                         else -> if (item.score >= 88) Color(0xFF6EE7B7) else Color(0xFF93C5FD)
                                                     },

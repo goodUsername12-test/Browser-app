@@ -437,23 +437,34 @@ class MainActivity : FragmentActivity() {
                             } else {
                                 tabManager.tabs.value.filter { it.id != curTab.id }.forEach { tabManager.closeTab(it.id) }
                             }
+                            val deepLimit = intent.getIntExtra("fable_test_deep_count", 3).coerceIn(0, pairs.size)
                             var passCnt = 0
                             var authCnt = 0
+                            var deepOkCnt = 0
                             for ((idx, pair) in pairs.withIndex()) {
                                 val (slug, gameUrl) = pair
+                                val isDeep = idx < deepLimit
                                 memoryEngineManager.unfreezeAll()
                                 memoryEngineManager.clearWatchList()
                                 memoryEngineManager.resetScan()
                                 tabManager.load(curTab, gameUrl)
-                                // Smart load-completion wait: min 2.2s, exits early once page finishes + 1.4s JS/WASM settle
-                                kotlinx.coroutines.delay(2200L)
-                                var waited = 2200L
-                                while (curTab.isLoading.value && waited < maxWaitMs) {
-                                    kotlinx.coroutines.delay(250L)
-                                    waited += 250L
+                                val minWait = if (isDeep) 1800L else 1200L
+                                val capWait = if (isDeep) maxWaitMs else minOf(maxWaitMs, 3200L)
+                                kotlinx.coroutines.delay(minWait)
+                                var waited = minWait
+                                while (curTab.isLoading.value && waited < capWait) {
+                                    kotlinx.coroutines.delay(200L)
+                                    waited += 200L
                                 }
-                                kotlinx.coroutines.delay(1400L)
-                                val audit = memoryEngineManager.runLiveAuditOnActiveTab()
+                                var playClicked = false
+                                if (isDeep) {
+                                    kotlinx.coroutines.delay(500L)
+                                    playClicked = memoryEngineManager.clickPlayOnActiveTab()
+                                    kotlinx.coroutines.delay(if (playClicked) 1400L else 600L)
+                                } else {
+                                    kotlinx.coroutines.delay(650L)
+                                }
+                                val audit = memoryEngineManager.runLiveAuditOnActiveTab(deepFreeze = isDeep)
                                 val ok = audit.optBoolean("ok", false)
                                 val tot = audit.optInt("totalHits", 0)
                                 val ifh = audit.optInt("iframeHits", 0)
@@ -461,6 +472,10 @@ class MainActivity : FragmentActivity() {
                                 val jh = audit.optInt("jsHits", 0)
                                 val h5 = audit.optInt("html5Hits", 0)
                                 val c2d = audit.optInt("canvasTexts", 0)
+                                val c2dH = audit.optInt("canvasHits", 0)
+                                val gH = audit.optInt("gameHits", 0)
+                                val wH = audit.optInt("wrapperHits", 0)
+                                val dfOk = audit.optBoolean("deepFreezeOk", false)
                                 val b64 = audit.optInt("b64Hits", 0)
                                 val idb = audit.optInt("idbHits", 0)
                                 val ph = audit.optInt("physicsCount", 0)
@@ -483,9 +498,10 @@ class MainActivity : FragmentActivity() {
                                 val heapMb = (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1024 * 1024)
                                 if (ok && (tot > 0 || ph > 0)) passCnt++
                                 if (ok && authW && authA) authCnt++
+                                if (isDeep && dfOk) deepOkCnt++
                                 android.util.Log.i(
                                     "FABLE-GAME-AUDIT",
-                                    "batch=$batchId i=${idx + 1}/${pairs.size} slug=$slug ok=$ok hits=$tot ifH=$ifh wasmH=$wh jsH=$jh h5H=$h5 c2d=$c2d b64=$b64 idb=$idb phys=$ph mir=$mir tiOk=$tiOk authW=$authW authA=$authA authV=$authV wasm=$wc buf=$bc wk=$wkc f=$fc q=$qUsed eng=$engList ms=$msScan heapMb=$heapMb reason=$reason"
+                                    "batch=$batchId i=${idx + 1}/${pairs.size} slug=$slug deep=$isDeep play=$playClicked dfOk=$dfOk ok=$ok hits=$tot gameH=$gH wrapH=$wH ifH=$ifh wasmH=$wh jsH=$jh h5H=$h5 c2dH=$c2dH c2d=$c2d b64=$b64 idb=$idb phys=$ph mir=$mir tiOk=$tiOk authW=$authW authA=$authA authV=$authV wasm=$wc buf=$bc wk=$wkc f=$fc q=$qUsed eng=$engList ms=$msScan heapMb=$heapMb reason=$reason"
                                 )
                             }
                             runCatching { curTab.retainedBlinkView?.clearCache(false) }
@@ -1086,6 +1102,70 @@ class MainActivity : FragmentActivity() {
                                 android.util.Log.i(
                                     "FABLE-MEM-CHECK",
                                     "scope=$scopeName engine=$engLblH html5Ok=$html5Ok b64=${b64Hit != null} b64WriteOk=$b64WriteOk shadow=${shadowHit != null} svg=${svgHit != null} prog=${progHit != null} gdjs=${gdHit != null} c2dOk=$c2dOk"
+                                )
+                                memoryEngineManager.clearWatchList()
+                                memoryEngineManager.resetScan()
+                            } else if (intent.getStringExtra("fable_test_mem_mode") == "nova_ce") {
+                                suspend fun waitScanDoneN() {
+                                    var wc = 0
+                                    while (wc < 45) {
+                                        kotlinx.coroutines.delay(120)
+                                        wc++
+                                        if (!memoryEngineManager.state.value.busy && wc >= 2) break
+                                    }
+                                }
+                                memoryEngineManager.clearWatchList()
+                                memoryEngineManager.setScanTimeoutSec(20)
+                                memoryEngineManager.setScope(com.fable.browser.engine.MemScope.PAGE_WASM)
+                                memoryEngineManager.setDataType(com.fable.browser.engine.MemDataType.AUTO)
+                                memoryEngineManager.setScanType(com.fable.browser.engine.MemScanType.EXACT)
+                                kotlinx.coroutines.delay(450)
+                                memoryEngineManager.firstScan("54321")
+                                waitScanDoneN()
+                                val resN = memoryEngineManager.state.value.results
+                                val bigB64Hit = resN.firstOrNull { it.addr.contains("ls:b64:big_save_b64\$.coins") }
+                                val uriHit = resN.firstOrNull { it.addr.contains("ls:uri:uri_save\$.gold") }
+                                val c2dHit = resN.firstOrNull { it.kind == "canvas2d" }
+                                val leafHit = resN.firstOrNull { it.addr.contains(".c-a1b2") }
+                                val dataHit = resN.firstOrNull { it.addr.contains("data-nova-power") }
+                                val idbHit = resN.firstOrNull { it.kind == "idb" && it.addr.contains("nova_db") }
+                                val reactHit = resN.firstOrNull { it.addr.contains("reactHook#") }
+                                val gameHit = resN.firstOrNull { it.addr.contains("js:novaGame.score") }
+                                val wrapHit = resN.firstOrNull { it.addr.contains("__NEXT_DATA__") }
+                                val wrapRankedLow = (gameHit != null) && (wrapHit == null || (wrapHit.role == "wrapper" && gameHit.score > wrapHit.score))
+
+                                var bigB64W = false
+                                if (bigB64Hit != null) {
+                                    memoryEngineManager.addToWatch(bigB64Hit, "BigB64")
+                                    val wb = memoryEngineManager.state.value.watchList.lastOrNull()
+                                    if (wb != null) {
+                                        memoryEngineManager.setWatchValue(wb.id, "888777")
+                                        kotlinx.coroutines.delay(350)
+                                        bigB64W = true
+                                    }
+                                }
+                                var uriW = false
+                                if (uriHit != null) {
+                                    memoryEngineManager.addToWatch(uriHit, "UriSave")
+                                    val wu = memoryEngineManager.state.value.watchList.lastOrNull()
+                                    if (wu != null) {
+                                        memoryEngineManager.setWatchValue(wu.id, "777666")
+                                        kotlinx.coroutines.delay(350)
+                                        uriW = true
+                                    }
+                                }
+                                // Test compact suffix ("1.5K" -> 1500)
+                                memoryEngineManager.firstScan("1500")
+                                waitScanDoneN()
+                                val suffixOk = memoryEngineManager.state.value.results.any { it.addr.contains(".k9") }
+
+                                val novaOk = (bigB64Hit != null) && bigB64W && (uriHit != null) && uriW &&
+                                    (c2dHit != null) && (leafHit != null) && (dataHit != null) &&
+                                    (reactHit != null) && wrapRankedLow && suffixOk
+                                val engLblN = memoryEngineManager.state.value.activeEngineLabel
+                                android.util.Log.i(
+                                    "FABLE-MEM-CHECK",
+                                    "scope=$scopeName engine=$engLblN novaOk=$novaOk bigB64=${bigB64Hit != null} uri=${uriHit != null} c2dHit=${c2dHit != null} leaf=${leafHit != null} data=${dataHit != null} idb=${idbHit != null} react=${reactHit != null} wrapLow=$wrapRankedLow suffix=$suffixOk"
                                 )
                                 memoryEngineManager.clearWatchList()
                                 memoryEngineManager.resetScan()

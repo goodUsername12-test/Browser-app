@@ -829,7 +829,7 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
                     }
                     val isPureGameStart = HybridEngineBridge.isPure3dGameUrl(url.orEmpty())
                     NativeFastEngine.setGameBoost(isPureGameStart)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                         runCatching { view.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false) }
                     }
                     HighRefreshRateEnforcer.applyToViewTree(view)

@@ -372,7 +372,7 @@ class MainActivity : FragmentActivity() {
                             if (tab != null) {
                                 tab.manualHybridOverride = true
                                 tab.updateHybridBlink(true)
-                                tabManager.loadUrl(urlSp)
+                                tabManager.load(tab, urlSp)
                                 kotlinx.coroutines.delay(5500)
                                 val wv = tab.retainedBlinkView
                                 if (wv != null) {

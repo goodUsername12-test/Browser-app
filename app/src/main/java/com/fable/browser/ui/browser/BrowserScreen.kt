@@ -1018,7 +1018,7 @@ private fun IsolatedPerfOverlayHud(
 
 @Composable
 private fun IsolatedCaptureHud(
-    captureStateFlow: kotlinx.coroutines.flow.StateFlow<com.fable.browser.engine.CaptureSessionState>,
+    captureStateFlow: kotlinx.coroutines.flow.StateFlow<com.fable.browser.engine.CaptureUiState>,
     onPause: () -> Unit,
     onResume: () -> Unit,
     onStopAndSave: () -> Unit,

@@ -367,31 +367,38 @@ class MainActivity : FragmentActivity() {
                     }
                     intent.getBooleanExtra("fable_test_speedometer", false) -> {
                         lifecycleScope.launch {
-                            val urlSp = intent.getStringExtra("fable_test_speedometer_url") ?: "https://browserbench.org/Speedometer3.1/"
+                            val urlSp = intent.getStringExtra("fable_test_speedometer_url")
+                                ?: "https://browserbench.org/Speedometer3.1/?suites=TodoMVC-JavaScript-ES6-Webpack-Complex-DOM,TodoMVC-React-Complex-DOM,Charts-chartjs&iterationCount=3&startAutomatically=true"
                             val tab = tabManager.activeTab
                             if (tab != null) {
                                 tab.manualHybridOverride = true
                                 tab.updateHybridBlink(true)
                                 tabManager.load(tab, urlSp)
-                                kotlinx.coroutines.delay(5500)
+                                kotlinx.coroutines.delay(5000)
                                 val wv = tab.retainedBlinkView
                                 if (wv != null) {
                                     wv.evaluateJavascript(
-                                        "(function(){try{var b=document.querySelector('button.start-tests-button')||document.querySelector('button');if(b){b.click();return 'clicked:'+(b.textContent||'').trim();}return 'no-btn:'+document.title;}catch(e){return 'err:'+e;}})()"
+                                        "(function(){try{if(location.hash!=='#running'&&location.hash!=='#summary'){var b=document.querySelector('button.start-tests-button')||document.querySelector('button');if(b){b.click();return 'clicked:'+(b.textContent||'').trim();}}return 'auto:'+location.hash;}catch(e){return 'err:'+e;}})()"
                                     ) { res ->
                                         android.util.Log.i("FABLE-SPEEDOMETER", "start=$res url=$urlSp")
                                     }
+                                    var finished = false
                                     for (tick in 1..14) {
-                                        kotlinx.coroutines.delay(5000)
+                                        kotlinx.coroutines.delay(4500)
                                         val heapMb = ((Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1024L * 1024L)).toInt()
                                         wv.evaluateJavascript(
-                                            "(function(){try{var r=document.getElementById('result-number');var p=document.getElementById('progress-completed')||document.getElementById('info-label')||document.querySelector('.progress');var s=r?(r.textContent||'').trim():'';var pt=p?(p.textContent||'').trim():'';var st=(window.benchmarkClient&&window.benchmarkClient._metrics&&window.benchmarkClient._metrics.Score)?window.benchmarkClient._metrics.Score.mean:'';return JSON.stringify({title:document.title,score:s||String(st||''),progress:pt.slice(0,60),url:location.href});}catch(e){return 'err:'+e;}})()"
+                                            "(function(){try{var r=document.getElementById('result-number');var s=r?(r.textContent||'').trim():'';var st=(window.benchmarkClient&&window.benchmarkClient._metrics&&window.benchmarkClient._metrics.Score)?window.benchmarkClient._metrics.Score.mean:'';var outScore=s||(st?Number(st).toFixed(2):'');return JSON.stringify({title:document.title,score:outScore,hash:location.hash});}catch(e){return 'err:'+e;}})()"
                                         ) { res ->
                                             android.util.Log.i("FABLE-SPEEDOMETER", "tick=$tick heapMb=$heapMb state=$res")
+                                            if (res != null && res.contains("#summary")) finished = true
                                         }
+                                        if (finished) break
                                     }
+                                    tabManager.load(tab, "about:blank")
+                                    tab.manualHybridOverride = null
                                 } else {
                                     android.util.Log.i("FABLE-SPEEDOMETER", "status=no-blink-webview")
+                                    tab.manualHybridOverride = null
                                 }
                             }
                         }

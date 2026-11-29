@@ -1368,13 +1368,7 @@ class TabManager @Inject constructor(
                         unload(tab)
                         evicted++
                     } else {
-                        runCatching {
-                            val wv = tab.retainedBlinkView
-                            wv?.onPause()
-                            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                                wv?.setRendererPriorityPolicy(android.webkit.WebView.RENDERER_PRIORITY_WAIVED, true)
-                            }
-                        }
+                        runCatching { tab.retainedBlinkView?.onPause() }
                     }
                 } else {
                     unload(tab)

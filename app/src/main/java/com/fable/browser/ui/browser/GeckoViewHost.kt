@@ -695,7 +695,7 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
             }
             webViewClient = object : WebViewClient() {
                 @Volatile private var cachedDocHost: String? = null
-                @Volatile private var docStartBootstrapInstalled: Boolean = false
+                @Volatile private var docStartAlreadyRan: Boolean = false
 
                 override fun shouldInterceptRequest(
                     view: WebView,
@@ -829,19 +829,15 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
                     }
                     val isPureGameStart = HybridEngineBridge.isPure3dGameUrl(url.orEmpty())
                     NativeFastEngine.setGameBoost(isPureGameStart)
-                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                        runCatching { view.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false) }
-                    }
                     HighRefreshRateEnforcer.applyToViewTree(view)
                     tab.updateLoading(true)
                     tab.updateCanGoBack(view.canGoBack())
                     tab.updateCanGoForward(view.canGoForward())
                     val boot = tab.hybridBootstrapProvider?.invoke(url.orEmpty()).orEmpty()
                     if (boot.isNotEmpty()) {
-                        val installed = com.fable.browser.engine.FableWebGpuManager.installDocumentStartBootstrap(view, boot)
-                        docStartBootstrapInstalled = installed
-                        // Only evaluate directly if DOCUMENT_START_SCRIPT is unavailable or this is the very first navigation before doc_start ran
-                        if (!installed) {
+                        val dsState = com.fable.browser.engine.FableWebGpuManager.installDocumentStartBootstrap(view, boot)
+                        docStartAlreadyRan = (dsState == com.fable.browser.engine.FableWebGpuManager.DOC_START_ALREADY_ACTIVE)
+                        if (!docStartAlreadyRan) {
                             runCatching { view.evaluateJavascript(boot, null) }
                         }
                     }
@@ -873,19 +869,10 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
                     val isPureGameFin = HybridEngineBridge.isPure3dGameUrl(url.orEmpty())
                     NativeFastEngine.setGameBoost(isPureGameFin)
                     HighRefreshRateEnforcer.applyToViewTree(view)
-                    if (!docStartBootstrapInstalled) {
+                    if (!docStartAlreadyRan) {
                         val boot = tab.hybridBootstrapProvider?.invoke(url.orEmpty()).orEmpty()
                         if (boot.isNotEmpty()) {
                             runCatching { view.evaluateJavascript(boot, null) }
-                        }
-                    } else {
-                        // Tiny 90-byte safety fallback only if page loaded before document_start was registered on the initial blank WebView
-                        val curUrlStr = url.orEmpty()
-                        view.evaluateJavascript("(function(){return window.__fableHybridBootstrapped?1:0;})()") { res ->
-                            if (res != "1") {
-                                val boot = tab.hybridBootstrapProvider?.invoke(curUrlStr).orEmpty()
-                                if (boot.isNotEmpty()) runCatching { view.evaluateJavascript(boot, null) }
-                            }
                         }
                     }
                     val zPct = tab.currentTextZoomPercent.coerceIn(50, 200)
@@ -1299,7 +1286,10 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
                         com.fable.browser.engine.FableWebGpuManager.installDocumentStartBootstrap(wv, freshBoot)
                         if (curSettings?.memoryEngineEnabled == true) {
                             val memBoot = com.fable.browser.engine.WebsiteMemoryEngine.buildBootstrapScript(curSettings)
-                            if (memBoot.isNotBlank()) wv.evaluateJavascript(memBoot, null)
+                            if (memBoot.isNotBlank()) {
+                    com.fable.browser.engine.FableWebGpuManager.installDocumentStartBootstrap(wv, memBoot)
+                    wv.evaluateJavascript(memBoot, null)
+                }
                         } else {
                             wv.evaluateJavascript(resetJs, null)
                         }

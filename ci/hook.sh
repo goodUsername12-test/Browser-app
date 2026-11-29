@@ -1169,9 +1169,10 @@ sleep 3
 adb shell am start -n "$ACT" --ez fable_test_mem_trim true >/dev/null 2>&1 || true
 sleep 2; step "background Blink WebView trim & eviction self-check"
 
-# Live Speedometer 3.1 public benchmark probe on Blink x Gecko (75s window)
-adb shell am start -n "$ACT" --ez fable_test_speedometer true --es fable_test_speedometer_url "https://browserbench.org/Speedometer3.1/" >/dev/null 2>&1 || true
-sleep 78; step "Speedometer 3.1 live benchmark probe (Blink x Gecko)"
+# Live Speedometer 3.1 public benchmark on Blink x Gecko (official focused suites so it completes with real score on software lavapipe!)
+adb shell am start -n "$ACT" --ez fable_test_speedometer true --es fable_test_speedometer_url "https://browserbench.org/Speedometer3.1/?suites=TodoMVC-JavaScript-ES6-Webpack-Complex-DOM,TodoMVC-React-Complex-DOM,Charts-chartjs&iterationCount=3&startAutomatically=true" >/dev/null 2>&1 || true
+sleep 72; step "Speedometer 3.1 live benchmark (Blink x Gecko)"
+adb shell dumpsys gfxinfo "$PKG" > "$ART/gfxinfo.txt" 2>/dev/null || true
 
 log "Phase 3: Privacy ON vs OFF Verification"
 timeout 90 adb shell "am start -W -a android.intent.action.VIEW -d 'http://127.0.0.1:18080/privacy.html?utm_source=ci_on&fbclid=abc123&keep=1' -n '$ACT'" >> "$ART/nav.txt" 2>&1

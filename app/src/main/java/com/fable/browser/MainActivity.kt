@@ -349,6 +349,32 @@ class MainActivity : FragmentActivity() {
                     intent.getBooleanExtra("fable_perf_dump", false) -> {
                         com.fable.browser.engine.PerformanceTelemetry.dumpSummary("debug_intent")
                     }
+                    intent.getBooleanExtra("fable_test_tab_switch", false) -> {
+                        lifecycleScope.launch {
+                            val list = tabManager.tabs.value.filter { !it.isIncognito }
+                            val timesMs = ArrayList<Long>()
+                            if (list.size >= 2) {
+                                val origId = tabManager.activeTabId.value
+                                for (t in list.take(5)) {
+                                    kotlinx.coroutines.delay(420)
+                                    val t0 = android.os.SystemClock.elapsedRealtimeNanos()
+                                    tabManager.selectTab(t.id)
+                                    val dtMs = ((android.os.SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000L)
+                                    timesMs.add(dtMs)
+                                }
+                                if (origId != null) {
+                                    kotlinx.coroutines.delay(420)
+                                    tabManager.selectTab(origId)
+                                }
+                            }
+                            val avgMs = if (timesMs.isNotEmpty()) timesMs.average() else 0.0
+                            val maxMs = timesMs.maxOrNull() ?: 0L
+                            android.util.Log.i(
+                                "FABLE-TAB-SWITCH",
+                                "ok=${timesMs.isNotEmpty()} count=${timesMs.size} avgMs=${"%.2f".format(avgMs)} maxMs=$maxMs"
+                            )
+                        }
+                    }
                     intent.getBooleanExtra("fable_test_mem_trim", false) -> {
                         lifecycleScope.launch {
                             val heapBefore = ((Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1024L * 1024L)).toInt()
@@ -1265,6 +1291,8 @@ class MainActivity : FragmentActivity() {
                                 // 1. Value-Flow Graph starting from Canvas2D HUD hit -> must prove js:valkGame.rawCoins (x100)!
                                 var flowOk = false
                                 var flowCausalCnt = 0
+                                var flowRootAddr = "none"
+                                var flowRootProof = "none"
                                 if (c2dHit != null) {
                                     memoryEngineManager.addToWatch(c2dHit, "ValkHud")
                                     val wC2d = memoryEngineManager.state.value.watchList.lastOrNull()
@@ -1273,6 +1301,8 @@ class MainActivity : FragmentActivity() {
                                         kotlinx.coroutines.delay(750)
                                         val vf = memoryEngineManager.state.value.valueFlowReport
                                         flowCausalCnt = vf?.causalEdgeCount ?: 0
+                                        flowRootAddr = vf?.rootAddr ?: "none"
+                                        flowRootProof = vf?.rootProof ?: "none"
                                         flowOk = vf != null && vf.rootAddr.contains("valkGame.rawCoins") &&
                                             vf.rootProof == "proven-causal-root" && vf.causalEdgeCount >= 2
                                     }
@@ -1351,7 +1381,7 @@ class MainActivity : FragmentActivity() {
                                 val engLblV = memoryEngineManager.state.value.activeEngineLabel
                                 android.util.Log.i(
                                     "FABLE-MEM-CHECK",
-                                    "scope=$scopeName engine=$engLblV valkyrieOk=$valkyrieOk noSelfCap=$noSelfCap flowOk=$flowOk causal=$flowCausalCnt traceOk=$traceOk b64Frz=$b64FreezeOk b64Blk=$b64Blocked uriFrz=$uriFreezeOk structRe=$structReattachOk wmsg=${wmsgHit != null}"
+                                    "scope=$scopeName engine=$engLblV valkyrieOk=$valkyrieOk noSelfCap=$noSelfCap flowOk=$flowOk causal=$flowCausalCnt flowRoot=$flowRootAddr flowProof=$flowRootProof traceOk=$traceOk b64Frz=$b64FreezeOk b64Blk=$b64Blocked uriFrz=$uriFreezeOk structRe=$structReattachOk wmsg=${wmsgHit != null}"
                                 )
                                 memoryEngineManager.clearWatchList()
                                 memoryEngineManager.clearValueFlowReport()

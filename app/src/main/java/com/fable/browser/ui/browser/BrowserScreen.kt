@@ -179,7 +179,6 @@ fun BrowserScreen(
     val canGoBack = tab?.canGoBack?.collectAsStateWithLifecycle()?.value ?: false
     val canGoForward = tab?.canGoForward?.collectAsStateWithLifecycle()?.value ?: false
     val isSecure = tab?.isSecure?.collectAsStateWithLifecycle()?.value ?: true
-    val blockedCount = tab?.blockedCount?.collectAsStateWithLifecycle()?.value ?: 0
     val desktopMode = tab?.isDesktopMode?.collectAsStateWithLifecycle()?.value ?: false
     val hybridBlinkMode = tab?.isHybridBlink?.collectAsStateWithLifecycle()?.value ?: false
     val readerMode = tab?.isReaderMode?.collectAsStateWithLifecycle()?.value ?: false
@@ -277,13 +276,13 @@ fun BrowserScreen(
                     onPanic = viewModel::panicWipe,
                     onMenu = { menuOpen = true },
                     omnibox = { mod ->
-                        Omnibox(
+                        IsolatedOmnibox(
+                            tab = tab,
                             url = url,
                             text = omniboxText,
                             focused = omniboxFocused,
                             isSecure = isSecure && !UrlUtils.isInsecure(url),
                             incognito = incognito,
-                            blockedCount = blockedCount,
                             engineLabel = settings.searchEngine.label,
                             onTextChange = viewModel::onOmniboxChange,
                             onFocusChange = viewModel::onOmniboxFocus,
@@ -295,13 +294,13 @@ fun BrowserScreen(
                     }
                 )
             } else {
-                Omnibox(
+                IsolatedOmnibox(
+                    tab = tab,
                     url = url,
                     text = omniboxText,
                     focused = omniboxFocused,
                     isSecure = isSecure && !UrlUtils.isInsecure(url),
                     incognito = incognito,
-                    blockedCount = blockedCount,
                     engineLabel = settings.searchEngine.label,
                     onTextChange = viewModel::onOmniboxChange,
                     onFocusChange = viewModel::onOmniboxFocus,
@@ -1039,4 +1038,38 @@ private fun IsolatedCaptureHud(
             modifier = modifier
         )
     }
+}
+
+@Composable
+private fun IsolatedOmnibox(
+    tab: BrowserTab?,
+    url: String,
+    text: String,
+    focused: Boolean,
+    isSecure: Boolean,
+    incognito: Boolean,
+    engineLabel: String,
+    onTextChange: (String) -> Unit,
+    onFocusChange: (Boolean) -> Unit,
+    onSubmit: () -> Unit,
+    onStartEditing: () -> Unit,
+    onShieldClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val blockedCount = tab?.blockedCount?.collectAsStateWithLifecycle()?.value ?: 0
+    Omnibox(
+        url = url,
+        text = text,
+        focused = focused,
+        isSecure = isSecure,
+        incognito = incognito,
+        blockedCount = blockedCount,
+        engineLabel = engineLabel,
+        onTextChange = onTextChange,
+        onFocusChange = onFocusChange,
+        onSubmit = onSubmit,
+        onStartEditing = onStartEditing,
+        onShieldClick = onShieldClick,
+        modifier = modifier
+    )
 }

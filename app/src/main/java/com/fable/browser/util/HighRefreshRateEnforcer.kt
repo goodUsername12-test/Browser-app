@@ -102,26 +102,41 @@ object HighRefreshRateEnforcer {
         }
     }
 
-    private fun setPowerSavingsBalanced(window: Window, balanced: Boolean) {
+    private const val VIEW_RATE_TAG = 0x7F0B4610
+
+    private val powerSavingsBalancedMethod: java.lang.reflect.Method? by lazy {
         if (Build.VERSION.SDK_INT >= 35) {
             runCatching {
-                val m = Window::class.java.getMethod("setFrameRatePowerSavingsBalanced", Boolean::class.javaPrimitiveType)
-                m.invoke(window, balanced)
-            }
-        }
+                Window::class.java.getMethod("setFrameRatePowerSavingsBalanced", Boolean::class.javaPrimitiveType)
+            }.getOrNull()
+        } else null
+    }
+
+    private val requestedFrameRateMethod: java.lang.reflect.Method? by lazy {
+        if (Build.VERSION.SDK_INT >= 34) {
+            runCatching {
+                View::class.java.getMethod("setRequestedFrameRate", Float::class.javaPrimitiveType)
+            }.getOrNull()
+        } else null
+    }
+
+    private fun setPowerSavingsBalanced(window: Window, balanced: Boolean) {
+        val m = powerSavingsBalancedMethod ?: return
+        runCatching { m.invoke(window, balanced) }
     }
 
     fun applyToViewTree(root: View?, rate: Float = targetRefreshRate) {
         if (root == null) return
         runCatching {
-            if (Build.VERSION.SDK_INT >= 34) {
-                runCatching {
-                    val m = View::class.java.getMethod("setRequestedFrameRate", Float::class.javaPrimitiveType)
-                    m.invoke(root, rate)
+            val prevRate = root.getTag(VIEW_RATE_TAG) as? Float
+            if (prevRate != rate) {
+                requestedFrameRateMethod?.let { m ->
+                    runCatching { m.invoke(root, rate) }
                 }
-            }
-            if (root is SurfaceView) {
-                applyToSurface(root.holder?.surface, rate)
+                if (root is SurfaceView) {
+                    applyToSurface(root.holder?.surface, rate)
+                }
+                root.setTag(VIEW_RATE_TAG, rate)
             }
             if (root is ViewGroup) {
                 for (i in 0 until root.childCount) {

@@ -430,8 +430,10 @@ void boost_critical_engine_threads(bool enabled, bool heavy_burst = false) noexc
         }
 
         if (!enabled) {
-            if (starts_with_ci(comm, "Gecko") || starts_with_ci(comm, "WR")) {
-                setpriority(PRIO_PROCESS, static_cast<id_t>(tid), 2);
+            if (starts_with_ci(comm, "Gecko") || starts_with_ci(comm, "WR") ||
+                starts_with_ci(comm, "CrRendererMain") || starts_with_ci(comm, "CrGpuMain") ||
+                starts_with_ci(comm, "VizCompositor") || starts_with_ci(comm, "Compositor")) {
+                setpriority(PRIO_PROCESS, static_cast<id_t>(tid), 0);
             }
             pin_tid_to_mask(static_cast<pid_t>(tid), all_mask);
             continue;
@@ -531,13 +533,10 @@ bool apply_thread_boost(bool enabled) noexcept {
     g_game_boost_enabled.store(enabled, std::memory_order_relaxed);
     detect_cpu_topology();
     const pid_t self_tid = gettid();
-    if (enabled) {
-        prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
-    } else {
-        prctl(PR_SET_TIMERSLACK, 50000UL, 0UL, 0UL, 0UL);
+    const pid_t main_pid = getpid();
+    if (self_tid == main_pid) {
+        prctl(PR_SET_TIMERSLACK, enabled ? 1UL : 50000UL, 0UL, 0UL, 0UL);
     }
-    setpriority(PRIO_PROCESS, static_cast<id_t>(self_tid), enabled ? -19 : 0);
-    pin_tid_to_mask(self_tid, g_all_core_mask.load(std::memory_order_relaxed));
     boost_critical_engine_threads(enabled, false);
     return true;
 }
@@ -545,9 +544,9 @@ bool apply_thread_boost(bool enabled) noexcept {
 bool notify_heavy_load_burst() noexcept {
     detect_cpu_topology();
     const pid_t self_tid = gettid();
-    prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
-    setpriority(PRIO_PROCESS, static_cast<id_t>(self_tid), -20);
-    pin_tid_to_mask(self_tid, g_all_core_mask.load(std::memory_order_relaxed));
+    if (self_tid == getpid()) {
+        prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
+    }
     boost_critical_engine_threads(true, true);
     return true;
 }

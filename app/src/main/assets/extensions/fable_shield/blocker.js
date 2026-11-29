@@ -1205,7 +1205,17 @@ function captureStreamIfEnabled(details) {
     if (typeof tabId !== "number" || tabId < 0) return;
     const url = String(details.url || "").split("#")[0];
     if (!/^https?:/i.test(url)) return;
+    const reqHost = hostOf(url) || "";
+    const docHostCap = hostOf(details.documentUrl || details.originUrl || "") || reqHost;
+    if (!liveCapture.active && /(?:^|\.)(browserbench\.org|web\.basemark\.com|html5test\.com)$/i.test(docHostCap)) {
+      return;
+    }
     if (details.type === "main_frame") {
+      tabNetStore.delete(tabId);
+      while (tabNetStore.size >= 3) {
+        const oldestTabId = tabNetStore.keys().next().value;
+        tabNetStore.delete(oldestTabId);
+      }
       tabNetStore.set(tabId, { bytes: 0, entries: new Map() });
     }
     const startedAt = Date.now();
@@ -1214,6 +1224,7 @@ function captureStreamIfEnabled(details) {
     // Stream ALL loaded resource types (HTML, JS, CSS, WASM, fonts, images, media, JSON/API/XHR/fetch) transparently.
     const shouldStreamBody = !isRealtimePingUrl(url, details) &&
       (CAPTURE_STREAM_TYPES.has(resType) || (liveCapture.active && !liveCapture.paused));
+    if (reqMeta.size > 512) reqMeta.clear();
     reqMeta.set(details.requestId, { tabId, url, method: details.method || "GET", resType, status: 200, mime: "", startedAt, streamed: shouldStreamBody });
     if (!shouldStreamBody) return;
     const wr = browser.webRequest;

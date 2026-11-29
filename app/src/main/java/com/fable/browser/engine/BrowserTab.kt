@@ -99,6 +99,7 @@ class BrowserTab(
     @Volatile var fastAssetBypassEnabled: Boolean = true
     @Volatile var currentTextZoomPercent: Int = 100
     @Volatile var ecoBoostDisabled: Boolean = false
+    @Volatile var hybridCallbacksWired: Boolean = false
 
     @Volatile var retainedBlinkView: WebView? = null
     @Volatile var lastLoadedBlinkUrl: String = ""

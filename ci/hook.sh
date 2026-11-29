@@ -1154,8 +1154,10 @@ sleep 14; step "load local multi-asset page (Blink Combined)"; shot 3-blink-page
 adb shell am start -n "$ACT" --ez fable_perf_dump true >/dev/null 2>&1 || true
 sleep 2
 adb shell dumpsys gfxinfo "$PKG" > "$ART/gfxinfo.txt" 2>/dev/null || true
+adb shell am start -n "$ACT" --ez fable_test_perf_hud false >/dev/null 2>&1 || true
+sleep 1
 
-log "Phase 2b: Full-Stack Browser Benchmark (DOM/JS/Canvas2D/WebGL/WASM on GeckoView & Blink) + Memory Trim + Speedometer 3.1"
+log "Phase 2b: Full-Stack Browser Benchmark (DOM/JS/Canvas2D/WebGL/WASM on GeckoView & Blink) + Tab Switch + Memory Trim + Speedometer 3.1"
 timeout 90 adb shell "am start -W -a android.intent.action.VIEW -d 'http://127.0.0.1:18080/fable-bench.html?eng=gecko' --ez fable_reuse_tab true -n '$ACT'" >> "$ART/nav.txt" 2>&1
 sleep 7; step "FableBench full-stack benchmark (GeckoView)"
 timeout 90 adb shell "am start -W -a android.intent.action.VIEW -d 'http://127.0.0.1:18080/fable-bench.html?eng=blink' --ez fable_reuse_tab true --ez fable_hybrid true -n '$ACT'" >> "$ART/nav.txt" 2>&1
@@ -1166,6 +1168,8 @@ timeout 90 adb shell "am start -W -a android.intent.action.VIEW -d 'http://127.0
 sleep 3
 timeout 90 adb shell "am start -W -a android.intent.action.VIEW -d 'http://127.0.0.1:18080/index.html?bg=2' --ez fable_hybrid true -n '$ACT'" >> "$ART/nav.txt" 2>&1
 sleep 3
+adb shell am start -n "$ACT" --ez fable_test_tab_switch true >/dev/null 2>&1 || true
+sleep 4; step "multi-tab switching latency benchmark"
 adb shell am start -n "$ACT" --ez fable_test_mem_trim true >/dev/null 2>&1 || true
 sleep 2; step "background Blink WebView trim & eviction self-check"
 
@@ -1591,6 +1595,7 @@ grep -q 'CE_VALKYRIE_PROBE q=tag=valkyrie_gecko&stealth=true&b64=999888&keep=val
 grep -q 'CE_VALKYRIE_PROBE q=tag=valkyrie_blink&stealth=true&b64=999888&keep=valk_ok&uri=777555' "$ART/server.log" || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} mem-valkyrie-blink-probe"; }
 BENCH_GECKO="$(grep 'FABLE_BENCH_DONE q=eng=gecko' "$ART/server.log" | tail -n 1 || true)"
 BENCH_BLINK="$(grep 'FABLE_BENCH_DONE q=eng=blink' "$ART/server.log" | tail -n 1 || true)"
+TAB_SWITCH_LINE="$(grep 'FABLE-TAB-SWITCH' "$ART/logcat.txt" | tail -n 1 || true)"
 MEM_TRIM_LINE="$(grep 'FABLE-MEM-TRIM' "$ART/logcat.txt" | tail -n 1 || true)"
 SPEEDO_LINES="$(grep 'FABLE-SPEEDOMETER' "$ART/logcat.txt" | tail -n 6 || true)"
 [ -n "$BENCH_GECKO" ] || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} fable-bench-gecko"; }
@@ -1681,6 +1686,7 @@ VERDICT="PASS"
   echo '```'
   echo "FableBench Gecko: ${BENCH_GECKO:-(none)}"
   echo "FableBench Blink: ${BENCH_BLINK:-(none)}"
+  echo "Tab Switch:       ${TAB_SWITCH_LINE:-(none)}"
   echo "Memory Trim:      ${MEM_TRIM_LINE:-(none)}"
   echo "--- Speedometer 3.1 Live ---"
   echo "${SPEEDO_LINES:-(none)}"

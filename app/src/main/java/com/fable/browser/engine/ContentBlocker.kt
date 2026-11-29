@@ -106,7 +106,7 @@ class ContentBlocker @Inject constructor(@ApplicationContext private val context
     data class FilterList(val file: String, val title: String, val url: String)
 
     @Volatile private var filters: FilterSet? = null
-    @Volatile private var cachedRulesJson: JSONObject? = null
+    @Volatile private var cachedRulesJson: java.lang.ref.SoftReference<JSONObject>? = null
     private val loadLock = Mutex()
     private val updateLock = Mutex()
 
@@ -208,7 +208,7 @@ class ContentBlocker @Inject constructor(@ApplicationContext private val context
     fun cosmeticCount(): Int = filters?.cosmeticCount ?: 0
 
     fun rulesJson(): JSONObject {
-        cachedRulesJson?.let { return it }
+        cachedRulesJson?.get()?.let { return it }
         val f = filters
         val built = JSONObject().apply {
             put("type", "rules")
@@ -225,7 +225,7 @@ class ContentBlocker @Inject constructor(@ApplicationContext private val context
             put("cosmeticExceptions", exceptions)
             put("genericHideDomains", JSONArray(f?.genericHideDomains?.toList() ?: emptyList<String>()))
         }
-        if (f != null) cachedRulesJson = built
+        if (f != null) cachedRulesJson = java.lang.ref.SoftReference(built)
         return built
     }
 

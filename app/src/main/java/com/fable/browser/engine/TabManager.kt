@@ -626,12 +626,20 @@ class TabManager @Inject constructor(
         return tab
     }
 
+    private fun hasPendingSiteRestore(pageUrl: String): Boolean {
+        if (!pageUrl.startsWith("http", ignoreCase = true)) return false
+        val origin = UrlUtils.origin(pageUrl) ?: return false
+        return runCatching { backupSiteStoragePrefs.getBoolean("pending_$origin", false) }.getOrDefault(false)
+    }
+
     private fun wireHybridCallbacks(tab: BrowserTab) {
         tab.hibernateGeckoWhenHybrid = settings.hybridHibernateGecko && !settings.hybridMirrorInputToGecko
         tab.updateMirrorInputToGecko(settings.hybridMirrorInputToGecko)
         tab.fastAssetBypassEnabled = settings.hybridCppFastAssetBypass
         tab.currentTextZoomPercent = settings.textZoomPercent
         tab.ecoBoostDisabled = settings.batterySaverMaster || settings.batteryEcoCpu
+        if (tab.hybridCallbacksWired) return
+        tab.hybridCallbacksWired = true
         tab.hybridBlockChecker = { reqUrl, docHost ->
             val s = settings
             val allowed = FablePrivacyPolicy.isAdBlockAllowedSite(docHost, s)
@@ -687,14 +695,16 @@ class TabManager @Inject constructor(
         tab.hybridBootstrapProvider = { pageUrl ->
             val s = settings
             val id = if (tab.isSuper) superIncognito.current(s) else null
+            val effUrl = pageUrl.ifBlank { tab.url.value }
             HybridEngineBridge.buildCombinedBootstrapScript(
                 settings = s,
                 isIncognito = tab.isIncognito,
                 isSuper = tab.isSuper,
                 superIdentity = id,
-                pageUrl = pageUrl.ifBlank { tab.url.value },
+                pageUrl = effUrl,
                 isDesktopMode = tab.isDesktopMode.value,
-                bridgeToken = tab.bridgeToken
+                bridgeToken = tab.bridgeToken,
+                hasPendingRestore = !tab.isIncognito && !tab.isSuper && hasPendingSiteRestore(effUrl)
             )
         }
         tab.hybridArchiveScriptProvider = { reqId, mode, continuous ->

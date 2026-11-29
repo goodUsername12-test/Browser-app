@@ -344,6 +344,7 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
     }
     var lastAppliedRate: Float = -1f
     var lastAppliedBoost: Boolean? = null
+    var lastAppliedMonitor: Boolean? = null
     val geckoView: GeckoView = GeckoView(context).apply {
         setAutofillEnabled(false)
         importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
@@ -636,7 +637,7 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
             settings.displayZoomControls = false
             settings.textZoom = 100
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
-                runCatching { settings.offscreenPreRaster = true }
+                runCatching { settings.offscreenPreRaster = tab.hybridSettingsProvider?.invoke()?.hybridOffscreenPreRaster ?: true }
             }
             settings.useWideViewPort = true
             settings.loadWithOverviewMode = tab.isDesktopMode.value
@@ -696,6 +697,8 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
             webViewClient = object : WebViewClient() {
                 @Volatile private var cachedDocHost: String? = null
                 @Volatile private var docStartAlreadyRan: Boolean = false
+                @Volatile private var evaluatedInPageStart: Boolean = false
+                @Volatile private var lastAllow3pCookies: Boolean? = null
 
                 override fun shouldInterceptRequest(
                     view: WebView,
@@ -811,12 +814,16 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
 
                 override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
+                    evaluatedInPageStart = false
                     if (!url.isNullOrBlank()) {
                         com.fable.browser.engine.PerformanceTelemetry.markNavigationStart(url, "Blink")
                         runCatching {
                             val dec = tab.hybridPrivacyProvider?.invoke(url)
                             val allow3p = if (dec != null && dec.blinkPrivacyParity) !dec.blockThirdPartyCookies else !tab.isIncognito
-                            CookieManager.getInstance().setAcceptThirdPartyCookies(view, allow3p)
+                            if (lastAllow3pCookies != allow3p) {
+                                lastAllow3pCookies = allow3p
+                                CookieManager.getInstance().setAcceptThirdPartyCookies(view, allow3p)
+                            }
                         }
                         tab.observedBlinkUrls.clear()
                         tab.recordObservedBlinkUrl(url, "GET")
@@ -825,7 +832,6 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
                         tab.updateUrl(url)
                         tab.updateSecure(!UrlUtils.isInsecure(url))
                         tab.resetBlocked()
-                        tab.hybridCookieSyncHandler?.invoke(url)
                     }
                     val isPureGameStart = HybridEngineBridge.isPure3dGameUrl(url.orEmpty())
                     NativeFastEngine.setGameBoost(isPureGameStart)
@@ -838,6 +844,7 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
                         val dsState = com.fable.browser.engine.FableWebGpuManager.installDocumentStartBootstrap(view, boot)
                         docStartAlreadyRan = (dsState == com.fable.browser.engine.FableWebGpuManager.DOC_START_ALREADY_ACTIVE)
                         if (!docStartAlreadyRan) {
+                            evaluatedInPageStart = true
                             runCatching { view.evaluateJavascript(boot, null) }
                         }
                     }
@@ -869,7 +876,7 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
                     val isPureGameFin = HybridEngineBridge.isPure3dGameUrl(url.orEmpty())
                     NativeFastEngine.setGameBoost(isPureGameFin)
                     HighRefreshRateEnforcer.applyToViewTree(view)
-                    if (!docStartAlreadyRan) {
+                    if (!docStartAlreadyRan && !evaluatedInPageStart) {
                         val boot = tab.hybridBootstrapProvider?.invoke(url.orEmpty()).orEmpty()
                         if (boot.isNotEmpty()) {
                             runCatching { view.evaluateJavascript(boot, null) }
@@ -1075,6 +1082,10 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
                     }
                     applyDesktopState(tab.isDesktopMode.value)
                     tab.lastLoadedBlinkUrl = effectiveUrl
+                    val preBoot = tab.hybridBootstrapProvider?.invoke(effectiveUrl).orEmpty()
+                    if (preBoot.isNotEmpty()) {
+                        com.fable.browser.engine.FableWebGpuManager.installDocumentStartBootstrap(wv, preBoot)
+                    }
                     val headers = tab.hybridExtraHeadersProvider?.invoke(effectiveUrl).orEmpty()
                     if (headers.isNotEmpty()) wv.loadUrl(effectiveUrl, headers) else wv.loadUrl(effectiveUrl)
                 }
@@ -1287,9 +1298,9 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
                         if (curSettings?.memoryEngineEnabled == true) {
                             val memBoot = com.fable.browser.engine.WebsiteMemoryEngine.buildBootstrapScript(curSettings)
                             if (memBoot.isNotBlank()) {
-                    com.fable.browser.engine.FableWebGpuManager.installDocumentStartBootstrap(wv, memBoot)
-                    wv.evaluateJavascript(memBoot, null)
-                }
+                                // freshBoot already appends memBoot as DOCUMENT_START_SCRIPT; only inject live on current document!
+                                wv.evaluateJavascript(memBoot, null)
+                            }
                         } else {
                             wv.evaluateJavascript(resetJs, null)
                         }
@@ -1452,7 +1463,10 @@ fun GeckoViewHost(
             val isPureGameNow = HybridEngineBridge.isPure3dGameUrl(currentUrl)
             val boostOn = hybridBlink && !tab.ecoBoostDisabled && isPureGameNow
             val monitorNeeded = com.fable.browser.engine.PerformanceTelemetry.hudEnabled || boostOn
-            FableUnifiedEngine.setFrameMonitorActive(monitorNeeded)
+            if (container.lastAppliedMonitor != monitorNeeded) {
+                container.lastAppliedMonitor = monitorNeeded
+                FableUnifiedEngine.setFrameMonitorActive(monitorNeeded)
+            }
             if (container.lastAppliedBoost != boostOn) {
                 container.lastAppliedBoost = boostOn
                 NativeFastEngine.setGameBoost(boostOn)

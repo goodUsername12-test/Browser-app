@@ -124,21 +124,28 @@ class EngineManager @Inject constructor(
         lines += "prefs:"
         BASE_PREFS.forEach { (k, v) -> lines += "  $k: $v" }
         val flags = runCatching { engineFlags.all }.getOrNull().orEmpty()
-        privacyPrefs(null).forEach { (k, default) ->
+        val seededPrivacy = privacyPrefs(null).map { (k, default) ->
             val v = flags[k] as? Boolean ?: default
             lines += "  $k: $v"
+            k to v
         }
-        intPrefs(null).forEach { (k, default) ->
+        val seededInts = intPrefs(null).map { (k, default) ->
             val v = flags[k] as? Int ?: default
             lines += "  $k: $v"
+            k to v
         }
-        stringPrefs(null).forEach { (k, default) ->
+        val seededStrings = stringPrefs(null).map { (k, default) ->
             val v = flags[k] as? String ?: default
             lines += "  $k: '" + v.replace("'", "''") + "'"
+            k to v
         }
-        featurePrefs(null).forEach { (k, default) ->
+        val seededFeatures = featurePrefs(null).map { (k, default) ->
             val v = flags[k] as? Boolean ?: default
             if (v) lines += "  $k: true"
+            k to v
+        }
+        if (flags.isNotEmpty()) {
+            appliedPrefs = listOf(seededPrivacy, seededFeatures, seededInts, seededStrings)
         }
         return lines.joinToString(separator = "\n", postfix = "\n")
     }
@@ -346,8 +353,7 @@ class EngineManager @Inject constructor(
             "dom.webgpu.enabled" to (d.featureWebGpu || d.hybridWebGpuBoost || d.gameMode),
             "media.webspeech.recognition.enable" to d.featureSpeechRecognition,
             "media.webspeech.recognition.force_enable" to d.featureSpeechRecognition,
-            "webgl.enable-draft-extensions" to d.featureWebGlDraft,
-            "javascript.options.wasm_relaxed_simd" to d.featureWasmExperimental
+            "webgl.enable-draft-extensions" to d.featureWebGlDraft
         )
     }
 
@@ -452,60 +458,87 @@ class EngineManager @Inject constructor(
         }
     }
 
+    @Volatile private var lastAppliedDataSaver: Boolean? = null
+
     private fun applySettings(s: Settings) {
         val rt = _runtime ?: return
+        val prev = lastSettings
+        val ds = dataSaverOn(s)
+        if (prev == s && lastAppliedDataSaver == ds) return
         lastSettings = s
+        lastAppliedDataSaver = ds
         startNetworkWatch()
-        proxyConfig.setDataSaverActive(dataSaverOn(s))
+        proxyConfig.setDataSaverActive(ds)
         proxyConfig.update(s)
 
-        val dohUrl = when (s.dohProvider) {
-            DohProvider.OFF -> null
-            DohProvider.CUSTOM -> s.dohCustomUrl.ifBlank { null }
-            else -> s.dohProvider.url
-        }
-        if (dohUrl != null) {
-            rt.settings.setTrustedRecursiveResolverMode(GeckoRuntimeSettings.TRR_MODE_FIRST)
-            rt.settings.setTrustedRecursiveResolverUri(dohUrl)
-        } else {
-            rt.settings.setTrustedRecursiveResolverMode(GeckoRuntimeSettings.TRR_MODE_OFF)
+        if (prev == null || prev.dohProvider != s.dohProvider || prev.dohCustomUrl != s.dohCustomUrl) {
+            val dohUrl = when (s.dohProvider) {
+                DohProvider.OFF -> null
+                DohProvider.CUSTOM -> s.dohCustomUrl.ifBlank { null }
+                else -> s.dohProvider.url
+            }
+            if (dohUrl != null) {
+                rt.settings.setTrustedRecursiveResolverMode(GeckoRuntimeSettings.TRR_MODE_FIRST)
+                rt.settings.setTrustedRecursiveResolverUri(dohUrl)
+            } else {
+                rt.settings.setTrustedRecursiveResolverMode(GeckoRuntimeSettings.TRR_MODE_OFF)
+            }
         }
 
-        rt.settings.setGlobalPrivacyControl(s.sendGpc)
-
-        runCatching {
-            val normalFp = s.normalTabShield && !s.gameMode && !s.superGameMode
-            rt.settings.setBaselineFingerprintingProtection(normalFp)
-            rt.settings.setFingerprintingProtectionPrivateBrowsing(s.incognitoFingerprintProtection)
-            rt.settings.setFingerprintingProtection(normalFp && s.fingerprintProtectionAll)
-            rt.settings.contentBlocking.setCookieBehaviorPrivateMode(
-                if (s.incognitoBlockThirdPartyCookies) ContentBlocking.CookieBehavior.ACCEPT_FIRST_PARTY
-                else ContentBlocking.CookieBehavior.ACCEPT_FIRST_PARTY_AND_ISOLATE_OTHERS
-            )
+        if (prev == null || prev.sendGpc != s.sendGpc) {
+            rt.settings.setGlobalPrivacyControl(s.sendGpc)
         }
-        runCatching { rt.settings.setFetchPriorityEnabled(true) }
+
+        if (prev == null || prev.normalTabShield != s.normalTabShield || prev.gameMode != s.gameMode ||
+            prev.superGameMode != s.superGameMode || prev.incognitoFingerprintProtection != s.incognitoFingerprintProtection ||
+            prev.fingerprintProtectionAll != s.fingerprintProtectionAll ||
+            prev.incognitoBlockThirdPartyCookies != s.incognitoBlockThirdPartyCookies) {
+            runCatching {
+                val normalFp = s.normalTabShield && !s.gameMode && !s.superGameMode
+                rt.settings.setBaselineFingerprintingProtection(normalFp)
+                rt.settings.setFingerprintingProtectionPrivateBrowsing(s.incognitoFingerprintProtection)
+                rt.settings.setFingerprintingProtection(normalFp && s.fingerprintProtectionAll)
+                rt.settings.contentBlocking.setCookieBehaviorPrivateMode(
+                    if (s.incognitoBlockThirdPartyCookies) ContentBlocking.CookieBehavior.ACCEPT_FIRST_PARTY
+                    else ContentBlocking.CookieBehavior.ACCEPT_FIRST_PARTY_AND_ISOLATE_OTHERS
+                )
+            }
+        }
+        if (prev == null) {
+            runCatching { rt.settings.setFetchPriorityEnabled(true) }
+            rt.settings.setAutomaticFontSizeAdjustment(false)
+        }
 
         applyOptionalPrefs(s)
 
-        rt.settings.setAutomaticFontSizeAdjustment(false)
-        rt.settings.setFontSizeFactor(s.textZoomPercent / 100f)
-        rt.settings.setPreferredColorScheme(
-            if (s.forceDarkWeb) GeckoRuntimeSettings.COLOR_SCHEME_DARK
-            else GeckoRuntimeSettings.COLOR_SCHEME_SYSTEM
-        )
+        if (prev == null || prev.textZoomPercent != s.textZoomPercent) {
+            rt.settings.setFontSizeFactor(s.textZoomPercent / 100f)
+        }
+        if (prev == null || prev.forceDarkWeb != s.forceDarkWeb) {
+            rt.settings.setPreferredColorScheme(
+                if (s.forceDarkWeb) GeckoRuntimeSettings.COLOR_SCHEME_DARK
+                else GeckoRuntimeSettings.COLOR_SCHEME_SYSTEM
+            )
+        }
+        if (prev == null || prev.blockThirdPartyCookies != s.blockThirdPartyCookies) {
+            rt.settings.contentBlocking.setCookieBehavior(
+                if (s.blockThirdPartyCookies)
+                    ContentBlocking.CookieBehavior.ACCEPT_FIRST_PARTY_AND_ISOLATE_OTHERS
+                else
+                    ContentBlocking.CookieBehavior.ACCEPT_ALL
+            )
+        }
+        if (prev == null || prev.cookiePurging != s.cookiePurging) {
+            rt.settings.contentBlocking.setCookiePurging(s.cookiePurging)
+        }
+        if (prev == null || prev.etpEnabled != s.etpEnabled || prev.strictTrackingProtection != s.strictTrackingProtection) {
+            applyTrackingProtection(rt, s.etpEnabled, s.strictTrackingProtection)
+        }
 
-        rt.settings.contentBlocking.setCookieBehavior(
-            if (s.blockThirdPartyCookies)
-                ContentBlocking.CookieBehavior.ACCEPT_FIRST_PARTY_AND_ISOLATE_OTHERS
-            else
-                ContentBlocking.CookieBehavior.ACCEPT_ALL
-        )
-
-        rt.settings.contentBlocking.setCookiePurging(s.cookiePurging)
-        applyTrackingProtection(rt, s.etpEnabled, s.strictTrackingProtection)
-
-        shieldExtension?.let { ext ->
-            rt.webExtensionController.enable(ext, WebExtensionController.EnableSource.USER)
+        if (prev == null) {
+            shieldExtension?.let { ext ->
+                rt.webExtensionController.enable(ext, WebExtensionController.EnableSource.USER)
+            }
         }
     }
 

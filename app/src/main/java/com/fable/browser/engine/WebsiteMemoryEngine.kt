@@ -522,9 +522,13 @@ object WebsiteMemoryEngine {
         return out.toString()
     }
 
+    private val cachedDefaultBootstrapScript: String by lazy {
+        buildBootstrapScriptInternal(CHANNEL_ID)
+    }
+
     fun buildBootstrapScript(settings: Settings): String {
         if (!settings.memoryEngineEnabled) return ""
-        return buildBootstrapScriptInternal(CHANNEL_ID)
+        return cachedDefaultBootstrapScript
     }
 
     fun buildBootstrapScriptInternal(channelId: String = CHANNEL_ID): String {
@@ -6103,10 +6107,11 @@ vectors.push({ group: vecLabel, role: vecRole, display: valsStr.join("  "), addr
 }
 } catch (_) {}
 }
-var maxPhKeys = cur.depth === 0 ? keys.length : Math.min(keys.length, 260);
+var maxPhKeys = cur.depth === 0 ? keys.length : Math.min(keys.length, 220);
 for (var ki = 0; ki < maxPhKeys && items.length < maxRet * 2; ki++) {
 var k = keys[ki];
 if (SKIP_KEYS.has(k) || INTERNAL_KEY_RE.test(k) || SENSITIVE_KEY_RE.test(k)) continue;
+if (cur.depth === 0 && WRAPPER_PATH_RE.test(k)) continue;
 if (k.length > 2 && k[0] === "o" && k[1] === "n" && k[2] >= "a" && k[2] <= "z") continue;
 var v;
 try { v = obj[k]; } catch (_) { continue; }
@@ -6129,7 +6134,8 @@ evidence: "Matched physics field " + k + " = " + formatVal(v, dtp)
 if (cls.uiLike < 65) items.push(pEntry);
 }
 }
-} else if (v && typeof v === "object" && cur.depth < 8 && !SKIP_SUBTREE_KEYS.has(k)) {
+} else if (v && typeof v === "object" && cur.depth < 7 && !SKIP_SUBTREE_KEYS.has(k)) {
+if (WRAPPER_PATH_RE.test(fullP) || isSkippedBuiltinObject(v)) continue;
 try { if (!visited.has(v)) queue.push({ obj: v, path: fullP, depth: cur.depth + 1 }); } catch (_) {}
 }
 }
@@ -6144,7 +6150,7 @@ var f32Ph = new Float32Array(mbPh, 0, scanLim);
 for (var fi = 0; fi < scanLim && items.length < maxRet * 2; fi++) {
 if ((fi & 65535) === 0 && Date.now() >= deadline) break;
 var fv = f32Ph[fi];
-if (!Number.isFinite(fv) || fv === 0) continue;
+if (fv < -20.05 || fv > 9.86 || fv === 0 || !(fv === fv)) continue;
 var isGrav = false;
 for (var gi = 0; gi < gravTargets.length; gi++) {
 if (Math.abs(fv - gravTargets[gi]) <= 0.008) { isGrav = true; break; }
@@ -6672,24 +6678,88 @@ wHits++;
 }
 }
 
-// Single-pass bounded JS object BFS (seeded with game/framework roots, skipping wrappers/DOM)
+// Single-pass live ArrayBuffer / SharedArrayBuffer Int32Array scaled scan
+if (i32Targets.size > 0 && abRegistry && abRegistry.length > 0 && out.length < cap) {
+var seenAbS = new WeakSet();
+if (mWasm) { for (var swi = 0; swi < mWasm.length; swi++) { try { seenAbS.add(mWasm[swi].mem.buffer); } catch (_) {} } }
+var abChecked = 0;
+for (var abi = 0; abi < abRegistry.length && abChecked < 8 && out.length < cap; abi++) {
+var abObj = abRegistry[abi] ? abRegistry[abi].deref() : null;
+if (!abObj || seenAbS.has(abObj) || abObj.byteLength < 4) continue;
+seenAbS.add(abObj);
+abChecked++;
+var abScanBytes = Math.min(abObj.byteLength, 4 * 1024 * 1024) & ~3;
+var abI32 = new Int32Array(abObj, 0, abScanBytes >>> 2);
+var abHits = 0;
+for (var aIdx = 0; aIdx < abI32.length && abHits < 12 && out.length < cap; aIdx++) {
+if ((aIdx & 131071) === 0 && deadlineMs && Date.now() >= deadlineMs) { if (stateFlags) stateFlags.timedOut = true; return; }
+var aInfo = i32Targets.get(abI32[aIdx]);
+if (aInfo) {
+var aOff = aIdx << 2;
+out.push({
+id: "ab#" + abi + "+0x" + aOff.toString(16).toUpperCase() + ":i32",
+kind: "ab", bufIdx: abi, memRef: null, abRef: abRegistry[abi], off: aOff, dt: "i32", len: 4, prev: abI32[aIdx], scale: 0,
+_relation: aInfo.label, _flowRel: aInfo.label, _flowScale: aInfo.sf
+});
+abHits++;
+}
+}
+}
+}
+
+// Single-pass bounded JS object + Map BFS (seeded with game/framework roots, full window keys, O(1) queue)
 var q = [];
 var visited = new WeakSet();
 seedEngineAndFrameworkRoots(window, q, visited);
 q.push({ obj: window, path: "", depth: 0 });
+var qHead = 0;
 var visitedCnt = 0;
 var jsHits = 0;
-while (q.length > 0 && visitedCnt < 2200 && jsHits < 48 && out.length < cap) {
+while (qHead < q.length && visitedCnt < 2600 && jsHits < 48 && out.length < cap) {
 if ((visitedCnt & 255) === 0 && deadlineMs && Date.now() >= deadlineMs) { if (stateFlags) stateFlags.timedOut = true; break; }
-var cur = q.shift(); visitedCnt++;
+var cur = q[qHead++];
 var obj = cur.obj;
-if (!obj || typeof obj !== "object") continue;
+if (!obj || (typeof obj !== "object" && typeof obj !== "function")) continue;
+try { if (visited.has(obj)) continue; visited.add(obj); } catch (_) { continue; }
+visitedCnt++;
+if (cur.depth > 0 && isSkippedBuiltinObject(obj)) continue;
+if (safeInstanceOf(obj, Map)) {
+var mSeen = 0;
+try {
+obj.forEach(function(mv, mk) {
+if (mSeen >= 160 || jsHits >= 48 || out.length >= cap) return;
+mSeen++;
+var mLbl = String(mk).slice(0, 28);
+if (SENSITIVE_KEY_RE.test(mLbl) || INTERNAL_KEY_RE.test(mLbl)) return;
+if (typeof mv === "number" && Number.isFinite(mv)) {
+var mr = Math.abs(mv - Math.round(mv)) <= 1e-6 ? Math.round(mv) : mv;
+var mm = exactMap.get(mr);
+if (mm) {
+out.push({
+id: "map:" + cur.path + "[" + mLbl + "]", kind: "map", objRef: mkRef(obj), key: mk,
+dt: Number.isInteger(mv) ? "i32" : "f64", prev: mv,
+_relation: mm.label, _flowRel: mm.label, _flowScale: mm.sf
+});
+jsHits++;
+}
+} else if (mv && typeof mv === "object" && cur.depth < 7 && !visited.has(mv) && !isSkippedBuiltinObject(mv)) {
+q.push({ obj: mv, path: cur.path + "[" + mLbl + "]", depth: cur.depth + 1 });
+}
+});
+} catch (_) {}
+continue;
+}
 var ks = [];
-try { ks = Object.keys(obj); } catch (_) { continue; }
-var kLim = Math.min(ks.length, 64);
+try {
+ks = cur.depth === 0 ? Object.getOwnPropertyNames(obj) : Object.keys(obj);
+} catch (_) {
+try { ks = Object.keys(obj); } catch (_2) { continue; }
+}
+var kLim = cur.depth === 0 ? ks.length : Math.min(ks.length, 256);
 for (var ki = 0; ki < kLim && jsHits < 48 && out.length < cap; ki++) {
 var k = ks[ki];
-if (cur.depth === 0 && (SKIP_KEYS.has(k) || WRAPPER_PATH_RE.test(k))) continue;
+if (SKIP_KEYS.has(k) || INTERNAL_KEY_RE.test(k) || SENSITIVE_KEY_RE.test(k)) continue;
+if (cur.depth === 0 && (WRAPPER_PATH_RE.test(k) || (k.length > 2 && k[0] === "o" && k[1] === "n" && k[2] >= "a" && k[2] <= "z"))) continue;
 if (SKIP_SUBTREE_KEYS.has(k)) continue;
 var v = undefined;
 try { v = obj[k]; } catch (_) { continue; }
@@ -6706,7 +6776,7 @@ _relation: mInfo.label, _flowRel: mInfo.label, _flowScale: mInfo.sf
 jsHits++;
 }
 } else if (v && typeof v === "object" && cur.depth < 7 && !visited.has(v) && !isSkippedBuiltinObject(v)) {
-visited.add(v);
+if (WRAPPER_PATH_RE.test(np)) continue;
 q.push({ obj: v, path: np, depth: cur.depth + 1 });
 }
 }
@@ -6922,6 +6992,22 @@ return s;
 return rankScore(b) - rankScore(a);
 });
 var recRoot = ranked[0] || null;
+if (derivedNotes.length === 0 && recRoot && recRoot.rec && recRoot.rec.kind === "js" && recRoot.rec.objRef) {
+var rObj = recRoot.rec.objRef.deref();
+if (rObj) {
+try {
+var rVal = Number(cleanNumStr(recRoot.valStr));
+var rKeys = Object.keys(rObj).filter(function(k) { return k !== recRoot.rec.key && typeof rObj[k] === "number" && Number.isFinite(rObj[k]) && rObj[k] !== 0; }).slice(0, 16);
+for (var rai = 0; rai < rKeys.length && derivedNotes.length < 2; rai++) {
+for (var raj = rai + 1; raj < rKeys.length && derivedNotes.length < 2; raj++) {
+if (Math.abs((rObj[rKeys[rai]] + rObj[rKeys[raj]]) - rVal) <= 0.01) {
+derivedNotes.push(rKeys[rai] + " + " + rKeys[raj] + " = " + recRoot.rec.key);
+}
+}
+}
+} catch (_) {}
+}
+}
 var rootProof = "inferred";
 var rootReason = "Highest-ranked writable backing candidate";
 if (recRoot) {

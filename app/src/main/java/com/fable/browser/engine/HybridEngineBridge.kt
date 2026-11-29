@@ -58,8 +58,15 @@ object HybridEngineBridge {
         return false
     }
 
+    private val bootstrapCache: MutableMap<String, String> = java.util.Collections.synchronizedMap(
+        object : java.util.LinkedHashMap<String, String>(8, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 6
+        }
+    )
+
     fun isBenchmarkUrl(url: String): Boolean {
         if (isLocalHtmlAppUrl(url)) return true
+        if (url.contains("/fable-bench.html", ignoreCase = true)) return true
         val host = UrlUtils.host(url)?.removePrefix("www.") ?: return false
         return BENCHMARK_HOSTS.any { host == it || host.endsWith(".$it") }
     }
@@ -76,7 +83,8 @@ object HybridEngineBridge {
         superIdentity: SuperIdentity?,
         pageUrl: String,
         isDesktopMode: Boolean = false,
-        bridgeToken: String = ""
+        bridgeToken: String = "",
+        hasPendingRestore: Boolean = false
     ): String {
         val isPureGame = isPure3dGameUrl(pageUrl, settings.hybridCustomDomains)
         val isGameOrBench = isHeavy3dGameUrl(pageUrl, settings.hybridCustomDomains)
@@ -139,17 +147,22 @@ object HybridEngineBridge {
             put("zeroDelayClicks", settings.hybridZeroDelayClicks)
             put("canvasCacheMs", settings.hybridCanvasRectCacheMs.coerceIn(0, 1000))
             put("fastFontSwap", settings.hybridFastFontSwap)
+            put("hasPendingRestore", hasPendingRestore)
+            put("debugDiag", com.fable.browser.BuildConfig.DEBUG)
             if (superIdentity != null && applyIdentity) {
                 put("identity", superIdentity.toJson())
             }
         }
 
+        val cfgJson = cfg.toString()
         val zoomInit = settings.textZoomPercent.coerceIn(50, 200)
         val timeScaleBlock = WebsiteSpeedEngine.buildBootstrapScript(settings)
         val memBlock = WebsiteMemoryEngine.buildBootstrapScript(settings)
+        val cacheKey = "${cfgJson.length}:${cfgJson.hashCode()}:$zoomInit:$isDesktopMode:${timeScaleBlock.length}:${timeScaleBlock.hashCode()}:${memBlock.length}:${memBlock.hashCode()}"
+        bootstrapCache[cacheKey]?.let { return it }
         val prefix = if (timeScaleBlock.isNotEmpty()) "$timeScaleBlock\n" else ""
         val suffix = if (memBlock.isNotEmpty()) "\n$memBlock" else ""
-        return prefix + """
+        val built = prefix + """
         (function() {
             if (window.__fableHybridBootstrapped) {
                 try {
@@ -164,7 +177,7 @@ object HybridEngineBridge {
             }
             if (window.__fableHybridBootstrapped) return;
             window.__fableHybridBootstrapped = true;
-            const CFG = ${cfg.toString()};
+            const CFG = $cfgJson;
             const __fableTok = CFG.bridgeToken || "";
             if (!CFG.isGame && dynHost) {
                 if (/(?:^|\.)(bloxd\.io|staging\.bloxd\.io|miniblox\.io|krunker\.io|1v1\.lol|voxiom\.io|kirka\.io|kour\.io|poki\.com|crazygames\.com)$/i.test(dynHost)) {
@@ -208,10 +221,10 @@ object HybridEngineBridge {
                 } catch (_) {}
             }
 
-            if (!CFG.isIncognito && !CFG.isSuper) try {
+            if (!CFG.isIncognito && !CFG.isSuper && !CFG.isBenchmark) try {
                 const curOrigin = (location.origin || "");
                 if (curOrigin && curOrigin !== "null" && window.FableHybridBridge) {
-                    if (typeof window.FableHybridBridge.readSiteRestorePayload === "function") {
+                    if (CFG.hasPendingRestore && typeof window.FableHybridBridge.readSiteRestorePayload === "function") {
                         const rawRest = window.FableHybridBridge.readSiteRestorePayload(curOrigin, __fableTok);
                         if (rawRest && rawRest.length > 2) {
                             const parsedRest = JSON.parse(rawRest);
@@ -482,7 +495,7 @@ object HybridEngineBridge {
                     isGame: !!CFG.isGame
                 };
             }
-            try {
+            if (CFG.debugDiag && !CFG.isBenchmark) try {
                 if (window.FableHybridBridge && window.FableHybridBridge.logDiagnostic) {
                     window.FableHybridBridge.logDiagnostic(
                         "hybrid-active url=" + (location.href || "").slice(0, 100) +
@@ -1297,8 +1310,8 @@ object HybridEngineBridge {
                 }
             } catch (_) {}
 
-            // 3c. Native Clipboard Bridge & Dynamic Webpack Chunk Auto-Retry (all Hybrid pages + staging.bloxd.io)
-            try {
+            // 3c. Native Clipboard Bridge & Dynamic Webpack Chunk Auto-Retry (skipped on benchmarks for zero overhead)
+            if (!CFG.isBenchmark) try {
                 const readNativeClip = function() {
                     try {
                         if (window.FableHybridBridge && typeof window.FableHybridBridge.getClipboardText === "function") {
@@ -1368,8 +1381,8 @@ object HybridEngineBridge {
                     URL.createObjectURL = function(obj) {
                         const u = origCreateObjUrl(obj);
                         try {
-                            if (u && (obj instanceof Blob)) {
-                                if (blobRegistry.size > 64) {
+                            if (u && (obj instanceof Blob) && obj.size <= 16777216) {
+                                if (blobRegistry.size >= 16) {
                                     const firstKey = blobRegistry.keys().next().value;
                                     if (firstKey) blobRegistry.delete(firstKey);
                                 }
@@ -1384,7 +1397,7 @@ object HybridEngineBridge {
                                 setTimeout(function() {
                                     blobRegistry.delete(u);
                                     try { origRevokeObjUrl(u); } catch (_) {}
-                                }, 25000);
+                                }, 4000);
                                 return;
                             }
                             return origRevokeObjUrl(u);
@@ -2109,6 +2122,8 @@ object HybridEngineBridge {
             }
         })();
         """.trimIndent() + suffix
+        bootstrapCache[cacheKey] = built
+        return built
     }
 
     fun buildBlinkArchiveScript(

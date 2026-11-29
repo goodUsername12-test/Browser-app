@@ -6,8 +6,11 @@ import android.net.NetworkCapabilities
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
@@ -50,8 +53,9 @@ data class WifiLinkSnapshot(
 }
 
 object FableNetworkOptimizer {
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val initialized = AtomicBoolean(false)
-    @Volatile private var platformHttpEngine: Any? = null
+    @Volatile private var platformHttpAvailable: Boolean = false
 
     private val _snapshot = MutableStateFlow(WifiLinkSnapshot())
     val snapshot: StateFlow<WifiLinkSnapshot> = _snapshot.asStateFlow()
@@ -59,17 +63,15 @@ object FableNetworkOptimizer {
     fun initAsync(context: Context) {
         if (!initialized.compareAndSet(false, true)) return
         val appCtx = context.applicationContext
-        if (Build.VERSION.SDK_INT >= 34) {
-            runCatching {
-                val builderCls = Class.forName("android.net.http.HttpEngine\$Builder")
-                val builder = builderCls.getConstructor(Context::class.java).newInstance(appCtx)
-                runCatching { builderCls.getMethod("setEnableHttp2", Boolean::class.javaPrimitiveType).invoke(builder, true) }
-                runCatching { builderCls.getMethod("setEnableQuic", Boolean::class.javaPrimitiveType).invoke(builder, true) }
-                runCatching { builderCls.getMethod("setEnableBrotli", Boolean::class.javaPrimitiveType).invoke(builder, true) }
-                platformHttpEngine = builderCls.getMethod("build").invoke(builder)
+        ioScope.launch {
+            if (Build.VERSION.SDK_INT >= 34) {
+                platformHttpAvailable = runCatching {
+                    Class.forName("android.net.http.HttpEngine")
+                    true
+                }.getOrDefault(false)
             }
+            refreshSnapshot(appCtx, fastConn = true)
         }
-        refreshSnapshot(appCtx, fastConn = true)
     }
 
     @Suppress("DEPRECATION")
@@ -131,7 +133,7 @@ object FableNetworkOptimizer {
                 qualityScore = plan.qualityScore,
                 parallelStreams = plan.parallelStreams,
                 uploadChunkKb = plan.uploadChunkKb,
-                platformCronetAvailable = platformHttpEngine != null || Build.VERSION.SDK_INT >= 34,
+                platformCronetAvailable = platformHttpAvailable || Build.VERSION.SDK_INT >= 34,
                 lastRttMs = _snapshot.value.lastRttMs
             )
             _snapshot.value = next

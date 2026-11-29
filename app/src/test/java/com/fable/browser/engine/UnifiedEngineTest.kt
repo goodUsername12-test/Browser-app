@@ -88,4 +88,32 @@ class UnifiedEngineTest {
         assertTrue(docAndVideo.contains("application/zip"))
         assertTrue(docAndVideo.contains("application/octet-stream"))
     }
+
+    @Test
+    fun `v74 benchmark detection and bootstrap lru cache skip unnecessary ipc overhead`() {
+        assertTrue(HybridEngineBridge.isBenchmarkUrl("https://browserbench.org/Speedometer3.1/"))
+        assertTrue(HybridEngineBridge.isBenchmarkUrl("http://127.0.0.1:18080/fable-bench.html?eng=blink"))
+        assertFalse(HybridEngineBridge.isBenchmarkUrl("https://example.com/"))
+
+        val s = Settings()
+        val b1 = HybridEngineBridge.buildCombinedBootstrapScript(
+            settings = s,
+            isIncognito = false,
+            isSuper = false,
+            superIdentity = null,
+            pageUrl = "https://browserbench.org/Speedometer3.1/",
+            hasPendingRestore = false
+        )
+        val b2 = HybridEngineBridge.buildCombinedBootstrapScript(
+            settings = s,
+            isIncognito = false,
+            isSuper = false,
+            superIdentity = null,
+            pageUrl = "https://browserbench.org/Speedometer3.1/",
+            hasPendingRestore = false
+        )
+        assertTrue(b1 === b2)
+        assertTrue(b1.contains("\"hasPendingRestore\":false"))
+        assertTrue(b1.contains("\"isBenchmark\":true"))
+    }
 }

@@ -69,6 +69,7 @@ import com.fable.browser.engine.MemScanResultItem
 import com.fable.browser.engine.MemPhysicsItem
 import com.fable.browser.engine.MemScanType
 import com.fable.browser.engine.MemScope
+import com.fable.browser.engine.MemValueFlowNode
 import com.fable.browser.engine.MemStructField
 import com.fable.browser.engine.MemoryEngineUiState
 import com.fable.browser.engine.WebsiteMemoryEngine
@@ -161,6 +162,9 @@ fun MemoryEnginePanel(
     onClearPhysicsProbe: () -> Unit = {},
     onAnalyzeWatchProtection: (String) -> Unit = {},
     onClearProtectionReport: () -> Unit = {},
+    onTraceWatchValueFlow: (String) -> Unit = {},
+    onClearValueFlowReport: () -> Unit = {},
+    onWatchValueFlowNode: (MemValueFlowNode) -> Unit = {},
     onToggleWatchFavorite: (String) -> Unit = {},
     onCycleWatchColorTag: (String) -> Unit = {},
     onSaveCheatRecipe: (String) -> Unit = {},
@@ -1400,6 +1404,9 @@ fun MemoryEnginePanel(
                             onClearPhysicsProbe = onClearPhysicsProbe,
                             onAnalyzeWatchProtection = onAnalyzeWatchProtection,
                             onClearProtectionReport = onClearProtectionReport,
+                            onTraceWatchValueFlow = onTraceWatchValueFlow,
+                            onClearValueFlowReport = onClearValueFlowReport,
+                            onWatchValueFlowNode = onWatchValueFlowNode,
                             onToggleWatchFavorite = onToggleWatchFavorite,
                             onCycleWatchColorTag = onCycleWatchColorTag,
                             onSaveCheatRecipe = onSaveCheatRecipe,
@@ -1685,6 +1692,9 @@ fun DraggableMemoryEnginePanel(
     onClearPhysicsProbe: () -> Unit = {},
     onAnalyzeWatchProtection: (String) -> Unit = {},
     onClearProtectionReport: () -> Unit = {},
+    onTraceWatchValueFlow: (String) -> Unit = {},
+    onClearValueFlowReport: () -> Unit = {},
+    onWatchValueFlowNode: (MemValueFlowNode) -> Unit = {},
     onToggleWatchFavorite: (String) -> Unit = {},
     onCycleWatchColorTag: (String) -> Unit = {},
     onSaveCheatRecipe: (String) -> Unit = {},
@@ -1836,6 +1846,9 @@ fun DraggableMemoryEnginePanel(
             onClearPhysicsProbe = onClearPhysicsProbe,
             onAnalyzeWatchProtection = onAnalyzeWatchProtection,
             onClearProtectionReport = onClearProtectionReport,
+            onTraceWatchValueFlow = onTraceWatchValueFlow,
+            onClearValueFlowReport = onClearValueFlowReport,
+            onWatchValueFlowNode = onWatchValueFlowNode,
             onToggleWatchFavorite = onToggleWatchFavorite,
             onCycleWatchColorTag = onCycleWatchColorTag,
             onSaveCheatRecipe = onSaveCheatRecipe,

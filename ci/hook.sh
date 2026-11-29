@@ -543,6 +543,123 @@ CE_TITAN_HTML = """<!doctype html><html><head><meta charset="utf-8"><title>Fable
 
 
 
+
+CE_VALKYRIE_HTML = """<!doctype html><html><head><meta charset="utf-8"><title>Fable CE v72 VALKYRIE Lab</title></head>
+<body>
+<span id="valk-hud">54321</span>
+<canvas id="valk-cv" width="320" height="80"></canvas>
+<pre id="out">ce-valkyrie-lab</pre>
+<script>
+(function() {
+  const qs = new URLSearchParams(location.search);
+  const tag = qs.get("tag") || "valkyrie";
+  window.valkGame = {
+    _rawCoins: 5432100,
+    _coins: 54321,
+    baseAtk: 300,
+    bonusAtk: 150,
+    totalAtk: 450,
+    get rawCoins() { return this._rawCoins; },
+    set rawCoins(v) {
+      this._rawCoins = v;
+      this._coins = Math.floor(v / 100);
+      document.getElementById("valk-hud").textContent = String(this._coins);
+    },
+    get coins() { return this._coins; },
+    set coins(v) {
+      this._coins = v;
+      document.getElementById("valk-hud").textContent = String(v);
+    }
+  };
+  window.valkMap = new Map([["gems", 54321]]);
+  const initB64 = { pad: "v".repeat(320), coins: 54321, keep: "valk_ok" };
+  try { localStorage.setItem("valk_save", btoa(JSON.stringify(initB64))); } catch (_) {}
+  try { localStorage.setItem("valk_uri", encodeURIComponent(JSON.stringify({ gold: 54321, stage: 3 }))); } catch (_) {}
+  window.scene = {
+    actors: [{ hp: 100, mana: 50, armor: 20, coins: 54321 }],
+    decoys: [
+      { idx: 0, tag: "d0", coins: 54321 },
+      { idx: 1, tag: "d1", coins: 54321 }
+    ]
+  };
+  const ctx = document.getElementById("valk-cv").getContext("2d");
+  function drawCanvasScore(n) {
+    ctx.clearRect(0, 0, 320, 80);
+    ctx.font = "18px monospace";
+    ctx.fillText("Score: " + n, 20, 40);
+  }
+  drawCanvasScore(54321);
+
+  // Real inline Blob Web Worker sending & receiving numeric payload!
+  try {
+    const wCode = "self.onmessage = function(e) { self.postMessage({ workerScore: (e.data && e.data.physicsCoins) || 54321 }); };";
+    const blobUrl = URL.createObjectURL(new Blob([wCode], { type: "application/javascript" }));
+    window._valkWorker = new Worker(blobUrl);
+    window._valkWorker.postMessage({ physicsCoins: 54321 });
+  } catch (_) {}
+
+  function addCoinsGameplay(v) { window.valkGame.coins = v; }
+  function updateInventoryMap(v) { window.valkMap.set("gems", v); }
+  function saveB64Progress(v) {
+    try {
+      const o = JSON.parse(atob(localStorage.getItem("valk_save")));
+      o.coins = v;
+      localStorage.setItem("valk_save", btoa(JSON.stringify(o)));
+    } catch (_) {}
+  }
+  function saveUriProgress(v) {
+    try {
+      const o = JSON.parse(decodeURIComponent(localStorage.getItem("valk_uri")));
+      o.gold = v;
+      localStorage.setItem("valk_uri", encodeURIComponent(JSON.stringify(o)));
+    } catch (_) {}
+  }
+
+  let tick = 0;
+  let movedActors = false;
+  let reported = false;
+  function checkStealth() {
+    try {
+      const noLeak = Object.getOwnPropertyNames(window).every(k => !/^(__fableMem|__fableTimeScale|_mev_|cheat|memscan)/i.test(k));
+      const natS = Function.prototype.toString.call(Storage.prototype.setItem).indexOf("[native code]") !== -1;
+      const natC = Function.prototype.toString.call(CanvasRenderingContext2D.prototype.fillText).indexOf("[native code]") !== -1;
+      return noLeak && natS && natC;
+    } catch (_) { return false; }
+  }
+
+  // Periodic loop after 2.4s so initial firstScan & Value-Flow see exact 54321,
+  // then tracing & storage freeze traps observe live named game writes!
+  setTimeout(function() {
+    const iv = setInterval(function() {
+      tick++;
+      const curVal = (tick % 2 === 1) ? 54322 : 54321;
+      addCoinsGameplay(curVal);
+      updateInventoryMap(curVal);
+      drawCanvasScore(curVal);
+      saveB64Progress(curVal);
+      saveUriProgress(curVal);
+      try {
+        const objB = JSON.parse(atob(localStorage.getItem("valk_save")));
+        const objU = JSON.parse(decodeURIComponent(localStorage.getItem("valk_uri")));
+        if (!movedActors && objB.coins === 999888) {
+          movedActors = true;
+          window.scene.actors = [];
+          window.scene.activeParty = [{ hp: 100, mana: 50, armor: 20, coins: 54321 }];
+        }
+        if (!reported && objB.coins === 999888 && objB.keep === "valk_ok" && objU.gold === 777555 && objU.stage === 3) {
+          reported = true;
+          const q = "tag=" + encodeURIComponent(tag) + "&stealth=" + checkStealth() +
+            "&b64=" + objB.coins + "&keep=" + objB.keep + "&uri=" + objU.gold;
+          document.getElementById("out").textContent = q;
+          fetch("/ce-valkyrie-probe?" + q).catch(() => {});
+        }
+      } catch (_) {}
+      if (tick > 60) clearInterval(iv);
+    }, 220);
+  }, 2800);
+})();
+</script></body></html>"""
+
 CE_NOVA_HTML = """<!doctype html><html><head><meta charset="utf-8"><title>Fable CE v71 NOVA HTML5 Lab</title></head>
 <body>
 <nav><span id="nav-count">54321</span></nav>
@@ -756,6 +873,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(200, "text/html; charset=utf-8", CE_NOVA_HTML.encode())
         elif p == "/ce-nova-probe":
             print(f"CE_NOVA_PROBE q={parsed.query}", flush=True)
+            self._send(200, "application/json", b'{"ok":true}')
+        elif p == "/ce-valkyrie-lab.html":
+            self._send(200, "text/html; charset=utf-8", CE_VALKYRIE_HTML.encode())
+        elif p == "/ce-valkyrie-probe":
+            print(f"CE_VALKYRIE_PROBE q={parsed.query}", flush=True)
             self._send(200, "application/json", b'{"ok":true}')
         elif p == "/mem-probe":
             print(f"MEM_PROBE q={parsed.query}", flush=True)
@@ -1123,6 +1245,16 @@ sleep 2
 adb shell am start -n "$ACT" --es fable_test_mem_selfcheck nova_blink --es fable_test_mem_mode nova_ce >/dev/null 2>&1 || true
 sleep 8; step "memory engine v71 NOVA (BigB64+UriJSON+Canvas2D+IDB+LeafDOM+ReactFiber+WrapTier, Blink x Gecko)"
 
+timeout 90 adb shell "am start -W -a android.intent.action.VIEW -d 'http://127.0.0.1:18080/ce-valkyrie-lab.html?tag=valkyrie_gecko' --ez fable_reuse_tab true -n '$ACT'" >> "$ART/nav.txt" 2>&1
+sleep 1
+adb shell am start -n "$ACT" --es fable_test_mem_selfcheck valkyrie_gecko --es fable_test_mem_mode valkyrie_ce >/dev/null 2>&1 || true
+sleep 12; step "memory engine v72 VALKYRIE (ValueFlow+WriterTrace+B64UriTrap+StructReattach+WorkerMsg, GeckoView)"
+
+timeout 90 adb shell "am start -W -a android.intent.action.VIEW -d 'http://127.0.0.1:18080/ce-valkyrie-lab.html?tag=valkyrie_blink' --ez fable_reuse_tab true --ez fable_hybrid true -n '$ACT'" >> "$ART/nav.txt" 2>&1
+sleep 1
+adb shell am start -n "$ACT" --es fable_test_mem_selfcheck valkyrie_blink --es fable_test_mem_mode valkyrie_ce >/dev/null 2>&1 || true
+sleep 12; step "memory engine v72 VALKYRIE (ValueFlow+WriterTrace+B64UriTrap+StructReattach+WorkerMsg, Blink x Gecko)"
+
 log "Phase 6c: 200 Real CrazyGames & Browser Games Live CE Matrix (10 batches x 20 + 30 deep Play/Write/Freeze, 34-min watchdog)"
 run_crazy_batch() {
   local bid="$1"
@@ -1309,6 +1441,12 @@ echo "$MEM_NOVA_GECKO" | grep -q 'engine=GeckoView novaOk=true' || { OVERALL_FAI
 echo "$MEM_NOVA_BLINK" | grep -q 'engine=Blink x Gecko novaOk=true' || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} mem-nova-blink(${MEM_NOVA_BLINK:-missing})"; }
 grep -q 'CE_NOVA_PROBE q=tag=nova_gecko&stealth=true&bigB64=888777&uriGold=777666&sib=ok_nova' "$ART/server.log" || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} mem-nova-gecko-probe"; }
 grep -q 'CE_NOVA_PROBE q=tag=nova_blink&stealth=true&bigB64=888777&uriGold=777666&sib=ok_nova' "$ART/server.log" || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} mem-nova-blink-probe"; }
+MEM_VALK_GECKO="$(grep 'FABLE-MEM-CHECK.*scope=valkyrie_gecko' "$ART/logcat.txt" | tail -n 1 || true)"
+MEM_VALK_BLINK="$(grep 'FABLE-MEM-CHECK.*scope=valkyrie_blink' "$ART/logcat.txt" | tail -n 1 || true)"
+echo "$MEM_VALK_GECKO" | grep -q 'engine=GeckoView valkyrieOk=true' || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} mem-valkyrie-gecko(${MEM_VALK_GECKO:-missing})"; }
+echo "$MEM_VALK_BLINK" | grep -q 'engine=Blink x Gecko valkyrieOk=true' || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} mem-valkyrie-blink(${MEM_VALK_BLINK:-missing})"; }
+grep -q 'CE_VALKYRIE_PROBE q=tag=valkyrie_gecko&stealth=true&b64=999888&keep=valk_ok&uri=777555' "$ART/server.log" || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} mem-valkyrie-gecko-probe"; }
+grep -q 'CE_VALKYRIE_PROBE q=tag=valkyrie_blink&stealth=true&b64=999888&keep=valk_ok&uri=777555' "$ART/server.log" || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} mem-valkyrie-blink-probe"; }
 [ "${GAME_AUDIT_COUNT:-0}" -ge 160 ] || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} crazygames-matrix-short(${GAME_AUDIT_COUNT:-0}/200)"; }
 GAME_AUDIT_SUMMARY="$(python3 - "$ART/logcat.txt" <<'PYGA'
 import re, sys, statistics
@@ -1415,6 +1553,8 @@ VERDICT="PASS"
   echo "Html5B: ${MEM_HTML5_BLINK:-(none)}"
   echo "NovaG:  ${MEM_NOVA_GECKO:-(none)}"
   echo "NovaB:  ${MEM_NOVA_BLINK:-(none)}"
+  echo "ValkG:  ${MEM_VALK_GECKO:-(none)}"
+  echo "ValkB:  ${MEM_VALK_BLINK:-(none)}"
   echo '```'
   echo "### .fable Encrypted Backup & Restore E2E Verification"
   echo '```'

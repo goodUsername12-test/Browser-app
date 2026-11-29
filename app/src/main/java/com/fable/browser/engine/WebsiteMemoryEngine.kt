@@ -213,7 +213,7 @@ object WebsiteMemoryEngine {
             return JSONObject().put("ok", true).toString()
         }
         if (op == "write" || op == "hexDump" || op == "writeHex" || op == "setFreeze" ||
-            op == "peekStruct" || op == "pointerScan" || op == "setTrace" || op == "reattach" || op == "findMirrors" || op == "captureIdentity" || op == "reattachIdentity" || op == "testAuthority" || op == "setSafeMax" || op == "takeSnapshot" || op == "inspectTypes" || op == "retype" || op == "probePhysics" || op == "analyzeProtection") {
+            op == "peekStruct" || op == "pointerScan" || op == "setTrace" || op == "reattach" || op == "findMirrors" || op == "captureIdentity" || op == "reattachIdentity" || op == "testAuthority" || op == "setSafeMax" || op == "takeSnapshot" || op == "inspectTypes" || op == "retype" || op == "probePhysics" || op == "analyzeProtection" || op == "traceValueFlow") {
             val hit = parsed.firstOrNull { it.optBoolean("ok", false) } ?: parsed[0]
             return hit.toString()
         }
@@ -542,6 +542,7 @@ object WebsiteMemoryEngine {
         sb.append("\n").append(JS_PART_10)
         sb.append("\n").append(JS_PART_11)
         sb.append("\n").append(JS_PART_12)
+        sb.append("\n").append(JS_PART_13)
         return sb.toString()
     }
 
@@ -733,9 +734,35 @@ closureSetRefs = closureSetRefs.filter(function(r) { return !!r.deref(); }).slic
 closureSetRefs.push(mkRef(s));
 } catch (_) {}
 }
-function inspectMessagePayload(val, depth) {
-if (!val || typeof val !== "object" || depth > 3) return;
+var _NMap = Map; var _NSet = Set;
+var workerMsgEntries = new _NMap();
+function recordWorkerMsgNum(pathStr, numVal, dirTag) {
 try {
+if (typeof numVal !== "number" || !Number.isFinite(numVal)) return;
+var key = String(pathStr || "val").slice(0, 64);
+var nowW = origDateNow();
+var prevW = workerMsgEntries.get(key);
+if (prevW) {
+if (prevW.num !== numVal) { prevW.prevNum = prevW.num; prevW.num = numVal; prevW.updates++; }
+prevW.ts = nowW;
+prevW.dir = dirTag || prevW.dir;
+} else {
+if (workerMsgEntries.size >= 120) {
+var oldK = workerMsgEntries.keys().next().value;
+if (oldK !== undefined) workerMsgEntries.delete(oldK);
+}
+workerMsgEntries.set(key, { path: key, num: numVal, prevNum: numVal, ts: nowW, updates: 1, dir: dirTag || "msg" });
+}
+} catch (_) {}
+}
+function inspectMessagePayload(val, depth, pathPrefix, dirTag) {
+if (val === null || val === undefined || depth > 3) return;
+try {
+if (typeof val === "number" && dirTag) {
+recordWorkerMsgNum(pathPrefix || "value", val, dirTag);
+return;
+}
+if (typeof val !== "object") return;
 if (typeof WebAssembly === "object" && safeInstanceOf(val, WebAssembly.Memory)) {
 trackWasmMem(val);
 return;
@@ -750,12 +777,21 @@ return;
 }
 if (Array.isArray(val)) {
 var limA = Math.min(val.length, 24);
-for (var i = 0; i < limA; i++) inspectMessagePayload(val[i], depth + 1);
+for (var i = 0; i < limA; i++) inspectMessagePayload(val[i], depth + 1, pathPrefix ? (pathPrefix + "[" + i + "]") : ("[" + i + "]"), dirTag);
 return;
 }
 var ks = Object.keys(val);
 var limK = Math.min(ks.length, 24);
-for (var j = 0; j < limK; j++) inspectMessagePayload(val[ks[j]], depth + 1);
+for (var j = 0; j < limK; j++) {
+var k = ks[j];
+var childVal = val[k];
+var nextP = pathPrefix ? (pathPrefix + "." + k) : k;
+if (typeof childVal === "number" && dirTag && depth <= 2) {
+recordWorkerMsgNum(nextP, childVal, dirTag);
+} else if (childVal && typeof childVal === "object") {
+inspectMessagePayload(childVal, depth + 1, nextP, dirTag);
+}
+}
 } catch (_) {}
 }
 function scanImportsForMem(imp) {
@@ -962,7 +998,7 @@ var w = Reflect.construct(target, args, newTarget);
 trackWorker(w);
 try {
 w.addEventListener("message", function(ev) {
-if (ev && ev.data) inspectMessagePayload(ev.data, 0);
+if (ev && ev.data !== undefined) inspectMessagePayload(ev.data, 0, "", "recv");
 }, true);
 } catch (_) {}
 return w;
@@ -973,8 +1009,8 @@ window.Worker = ProxWorker;
 if (OrigWorker.prototype && typeof OrigWorker.prototype.postMessage === "function") {
 var origWPost = OrigWorker.prototype.postMessage;
 OrigWorker.prototype.postMessage = mask(function postMessage(msg, transfer) {
-inspectMessagePayload(msg, 0);
-if (Array.isArray(transfer)) inspectMessagePayload(transfer, 0);
+inspectMessagePayload(msg, 0, "", "send");
+if (Array.isArray(transfer)) inspectMessagePayload(transfer, 0, "", "");
 return origWPost.apply(this, arguments);
 }, origWPost, "postMessage");
 }
@@ -1026,8 +1062,8 @@ return outSub;
 } catch (_) {}
 } catch (_) {}
 var canvasHudNums = [];
-var canvasHudSet = new Set();
-var canvasHudEntries = new Map();
+var canvasHudSet = new _NSet();
+var canvasHudEntries = new _NMap();
 function parseDisplayNumbers(rawTxt) {
 var outN = [];
 if (typeof rawTxt !== "string" || !rawTxt || rawTxt.length > 96) return outN;
@@ -1066,7 +1102,23 @@ canvasHudSet.add(key);
 var slotKey = (isOffscreen ? "off@" : "c2d@") + rx + "," + ry + "#" + ci;
 var prevE = canvasHudEntries.get(slotKey);
 if (prevE) {
-if (prevE.num !== n) { prevE.prevNum = prevE.num; prevE.num = n; prevE.updates++; }
+if (prevE.num !== n) {
+var oldCanvasN = prevE.num;
+prevE.prevNum = oldCanvasN; prevE.num = n; prevE.updates++;
+if (typeof traceMap !== "undefined" && traceMap && traceMap.size > 0 && selfWriteDepth === 0) {
+var hasC2dTrace = false;
+traceMap.forEach(function(teC) { if (teC && teC.rec && teC.rec.kind === "canvas2d" && teC.rec.slotKey === slotKey) hasC2dTrace = true; });
+if (hasC2dTrace) {
+var cCaller = extractCallerFrame();
+traceMap.forEach(function(teC, tidC) {
+if (teC && teC.rec && teC.rec.kind === "canvas2d" && teC.rec.slotKey === slotKey) {
+recordTraceEvent(tidC, oldCanvasN, n, cCaller);
+teC.lastPolledVal = n;
+}
+});
+}
+}
+}
 prevE.text = rawTxt.slice(0, 40);
 prevE.ts = nowT;
 } else {
@@ -1101,7 +1153,7 @@ if (typeof CanvasRenderingContext2D === "function") hookCanvasProto(CanvasRender
 if (typeof OffscreenCanvasRenderingContext2D === "function") hookCanvasProto(OffscreenCanvasRenderingContext2D.prototype, true);
 } catch (_) {}
 var idbSaveCache = [];
-var idbSaveIndex = new Map();
+var idbSaveIndex = new _NMap();
 function recordIdbValue(dbName, storeName, keyVal, valObj) {
 try {
 if (valObj === null || valObj === undefined) return;
@@ -1112,11 +1164,35 @@ var kN = keyVal !== undefined && keyVal !== null ? String(keyVal) : "";
 var mapKey = dN + "|" + sN + "|" + kN;
 var rec = {
 dbName: dN, store: sN, key: kN, rawKey: keyVal,
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_2 = """
 ref: (valObj && typeof valObj === "object") ? mkRef(valObj) : null,
 strongObj: (valObj && typeof valObj === "object" && idbSaveCache.length < 48) ? valObj : null,
 prim: typeof valObj === "number" ? valObj : null,
 strVal: typeof valObj === "string" ? valObj.slice(0, 32768) : null
 };
+if (typeof traceMap !== "undefined" && traceMap && traceMap.size > 0 && selfWriteDepth === 0) {
+var hasIdbTrace = false;
+traceMap.forEach(function(teI) { if (teI && teI.rec && teI.rec.kind === "idb" && teI.rec.idbDb === dN && teI.rec.idbStore === sN && String(teI.rec.idbKey) === kN) hasIdbTrace = true; });
+if (hasIdbTrace) {
+var idbCaller = extractCallerFrame();
+traceMap.forEach(function(teI, tidI) {
+if (!teI || !teI.rec || teI.rec.kind !== "idb") return;
+if (teI.rec.idbDb === dN && teI.rec.idbStore === sN && String(teI.rec.idbKey) === kN) {
+var newV = (valObj && typeof valObj === "object" && teI.rec.jpath && teI.rec.jpath.length)
+? (function(){ var g = getJsonPathVal(valObj, teI.rec.jpath); return g.ok ? g.val : undefined; })()
+: (typeof valObj === "number" ? valObj : undefined);
+if (newV !== undefined && newV !== teI.lastPolledVal) {
+var prevIv = teI.lastPolledVal;
+teI.lastPolledVal = newV;
+if (valObj && typeof valObj === "object") { teI.rec.objRef = mkRef(valObj); teI.rec.strongObj = valObj; }
+recordTraceEvent(tidI, prevIv, newV, idbCaller);
+}
+}
+});
+}
+}
 if (idbSaveIndex.has(mapKey)) {
 var idx0 = idbSaveIndex.get(mapKey);
 if (idx0 >= 0 && idx0 < idbSaveCache.length) { idbSaveCache[idx0] = rec; return; }
@@ -1174,9 +1250,6 @@ recordIdbValue(dbInfo.name, sn, keys[vi] !== undefined ? keys[vi] : ("#" + vi), 
 });
 tx.oncomplete = function() { try { db.close(); } catch (_) {} };
 tx.onerror = function() { try { db.close(); } catch (_) {} };
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_2 = """
 } catch (_) { try { db.close(); } catch (_) {} }
 };
 } catch (_) {}
@@ -1313,10 +1386,10 @@ var unknownSnaps = null;
 var lastType = "auto";
 var taRegistry = [];
 var abRegistry = [];
-var watchRefs = new Map();
+var watchRefs = new _NMap();
 var skippedXOriginCount = 0;
-var frozenMap = new Map();
-var traceMap = new Map();
+var frozenMap = new _NMap();
+var traceMap = new _NMap();
 var MAX_TRACE_EVENTS = 40;
 var selfWriteDepth = 0;
 var mapWrapState = new WeakMap();
@@ -1325,7 +1398,7 @@ var freezeIntervalId = null;
 var freezeRafId = null;
 var traceRafId = null;
 var lastEnforceTickMs = 0;
-var SKIP_KEYS = new Set([
+var SKIP_KEYS = new _NSet([
 "window", "self", "globalThis", "document", "location", "navigator", "history",
 "screen", "performance", "crypto", "caches", "indexedDB", "localStorage", "sessionStorage",
 "chrome", "webkit", "frames", "top", "parent", "opener", "styleMedia", "visualViewport",
@@ -1340,7 +1413,7 @@ var SKIP_KEYS = new Set([
 "Reflect", "Proxy", "JSON", "Math", "Atomics", "WebAssembly", "_sentryDebugIds",
 "__SENTRY__", "__sentry__", "Sentry", "dataLayer", "google_tag_manager", "gtag", "ga"
 ]);
-var SKIP_SUBTREE_KEYS = new Set([
+var SKIP_SUBTREE_KEYS = new _NSet([
 "geometry", "material", "materials", "textures", "_textures", "_materials",
 "_vertexBuffers", "_indexBuffer", "attributes", "index", "uv", "normals",
 "morphAttributes", "boundingBox", "boundingSphere", "matrixWorld", "matrix",
@@ -1585,6 +1658,9 @@ out.f64 = Number.isFinite(f64v) ? formatVal(f64v, "f64") : String(f64v);
 if (!out.diagnosis && (h.dt === "i32" || h.dt === "u32") && hi32 > 0 && hi32 < 65536) {
 out.diagnosis = "Split 64-bit integer (u64 = " + out.u64 + ", hi32=" + hi32 + ")";
 out.suggestedType = "i64";
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_3 = """
 } else if (!out.diagnosis && (h.dt === "i32" || h.dt === "u32") && Number.isFinite(f64v) && Math.abs(f64v) >= 0.01 && Math.abs(f64v) <= 1e12 && Math.abs(dv.getInt32(h.off, true)) > 100000000) {
 out.diagnosis = "Looks like 64-bit Double (f64 = " + out.f64 + ")";
 out.suggestedType = "f64";
@@ -1694,9 +1770,6 @@ return true;
 function readLiveXorKey(h, bi) {
 if (!h || !h.xorMode) return { ok: true, key: 0 };
 if (h.xorMode === 1) return { ok: true, key: h.xorKey >>> 0 };
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_3 = """
 if (h.xorMode === 2) {
 var b = bi || getBufferForHit(h);
 if (!b || h.xorKeyOff < 0 || h.xorKeyOff + 4 > b.byteLen) return { ok: false, key: 0 };
@@ -1771,6 +1844,11 @@ if (h.kind === "canvas2d") {
 var ce = canvasHudEntries.get(h.slotKey);
 if (!ce) return { ok: false, val: "<stale canvas>" };
 return { ok: true, val: h.dt === "str" ? ce.text : ce.num };
+}
+if (h.kind === "worker_msg") {
+var wmE = workerMsgEntries.get(h.wPath);
+if (!wmE) return { ok: false, val: "<stale worker>" };
+return { ok: true, val: wmE.num };
 }
 if (h.kind === "lsuri" || h.kind === "ssuri") {
 var stU = h.kind === "lsuri" ? window.localStorage : window.sessionStorage;
@@ -1944,7 +2022,11 @@ for (var i = 1; i < rows.length && i < 14; i++) {
 var line = rows[i].trim();
 if (!line) continue;
 if (line.indexOf("extractCallerFrame") !== -1 || line.indexOf("recordTraceEvent") !== -1 ||
-line.indexOf("installJsPropertyHook") !== -1 || line.indexOf("enforceBinaryFreezes") !== -1) continue;
+line.indexOf("installJsPropertyHook") !== -1 || line.indexOf("enforceBinaryFreezes") !== -1 ||
+line.indexOf("recordCanvasText") !== -1 || line.indexOf("recordIdbValue") !== -1 ||
+line.indexOf("ensureMapHook") !== -1 || line.indexOf("ensureStorageHook") !== -1 ||
+/^at\s+(?:Map\.set|Storage\.setItem|Object\.setItem|setItem|CanvasRenderingContext2D\.(?:fillText|strokeText)|OffscreenCanvasRenderingContext2D\.(?:fillText|strokeText)|fillText|strokeText)\b/.test(line) ||
+/^(?:setItem|fillText|strokeText)@/.test(line)) continue;
 if (!skippedSetter && (line.indexOf("set [as ") !== -1 || line.indexOf("Object.set") !== -1 || /^set@/.test(line))) {
 skippedSetter = true;
 continue;
@@ -1954,24 +2036,56 @@ return line.slice(0, 96);
 } catch (_) {}
 return "script";
 }
+function classifyWriterCaller(callerStr, recKind) {
+var c = String(callerStr || "");
+if (recKind === "canvas2d" || /(_setString|setText|updateLabel|renderText|fillText|strokeText|textContent|innerText|drawHud|renderHud|drawScore|CanvasRenderingContext2D|Label\.)/i.test(c)) return "ui_render";
+if (/(react-dom|commitWork|commitMutation|scheduleUpdate|svelte|vue\.runtime|next\/dist|angular)/i.test(c)) return "framework";
+if (/(localStorage|sessionStorage|setItem|indexedDB|saveGame|saveProgress|persist|serialize|btoa|storeSave|writeSave)/i.test(c) || recKind === "ls" || recKind === "ss" || recKind === "lsjson" || recKind === "ssjson" || recKind === "lsb64" || recKind === "ssb64" || recKind === "lsuri" || recKind === "ssuri" || recKind === "idb") return "storage_sync";
+if (/(physics|integrate|gravity|velocity|movePlayer|fixedUpdate|stepPhysics|updatePosition|applyForce|jumpForce)/i.test(c)) return "physics_loop";
+if (/(WebSocket|onmessage|fetch|syncState|applyServer|reconcile|socket|packet|serverUpdate)/i.test(c)) return "network_sync";
+if (/(setInterval|setTimeout|requestAnimationFrame|^poll-|-write${'$'})/i.test(c)) return "timer_loop";
+return "gameplay";
+}
+function normalizeWriterKey(callerStr) {
+var s = String(callerStr || "write").trim();
+var mAt = /^at\s+([^\s(]+)/.exec(s);
+if (mAt && mAt[1]) return mAt[1].slice(0, 48);
+var mSm = /^([^@\s]+)@/.exec(s);
+if (mSm && mSm[1]) return mSm[1].slice(0, 48);
+return s.slice(0, 48);
+}
 function recordTraceEvent(localId, oldVal, newVal, callerStr) {
 if (selfWriteDepth > 0) return;
 var te = traceMap.get(localId);
 if (!te) return;
+var nowT = origDateNow();
 var deltaStr = "";
 if (typeof oldVal === "number" && typeof newVal === "number" && Number.isFinite(oldVal) && Number.isFinite(newVal)) {
 var d = newVal - oldVal;
 deltaStr = (d >= 0 ? "+" : "") + formatVal(d, te.rec.dt);
 }
+var cleanCaller = callerStr || "write";
+var cat = classifyWriterCaller(cleanCaller, te.rec ? te.rec.kind : "");
 te.events.push({
-ts: origDateNow(),
+ts: nowT,
 oldVal: formatVal(oldVal, te.rec.dt),
 newVal: formatVal(newVal, te.rec.dt),
 delta: deltaStr,
-caller: callerStr || "write"
+caller: cleanCaller,
+category: cat
 });
 if (te.events.length > MAX_TRACE_EVENTS) te.events.shift();
 te.writeCount++;
+if (!te.writerStats) te.writerStats = new _NMap();
+var wKey = normalizeWriterKey(cleanCaller);
+var ws = te.writerStats.get(wKey);
+if (ws) {
+ws.count++;
+ws.lastDelta = deltaStr;
+ws.lastTs = nowT;
+} else if (te.writerStats.size < 24) {
+te.writerStats.set(wKey, { caller: wKey, fullCaller: cleanCaller, category: cat, count: 1, lastDelta: deltaStr, lastTs: nowT });
+}
 }
 var VALID_RULES = { eq:1, min:1, max:1, range:1, step:1, on_change_set:1, on_dec_restore:1, on_change_add:1, on_change_mul:1, unlimited_max:1 };
 function configureFreezeRuleValues(fe, h, valStr, ruleStr) {
@@ -2048,6 +2162,9 @@ else return false;
 var cur = undefined;
 try { cur = obj[h.key]; } catch (_) {}
 var cs = cleanNumStr(valStr);
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_4 = """
 var isInfReq = String(valStr).trim().toLowerCase() === "infinity";
 var nextJsVal = (typeof cur === "bigint" && typeof BigInt === "function" && cs !== "")
 ? (isInfReq ? BigInt("999999999999999999999999999999") : (function(){ var b = parseBigIntExact(cs, false); return b !== null ? b : cur; })())
@@ -2180,7 +2297,7 @@ tx.onerror = function() { try { db.close(); } catch (_) {} };
 }
 return true;
 }
-if (h.kind === "canvas2d") {
+if (h.kind === "canvas2d" || h.kind === "worker_msg") {
 return false;
 }
 if (h.kind === "wasm" || h.kind === "ta" || h.kind === "ab") {
@@ -2235,30 +2352,66 @@ targetObj: targetObj,
 origSetItem: origSetItem,
 origRemoveItem: origRemoveItem,
 origClear: origClear,
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_4 = """
-lsKeys: new Map(),
-ssKeys: new Map()
+lsKeys: new _NMap(),
+ssKeys: new _NMap(),
+lsTraceKeys: new _NMap(),
+ssTraceKeys: new _NMap()
 };
 var resolveActive = function(self) {
 var isLs = false, isSs = false;
 try { isLs = (self === window.localStorage); } catch (_) {}
 try { if (!isLs) isSs = (self === window.sessionStorage); } catch (_) {}
-if (isLs) return { tag: "ls", keyMap: state.lsKeys };
-if (isSs) return { tag: "ss", keyMap: state.ssKeys };
+if (isLs) return { tag: "ls", keyMap: state.lsKeys, traceMap: state.lsTraceKeys };
+if (isSs) return { tag: "ss", keyMap: state.ssKeys, traceMap: state.ssTraceKeys };
 return null;
+};
+var decodeStorageValForRec = function(rec, rawStr) {
+try {
+if (rec.kind === "ls" || rec.kind === "ss") {
+var nS = Number(cleanNumStr(rawStr));
+return { ok: true, val: (rec.dt !== "str" && String(rawStr).trim() !== "" && Number.isFinite(nS)) ? nS : String(rawStr) };
+}
+if (rec.kind === "lsjson" || rec.kind === "ssjson") {
+return getJsonPathVal((origJsonParse || JSON.parse)(String(rawStr)), rec.jpath);
+}
+if (rec.kind === "lsb64" || rec.kind === "ssb64") {
+var decB = decodeB64JsonSafe(String(rawStr));
+return decB ? getJsonPathVal(decB.obj, rec.jpath) : { ok: false };
+}
+if (rec.kind === "lsuri" || rec.kind === "ssuri") {
+var decU = decodeUriJsonSafe(String(rawStr));
+return decU ? getJsonPathVal(decU, rec.jpath) : { ok: false };
+}
+} catch (_) {}
+return { ok: false };
 };
 var wrappedSetItem = mask(function setItem(k, v) {
 var ctx = resolveActive(this);
-var set = ctx ? ctx.keyMap.get(String(k)) : null;
+var kStr = String(k);
+var vStr = String(v);
+var tSet = (ctx && selfWriteDepth === 0) ? ctx.traceMap.get(kStr) : null;
+if (tSet && tSet.size > 0) {
+var callerSt = extractCallerFrame();
+tSet.forEach(function(te) {
+var gotT = decodeStorageValForRec(te.rec, vStr);
+if (gotT.ok) {
+var prevTv = te.lastPolledVal;
+te.lastPolledVal = gotT.val;
+if (prevTv !== gotT.val) recordTraceEvent(te.localId, prevTv, gotT.val, callerSt);
+}
+});
+}
+var set = ctx ? ctx.keyMap.get(kStr) : null;
 if (set && set.size > 0) {
 var directOverride = null;
 var jsonMod = null;
+var b64Mod = null;
+var b64UrlSafe = false;
+var uriMod = null;
 set.forEach(function(fe) {
 if (fe.rec.kind === ctx.tag) {
-var numV = Number(cleanNumStr(v));
-var cmpV = (typeof fe.parsedVal === "number" && Number.isFinite(numV)) ? numV : String(v);
+var numV = Number(cleanNumStr(vStr));
+var cmpV = (typeof fe.parsedVal === "number" && Number.isFinite(numV)) ? numV : vStr;
 var ev = ruleEval(cmpV, fe);
 if (ev.violated) {
 fe.blocked++;
@@ -2267,7 +2420,7 @@ directOverride = String(ev.nextVal);
 }
 } else if (fe.rec.kind === ctx.tag + "json") {
 try {
-if (!jsonMod) jsonMod = JSON.parse(String(v));
+if (!jsonMod) jsonMod = (origJsonParse || JSON.parse)(vStr);
 var curG = getJsonPathVal(jsonMod, fe.rec.jpath);
 if (curG.ok) {
 var evJ = ruleEval(curG.val, fe);
@@ -2278,10 +2431,48 @@ setJsonPathVal(jsonMod, fe.rec.jpath, evJ.nextVal);
 }
 }
 } catch (_) {}
+} else if (fe.rec.kind === ctx.tag + "b64") {
+try {
+if (!b64Mod) {
+var decB2 = decodeB64JsonSafe(vStr);
+if (decB2) { b64Mod = decB2.obj; b64UrlSafe = !!decB2.urlSafe; }
+}
+if (b64Mod) {
+var curB2 = getJsonPathVal(b64Mod, fe.rec.jpath);
+if (curB2.ok) {
+var evB2 = ruleEval(curB2.val, fe);
+if (evB2.violated) {
+fe.blocked++;
+fe.recentBlocked++;
+setJsonPathVal(b64Mod, fe.rec.jpath, evB2.nextVal);
+}
+}
+}
+} catch (_) {}
+} else if (fe.rec.kind === ctx.tag + "uri") {
+try {
+if (!uriMod) uriMod = decodeUriJsonSafe(vStr);
+if (uriMod) {
+var curU2 = getJsonPathVal(uriMod, fe.rec.jpath);
+if (curU2.ok) {
+var evU2 = ruleEval(curU2.val, fe);
+if (evU2.violated) {
+fe.blocked++;
+fe.recentBlocked++;
+setJsonPathVal(uriMod, fe.rec.jpath, evU2.nextVal);
+}
+}
+}
+} catch (_) {}
 }
 });
 if (directOverride !== null) return origSetItem.call(this, k, directOverride);
 if (jsonMod) return origSetItem.call(this, k, JSON.stringify(jsonMod));
+if (b64Mod) {
+var encB2 = encodeB64JsonSafe(b64Mod, b64UrlSafe);
+if (encB2 !== null) return origSetItem.call(this, k, encB2);
+}
+if (uriMod) return origSetItem.call(this, k, encodeURIComponent(JSON.stringify(uriMod)));
 }
 return origSetItem.apply(this, arguments);
 }, origSetItem, "setItem");
@@ -2334,11 +2525,19 @@ if (wrappedRemoveItem) installFn("removeItem", wrappedRemoveItem);
 if (wrappedClear) installFn("clear", wrappedClear);
 storageProtoHook = state;
 }
-return tag === "ls" ? { keys: storageProtoHook.lsKeys } : { keys: storageProtoHook.ssKeys };
+return tag === "ls"
+? { keys: storageProtoHook.lsKeys, traceKeys: storageProtoHook.lsTraceKeys }
+: { keys: storageProtoHook.ssKeys, traceKeys: storageProtoHook.ssTraceKeys };
+}
+function isStorageKind(k) {
+return k === "ls" || k === "ss" || k === "lsjson" || k === "ssjson" || k === "lsb64" || k === "ssb64" || k === "lsuri" || k === "ssuri";
+}
+function storageTagForKind(k) {
+return (k && k.indexOf("ss") === 0) ? "ss" : "ls";
 }
 function maybeRemoveStorageHook() {
 if (!storageProtoHook) return;
-if (storageProtoHook.lsKeys.size > 0 || storageProtoHook.ssKeys.size > 0) return;
+if (storageProtoHook.lsKeys.size > 0 || storageProtoHook.ssKeys.size > 0 || storageProtoHook.lsTraceKeys.size > 0 || storageProtoHook.ssTraceKeys.size > 0) return;
 var restoreFn = function(name, origFn) {
 if (!origFn) return;
 try {
@@ -2577,6 +2776,9 @@ var si = origSetInterval || setInterval;
 freezeIntervalId = si(enforceBinaryFreezes, periodMs);
 }
 if (freezeStrength >= 1 && freezeRafId === null && (origRAF || typeof window.requestAnimationFrame === "function")) {
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_5 = """
 var rafFn = origRAF || window.requestAnimationFrame.bind(window);
 var rafTick = function() {
 if (frozenMap.size === 0 || freezeStrength < 1) {
@@ -2748,6 +2950,67 @@ configurable: true
 Object.defineProperty(entry.origObj, entry.rec.key, restoreDesc);
 } catch (_) {}
 }
+function ensureMapHook(mp) {
+if (!mp) return null;
+var mw = mapWrapState.get(mp);
+if (mw) return mw;
+var origSet = mp.set;
+var origDel = mp.delete;
+var origClr = mp.clear;
+mw = { origSet: origSet, origDel: origDel, origClr: origClr, keys: new _NMap(), traceKeys: new _NMap() };
+mp.set = mask(function set(mk, mv) {
+var tEntry = (selfWriteDepth === 0) ? mw.traceKeys.get(mk) : null;
+if (tEntry) {
+var prevMv = mp.has(mk) ? mp.get(mk) : tEntry.lastPolledVal;
+tEntry.lastPolledVal = mv;
+recordTraceEvent(tEntry.localId, prevMv, mv, extractCallerFrame());
+}
+var f = mw.keys.get(mk);
+if (f) {
+var evM = ruleEval(mv, f);
+if (evM.violated) {
+f.blocked++;
+f.recentBlocked++;
+return origSet.call(this, mk, evM.nextVal);
+}
+}
+return origSet.apply(this, arguments);
+}, origSet, "set");
+mp.delete = mask(function del(mk) {
+var f = mw.keys.get(mk);
+if (f) {
+f.blocked++;
+f.recentBlocked++;
+return false;
+}
+return origDel.apply(this, arguments);
+}, origDel, "delete");
+mp.clear = mask(function clear() {
+var saved = [];
+mw.keys.forEach(function(feM, mk) {
+saved.push([mk, feM.rule === "eq" ? feM.parsedVal : (feM.backingVal !== null ? feM.backingVal : feM.parsedVal), feM]);
+});
+var r = origClr.apply(this, arguments);
+for (var si = 0; si < saved.length; si++) {
+origSet.call(this, saved[si][0], saved[si][1]);
+saved[si][2].blocked++;
+saved[si][2].recentBlocked++;
+}
+return r;
+}, origClr, "clear");
+mapWrapState.set(mp, mw);
+return mw;
+}
+function maybeRemoveMapHook(mp) {
+if (!mp) return;
+var mw = mapWrapState.get(mp);
+if (!mw) return;
+if (mw.keys.size > 0 || mw.traceKeys.size > 0) return;
+try { delete mp.set; } catch (_) { mp.set = mw.origSet; }
+try { delete mp.delete; } catch (_) { mp.delete = mw.origDel; }
+try { delete mp.clear; } catch (_) { mp.clear = mw.origClr; }
+mapWrapState.delete(mp);
+}
 function installFreezeEntry(localId, valStr, ruleStr, groupIdStr) {
 var rec = watchRefs.get(localId);
 if (!rec) return { ok: false, error: "Entry not found in frame" };
@@ -2851,62 +3114,20 @@ installJsPropertyHook(localId, obj, rec.key, fe);
 var mp = rec.objRef ? rec.objRef.deref() : null;
 if (!mp) return { ok: false, error: "Map garbage-collected" };
 try {
-var mw = mapWrapState.get(mp);
-if (!mw) {
-var origSet = mp.set;
-var origDel = mp.delete;
-var origClr = mp.clear;
-mw = { origSet: origSet, origDel: origDel, origClr: origClr, keys: new Map() };
-mp.set = mask(function set(mk, mv) {
-var f = mw.keys.get(mk);
-if (f) {
-var evM = ruleEval(mv, f);
-if (evM.violated) {
-f.blocked++;
-f.recentBlocked++;
-return origSet.call(this, mk, evM.nextVal);
-}
-}
-return origSet.apply(this, arguments);
-}, origSet, "set");
-mp.delete = mask(function del(mk) {
-var f = mw.keys.get(mk);
-if (f) {
-f.blocked++;
-f.recentBlocked++;
-return false;
-}
-return origDel.apply(this, arguments);
-}, origDel, "delete");
-mp.clear = mask(function clear() {
-var saved = [];
-mw.keys.forEach(function(feM, mk) {
-saved.push([mk, feM.rule === "eq" ? feM.parsedVal : (feM.backingVal !== null ? feM.backingVal : feM.parsedVal), feM]);
-});
-var r = origClr.apply(this, arguments);
-for (var si = 0; si < saved.length; si++) {
-origSet.call(this, saved[si][0], saved[si][1]);
-saved[si][2].blocked++;
-saved[si][2].recentBlocked++;
-}
-return r;
-}, origClr, "clear");
-mapWrapState.set(mp, mw);
-}
+var mw = ensureMapHook(mp);
+if (mw) {
 mw.keys.set(rec.key, fe);
 if (fe.rule === "eq") mw.origSet.call(mp, rec.key, fe.parsedVal);
 fe.trapInstalled = true;
 fe.mode = "trap";
+}
 } catch (_) {}
-} else if (rec.kind === "ls" || rec.kind === "ss" || rec.kind === "lsjson" || rec.kind === "ssjson") {
-var tagS = (rec.kind === "ls" || rec.kind === "lsjson") ? "ls" : "ss";
+} else if (isStorageKind(rec.kind)) {
+var tagS = storageTagForKind(rec.kind);
 var sh = ensureStorageHook(tagS);
 if (sh) {
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_5 = """
 var setS = sh.keys.get(rec.key);
-if (!setS) { setS = new Set(); sh.keys.set(rec.key, setS); }
+if (!setS) { setS = new _NSet(); sh.keys.set(rec.key, setS); }
 setS.add(fe);
 fe.trapInstalled = true;
 fe.mode = "trap";
@@ -2934,16 +3155,11 @@ if (mp) {
 var mw = mapWrapState.get(mp);
 if (mw) {
 mw.keys.delete(fe.rec.key);
-if (mw.keys.size === 0) {
-try { delete mp.set; } catch (_) { mp.set = mw.origSet; }
-try { delete mp.delete; } catch (_) { mp.delete = mw.origDel; }
-try { delete mp.clear; } catch (_) { mp.clear = mw.origClr; }
-mapWrapState.delete(mp);
+maybeRemoveMapHook(mp);
 }
 }
-}
-} else if (fe.trapInstalled && (fe.rec.kind === "ls" || fe.rec.kind === "ss" || fe.rec.kind === "lsjson" || fe.rec.kind === "ssjson")) {
-var tagS = (fe.rec.kind === "ls" || fe.rec.kind === "lsjson") ? "ls" : "ss";
+} else if (fe.trapInstalled && isStorageKind(fe.rec.kind)) {
+var tagS = storageTagForKind(fe.rec.kind);
 if (storageProtoHook) {
 var kMap = tagS === "ls" ? storageProtoHook.lsKeys : storageProtoHook.ssKeys;
 var setS = kMap.get(fe.rec.key);
@@ -3007,21 +3223,35 @@ if (!old) return { ok: true, active: false };
 traceMap.delete(localId);
 if (old.trapInstalled && old.rec.kind === "js" && !frozenMap.has(localId)) {
 restoreJsPropertyHook(old);
+} else if (old.trapInstalled && old.rec.kind === "map") {
+var mpOld = old.rec.objRef ? old.rec.objRef.deref() : null;
+if (mpOld) {
+var mwOld = mapWrapState.get(mpOld);
+if (mwOld) { mwOld.traceKeys.delete(old.rec.key); maybeRemoveMapHook(mpOld); }
+}
+} else if (old.trapInstalled && isStorageKind(old.rec.kind) && storageProtoHook) {
+var tTag = storageTagForKind(old.rec.kind);
+var tMap = tTag === "ls" ? storageProtoHook.lsTraceKeys : storageProtoHook.ssTraceKeys;
+var tSet = tMap.get(old.rec.key);
+if (tSet) { tSet.delete(old); if (tSet.size === 0) tMap.delete(old.rec.key); }
+maybeRemoveStorageHook();
 }
 return { ok: true, active: false };
 }
 var rec = watchRefs.get(localId);
 if (!rec) return { ok: false, error: "Entry not found in frame" };
-if (traceMap.has(localId)) return { ok: true, active: true };
+if (traceMap.has(localId)) return { ok: true, active: true, mode: traceMap.get(localId).traceMode || "js-spy" };
 var rd = readHitCurrent(rec);
 var te = {
 localId: localId,
 rec: rec,
 events: [],
+writerStats: new _NMap(),
 writeCount: 0,
 lastPolledVal: rd.ok ? rd.val : null,
 backingVal: rd.ok ? rd.val : null,
 trapInstalled: false,
+traceMode: "poll-spy",
 origDesc: null,
 origWasOwn: false,
 origGet: null,
@@ -3041,17 +3271,39 @@ te.origSet = existingF.origSet;
 te.origObj = existingF.origObj;
 te.backingVal = existingF.backingVal;
 te.trapInstalled = true;
-} else {
-installJsPropertyHook(localId, obj, rec.key, te);
+te.traceMode = "js-spy";
+} else if (installJsPropertyHook(localId, obj, rec.key, te)) {
+te.traceMode = "js-spy";
 }
 }
+} else if (rec.kind === "map") {
+var mpT = rec.objRef ? rec.objRef.deref() : null;
+if (mpT) {
+var mwT = ensureMapHook(mpT);
+if (mwT) { mwT.traceKeys.set(rec.key, te); te.trapInstalled = true; te.traceMode = "map-spy"; }
+}
+} else if (isStorageKind(rec.kind)) {
+var shT = ensureStorageHook(storageTagForKind(rec.kind));
+if (shT) {
+var stSet = shT.traceKeys.get(rec.key);
+if (!stSet) { stSet = new _NSet(); shT.traceKeys.set(rec.key, stSet); }
+stSet.add(te);
+te.trapInstalled = true;
+te.traceMode = "storage-spy";
+}
+} else if (rec.kind === "canvas2d") {
+te.trapInstalled = true;
+te.traceMode = "canvas-spy";
+} else if (rec.kind === "idb") {
+te.trapInstalled = true;
+te.traceMode = "idb-spy";
 }
 traceMap.set(localId, te);
 if (!te.trapInstalled && traceRafId === null && (origRAF || typeof window.requestAnimationFrame === "function")) {
 var rf = origRAF || window.requestAnimationFrame.bind(window);
 traceRafId = rf(pollBinaryTraces);
 }
-return { ok: true, active: true, mode: te.trapInstalled ? "js-spy" : "poll-spy" };
+return { ok: true, active: true, mode: te.traceMode };
 }
 function clearAllTraces() {
 var ks = Array.from(traceMap.keys());
@@ -3064,10 +3316,22 @@ traceRafId = null;
 function collectTraceLogsMap() {
 var out = {};
 traceMap.forEach(function(te, localId) {
+var writers = [];
+if (te.writerStats && te.writerStats.size > 0) {
+te.writerStats.forEach(function(ws) { writers.push(ws); });
+writers.sort(function(a, b) { return b.count - a.count; });
+}
+var domCat = writers.length > 0 ? writers[0].category : "";
+var topW = writers.slice(0, 4).map(function(w) {
+return { caller: w.caller, category: w.category, count: w.count, lastDelta: w.lastDelta };
+});
 out[qualifyId(localId)] = {
 active: true,
-mode: te.trapInstalled ? "js-spy" : "poll-spy",
+mode: te.traceMode || (te.trapInstalled ? "js-spy" : "poll-spy"),
 count: te.writeCount,
+dominantCategory: domCat,
+likelyUiWriter: (domCat === "ui_render" || domCat === "framework"),
+topWriters: topW,
 events: te.events.slice(-20)
 };
 });
@@ -3144,6 +3408,9 @@ if (u32Fast[fu] === targetU32) pushHit(fu << 2, "u32", 4, targetU32);
 return;
 }
 if (dt === "f32" && aligned4 && sc === "exact") {
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_6 = """
 var f32Fast = new Float32Array(buf, byteOff, scanLen >>> 2);
 for (var ff = 0, ffl = f32Fast.length; ff < ffl && out.length < cap; ff++) {
 if ((ff & 131071) === 0 && deadlineMs && Date.now() >= deadlineMs) { if (stateFlags) stateFlags.timedOut = true; return; }
@@ -3488,9 +3755,6 @@ if (ek.indexOf("__react") === 0 || ek.indexOf("__vue") === 0 || ek.indexOf("__sv
 ek === "game" || ek === "engine" || ek === "scene" || ek === "state" || ek === "store") {
 try {
 var ev = el[ek];
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_6 = """
 if (ev && typeof ev === "object" && !visited.has(ev)) {
 queue.push({ obj: ev, path: "dom." + ek.slice(0, 18), depth: 1 });
 }
@@ -3665,6 +3929,9 @@ out.push({ id: "js:" + cur.path + "[" + ai + "]", kind: "js", objRef: mkRef(obj)
 try {
 if (!visited.has(aval)) {
 objEnqueued++;
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_7 = """
 queue.push({ obj: aval, path: cur.path + "[" + ai + "]", depth: cur.depth + 1 });
 }
 } catch (_) {}
@@ -3687,7 +3954,7 @@ while (proto && proto !== Object.prototype && proto !== Array.prototype && proto
 hop++;
 var pKeys = Object.getOwnPropertyNames(proto);
 if (pKeys.length > 0 && pKeys.length <= 96) {
-if (!kSet) kSet = new Set(keys);
+if (!kSet) kSet = new _NSet(keys);
 for (var pki = 0; pki < pKeys.length; pki++) {
 var pk = pKeys[pki];
 if (pk === "constructor" || kSet.has(pk) || SKIP_KEYS.has(pk) || INTERNAL_KEY_RE.test(pk)) continue;
@@ -4014,9 +4281,6 @@ if (term.dt !== "auto") {
 var sz = term.dt === "i8" ? 1 : (term.dt === "i16" ? 2 : ((term.dt === "i32" || term.dt === "u32" || term.dt === "f32") ? 4 : 8));
 if (off + sz > byteLen) return null;
 var v = readViewVal(dv, off, term.dt);
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_7 = """
 if (matchNum(v, 0, false, term.dt, "exact", term.val, 0)) return { dt: term.dt, val: v, len: sz };
 return null;
 }
@@ -4172,6 +4436,9 @@ scannedBufs.add(obj);
 trackRawBuf(obj);
 var abIdx2 = abRegistry.length; var ref2 = mkRef(obj); abRegistry.push(ref2);
 var lbl2 = "buf#" + abIdx2 + "(" + cur.path.slice(-20) + ")";
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_8 = """
 if (mode === "group") scanBufferGroup(obj, 0, obj.byteLength, "ab", abIdx2, lbl2, gq, out, cap, ref2, deadlineMs, stateFlags);
 else scanBufferXor(obj, 0, obj.byteLength, "ab", abIdx2, lbl2, targetI32, hasExplicitKey, explicitKey, out, cap, ref2, deadlineMs, stateFlags);
 }
@@ -4356,6 +4623,7 @@ var fBoost = inChildFrame ? 4 : 0;
 if (h.kind === "wasm") return { role: "wasm", score: 100 };
 if (h.kind === "ab" || h.kind === "ta") return { role: "buf", score: 94 };
 if (h.kind === "canvas2d") return { role: "canvas_hud", score: 74 + fBoost };
+if (h.kind === "worker_msg") return { role: "worker", score: 66 + fBoost };
 if (h.kind === "ls" || h.kind === "ss" || h.kind === "lsjson" || h.kind === "ssjson" || h.kind === "lsb64" || h.kind === "ssb64" || h.kind === "lsuri" || h.kind === "ssuri" || h.kind === "idb") {
 if (WRAPPER_PATH_RE.test(String(h.id || ""))) return { role: "wrapper", score: 14 };
 return { role: "store", score: Math.min(96, (GAME_KEY_RE.test(h.id) ? 90 : 82) + fBoost) };
@@ -4502,9 +4770,6 @@ if (!trd.ok) continue;
 if (!th.hist) th.hist = [th.prev];
 th.hist.push(trd.val);
 if (th.hist.length > 8) th.hist.shift();
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_8 = """
 th.prev = trd.val;
 snapCnt++;
 }
@@ -4560,22 +4825,32 @@ nearby.push({ d: nd, v: dvs.getInt32(recId.off + nd, true) });
 var objId = recId.objRef ? recId.objRef.deref() : null;
 if (objId) {
 try {
-var oKs = Object.keys(objId).slice(0, 12);
+var oKs = Object.keys(objId).slice(0, 16);
 for (var oki = 0; oki < oKs.length; oki++) {
-if (oKs[oki] !== recId.key && typeof objId[oKs[oki]] === "number") {
-nearby.push({ k: oKs[oki], v: objId[oKs[oki]] });
+if (oKs[oki] !== recId.key) {
+var sv = objId[oKs[oki]];
+nearby.push({ k: oKs[oki], t: typeof sv, v: typeof sv === "number" ? sv : undefined });
 }
 }
 } catch (_) {}
 }
 }
+var sibKeys = [];
+for (var ski = 0; ski < nearby.length && sibKeys.length < 12; ski++) {
+if (nearby[ski].k) sibKeys.push(String(nearby[ski].k));
+}
+var pToks = locId.replace(/^(js:|ls:|ss:|idb:|dom:|canvas2d:)/, "").split(/[.\[\]\/${'$'}:]+/).filter(function(t) { return t && !/^\d+${'$'}/.test(t); }).slice(0, 8);
+var fpStr = "";
+try {
+fpStr = JSON.stringify({ kind: recId.kind, sib: sibKeys, toks: pToks, slot: recId.slotKey || "", attr: recId.domAttr || "" });
+} catch (_) {}
 return {
 ok: true, frameId: FRAME_ID,
 identity: {
 addr: cmd.id, localId: locId, kind: recId.kind, dt: recId.dt,
 lastVal: rdId.ok ? formatVal(rdId.val, recId.dt) : "",
 role: clId.role, score: clId.score,
-sig: sigHex, sigOff: sigOff, nearby: nearby
+sig: sigHex, sigOff: sigOff, nearby: nearby, siblingKeys: sibKeys, parentTokens: pToks, fingerprint: fpStr
 }
 };
 }
@@ -4601,7 +4876,13 @@ if (patChk.mask[ciS] && u8c[ciS] !== patChk.bytes[ciS]) { sigStillOk = false; br
 sigStillOk = false;
 }
 }
-if (sigStillOk) {
+var jsStillBound = true;
+if (exRe.kind === "js" && locRe.indexOf("js:") === 0 && locRe.indexOf("js:closure#") !== 0 && locRe.indexOf("js:cmap#") !== 0) {
+var livePathChk = resolveJsPathFromWindow(locRe);
+var oldObjChk = exRe.objRef ? exRe.objRef.deref() : null;
+if (!livePathChk || (oldObjChk && livePathChk.obj !== oldObjChk)) jsStillBound = false;
+}
+if (sigStillOk && jsStillBound) {
 var rdEx2 = readHitCurrent(exRe);
 if (rdEx2.ok) return { ok: true, frameId: FRAME_ID, addr: qualifyId(locRe), moved: false, val: formatVal(rdEx2.val, exRe.dt), method: "live", status: "reattached" };
 }
@@ -4617,9 +4898,9 @@ watchRefs.set(locRe, recJ2);
 return { ok: true, frameId: FRAME_ID, addr: qualifyId(locRe), moved: false, val: formatVal(vJ2, dtRe), method: "path", status: "reattached" };
 }
 }
-if (locRe.indexOf("ls:") === 0 || locRe.indexOf("ss:") === 0) {
+if (locRe.indexOf("ls:") === 0 || locRe.indexOf("ss:") === 0 || locRe.indexOf("idb:") === 0 || locRe.indexOf("dom:") === 0 || locRe.indexOf("canvas2d:") === 0) {
 var reOld = handleCmd({ op: "reattach", id: targetFull, dt: dtRe });
-if (reOld && reOld.ok) return { ok: true, frameId: FRAME_ID, addr: targetFull, moved: false, val: reOld.val, method: "storage", status: "reattached" };
+if (reOld && reOld.ok) return { ok: true, frameId: FRAME_ID, addr: reOld.addr || targetFull, moved: false, val: reOld.val, method: reOld.method || "storage", confidence: 98, status: "reattached" };
 }
 // Stage 3: Saved AOB Signature across live WASM & Buffers!
 if (ident.sig && typeof ident.sig === "string" && ident.sig.length >= 16) {
@@ -4627,6 +4908,9 @@ var patS = parseAob(ident.sig);
 var sOff = Number(ident.sigOff) || 12;
 if (patS.bytes.length >= 8) {
 var sigHits = [];
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_9 = """
 var memsS = liveWasmEntries();
 for (var smi = 0; smi < memsS.length && sigHits.length < 4; smi++) {
 var smb = memsS[smi].mem.buffer;
@@ -4658,26 +4942,110 @@ if (locRe.indexOf("wasm#") === 0) {
 var reW2 = handleCmd({ op: "reattach", id: targetFull, dt: dtRe });
 if (reW2 && reW2.ok) return { ok: true, frameId: FRAME_ID, addr: targetFull, moved: false, val: reW2.val, method: "wasm_offset", status: "reattached" };
 }
-// Stage 5: JS Leaf Key + Sibling Fingerprint recovery (survives scene array index shifts!)
-if (locRe.indexOf("js:") === 0 && ident.lastVal !== "") {
-var leafKey = locRe.split(".").pop();
-var targetNum = Number(cleanNumStr(ident.lastVal));
-if (leafKey && leafKey.length >= 2 && Number.isFinite(targetNum)) {
+// Stage 5: JS Leaf Key + Structural Sibling-Fingerprint Disambiguation (survives array shifts & value changes!)
+if (locRe.indexOf("js:") === 0) {
+var leafKey = locRe.split(".").pop().replace(/\[\d+\]${'$'}/, "");
+var targetNum = ident.lastVal !== "" ? Number(cleanNumStr(ident.lastVal)) : NaN;
+var fpParsed = null;
+if (ident.fingerprint && typeof ident.fingerprint === "string") {
+try { fpParsed = (origJsonParse || JSON.parse)(ident.fingerprint); } catch (_) {}
+}
+var savedSibs = [];
+if (Array.isArray(ident.siblingKeys)) savedSibs = ident.siblingKeys;
+else if (fpParsed && Array.isArray(fpParsed.sib)) savedSibs = fpParsed.sib;
+else if (Array.isArray(ident.nearby)) {
+for (var ni = 0; ni < ident.nearby.length; ni++) { if (ident.nearby[ni] && ident.nearby[ni].k) savedSibs.push(String(ident.nearby[ni].k)); }
+}
+var savedToks = Array.isArray(ident.parentTokens) ? ident.parentTokens : ((fpParsed && Array.isArray(fpParsed.toks)) ? fpParsed.toks : []);
+var savedSibSet = new _NSet(savedSibs);
+if (leafKey && leafKey.length >= 2) {
 var fOut = [];
 var fSeen = new WeakSet();
-collectJsAndTypedArrays("auto", "exact", targetNum, 0, "", { bytes: [], mask: [] }, fOut, 200, fSeen, Date.now() + 2500, { timedOut: false });
-var keyMatches = [];
+if (Number.isFinite(targetNum)) {
+collectJsAndTypedArrays("auto", "exact", targetNum, 0, "", { bytes: [], mask: [] }, fOut, 260, fSeen, Date.now() + 2200, { timedOut: false });
+}
+// Also do a bounded key-name BFS if exact value didn't find structural match (value may have changed after reload!)
+var candMap = new _NMap();
 for (var fi = 0; fi < fOut.length; fi++) {
-if (fOut[fi].kind === "js" && String(fOut[fi].key) === leafKey && classifyHitAuthority(fOut[fi]).role !== "ui") {
-keyMatches.push(fOut[fi]);
+if (fOut[fi].kind === "js" && String(fOut[fi].key) === leafKey && classifyHitAuthority(fOut[fi]).role !== "ui" && classifyHitAuthority(fOut[fi]).role !== "wrapper") {
+candMap.set(fOut[fi].id, fOut[fi]);
 }
 }
-if (keyMatches.length === 1) {
-watchRefs.set(keyMatches[0].id, keyMatches[0]);
-return { ok: true, frameId: FRAME_ID, addr: qualifyId(keyMatches[0].id), moved: keyMatches[0].id !== locRe, oldAddr: targetFull, val: formatVal(keyMatches[0].prev, keyMatches[0].dt), method: "fingerprint", status: "reattached" };
+if (candMap.size === 0 && savedSibSet.size >= 2) {
+var kq = [];
+var kv = new WeakSet();
+seedEngineAndFrameworkRoots(window, kq, kv);
+kq.push({ obj: window, path: "js:", depth: 0 });
+var kVisited = 0;
+while (kq.length > 0 && kVisited < 1800 && candMap.size < 32) {
+var kc = kq.shift(); kVisited++;
+var ko = kc.obj;
+if (!ko || typeof ko !== "object") continue;
+if (Object.prototype.hasOwnProperty.call(ko, leafKey)) {
+var lv = ko[leafKey];
+if (typeof lv === "number" && Number.isFinite(lv)) {
+var cid = (kc.path === "js:" ? "js:" : (kc.path + ".")) + leafKey;
+if (!WRAPPER_PATH_RE.test(cid) && !UI_PATH_RE.test(cid)) {
+candMap.set(cid, { id: cid, kind: "js", objRef: mkRef(ko), key: leafKey, dt: Number.isInteger(lv) ? "i32" : "f64", prev: lv });
 }
-if (keyMatches.length > 1) {
-return { ok: false, frameId: FRAME_ID, status: "ambiguous", candidateCount: keyMatches.length, error: "Multiple candidates (" + keyMatches.length + ")" };
+}
+}
+if (kc.depth >= 5) continue;
+var cks = [];
+try { cks = Object.keys(ko); } catch (_) { continue; }
+for (var ci2 = 0; ci2 < cks.length && ci2 < 48; ci2++) {
+var ck2 = cks[ci2];
+if (kc.depth === 0 && (WIN_SKIP[ck2] || WRAPPER_PATH_RE.test(ck2))) continue;
+var cv2 = null;
+try { cv2 = ko[ck2]; } catch (_) { continue; }
+if (cv2 && typeof cv2 === "object" && !kv.has(cv2) && !isSkippedBuiltinObject(cv2)) {
+kv.add(cv2);
+var np2 = kc.path === "js:" ? ("js:" + ck2) : (Array.isArray(ko) ? (kc.path + "[" + ck2 + "]") : (kc.path + "." + ck2));
+kq.push({ obj: cv2, path: np2, depth: kc.depth + 1 });
+}
+}
+}
+}
+var scoredCands = [];
+candMap.forEach(function(cand) {
+var scS = 35;
+var cObj = cand.objRef ? cand.objRef.deref() : null;
+var sibOverlap = 0;
+if (cObj && savedSibSet.size > 0) {
+try {
+var cKeys = Object.keys(cObj);
+var unionSet = new _NSet(savedSibs);
+for (var cki = 0; cki < cKeys.length && cki < 32; cki++) {
+if (cKeys[cki] === leafKey) continue;
+unionSet.add(cKeys[cki]);
+if (savedSibSet.has(cKeys[cki])) sibOverlap++;
+}
+if (unionSet.size > 0) scS += Math.round((sibOverlap / unionSet.size) * 40);
+} catch (_) {}
+}
+if (savedToks.length > 0) {
+var tokHits = 0;
+for (var ti2 = 0; ti2 < savedToks.length; ti2++) {
+if (cand.id.indexOf(savedToks[ti2]) !== -1) tokHits++;
+}
+scS += Math.round((tokHits / savedToks.length) * 15);
+}
+if (Number.isFinite(targetNum) && typeof cand.prev === "number" && Math.abs(cand.prev - targetNum) <= 0.01) scS += 10;
+scoredCands.push({ cand: cand, score: Math.min(100, scS), sibOverlap: sibOverlap });
+});
+scoredCands.sort(function(a, b) { return b.score - a.score; });
+if (scoredCands.length === 1 && scoredCands[0].score >= 45) {
+var w0 = scoredCands[0].cand;
+watchRefs.set(w0.id, w0);
+return { ok: true, frameId: FRAME_ID, addr: qualifyId(w0.id), moved: w0.id !== locRe, oldAddr: targetFull, val: formatVal(w0.prev, w0.dt), method: scoredCands[0].sibOverlap > 0 ? "struct_fingerprint" : "fingerprint", confidence: scoredCands[0].score, status: "reattached" };
+}
+if (scoredCands.length > 1) {
+var top0 = scoredCands[0], top1 = scoredCands[1];
+if (top0.score >= 65 && (top0.score - top1.score) >= 15) {
+watchRefs.set(top0.cand.id, top0.cand);
+return { ok: true, frameId: FRAME_ID, addr: qualifyId(top0.cand.id), moved: top0.cand.id !== locRe, oldAddr: targetFull, val: formatVal(top0.cand.prev, top0.cand.dt), method: "struct_fingerprint", confidence: top0.score, status: "reattached" };
+}
+return { ok: false, frameId: FRAME_ID, status: "ambiguous", candidateCount: scoredCands.length, topConfidence: top0.score, error: "Multiple candidates (" + scoredCands.length + ", top " + top0.score + "%)" };
 }
 }
 }
@@ -4809,21 +5177,47 @@ var mwb = mWasm[mwi].mem.buffer;
 mSeen.add(mwb);
 scanBuffer(mwb, 0, mwb.byteLength, "wasm", mWasm[mwi].id, "wasm#" + mWasm[mwi].id, "auto", "exact", mVal, 0, "", { bytes: [], mask: [] }, mOut, mCap, mWasm[mwi].ref, mDead, mFlags);
 }
-collectJsAndTypedArrays("auto", "exact", mVal, 0, String(mVal), { bytes: [], mask: [] }, mOut, mCap, mSeen, mDead, mFlags);
 scanStorage("auto", "exact", mVal, 0, String(mVal), mOut, mCap);
 scanDomUiState("auto", "exact", mVal, 0, String(mVal), mOut, mCap);
+scanCanvasHudEntries("auto", "exact", mVal, 0, String(mVal), mOut, mCap);
+scanIdbCacheForHits("auto", "exact", mVal, 0, String(mVal), mOut, mCap);
+scanWorkerMsgEntries("auto", "exact", mVal, 0, String(mVal), mOut, mCap);
+collectJsAndTypedArrays("auto", "exact", mVal, 0, String(mVal), { bytes: [], mask: [] }, mOut, mCap, mSeen, mDead, mFlags);
 if (Number.isInteger(mVal) && mVal !== 0 && mOut.length < 40 && !mFlags.timedOut) {
 for (var fwi = 0; fwi < mWasm.length && mOut.length < 120; fwi++) {
 scanBufferFallback(mWasm[fwi].mem.buffer, 0, mWasm[fwi].mem.buffer.byteLength, "wasm", mWasm[fwi].id, "wasm#" + mWasm[fwi].id, mVal, mOut, 120, mWasm[fwi].ref, mDead, mFlags);
 }
 }
+// Scaled mirror discovery (e.g. raw x100 fixed-point <-> HUD display value)
+if (mVal !== 0 && mOut.length < 80 && !mFlags.timedOut) {
+var scalePairs = [[10, "x10"], [100, "x100"], [1000, "x1000"], [0.1, "/10"], [0.01, "/100"], [0.001, "/1000"]];
+for (var spi = 0; spi < scalePairs.length && mOut.length < 120 && !mFlags.timedOut; spi++) {
+var sf = scalePairs[spi][0], sLbl = scalePairs[spi][1];
+var sTarget = mVal * sf;
+if (!Number.isFinite(sTarget) || Math.abs(sTarget) < 1 || Math.abs(sTarget) > 9007199254740991) continue;
+if (sf < 1 && Math.abs(sTarget - Math.round(sTarget)) > 0.001) continue;
+var sTmp = [];
+var sSeen = new WeakSet();
+for (var swi = 0; swi < mWasm.length && sTmp.length < 20; swi++) {
+var swb = mWasm[swi].mem.buffer; sSeen.add(swb);
+scanBuffer(swb, 0, swb.byteLength, "wasm", mWasm[swi].id, "wasm#" + mWasm[swi].id, "auto", "exact", sTarget, 0, "", { bytes: [], mask: [] }, sTmp, 20, mWasm[swi].ref, mDead, mFlags);
+}
+collectJsAndTypedArrays("auto", "exact", sTarget, 0, "", { bytes: [], mask: [] }, sTmp, 30, sSeen, mDead, mFlags);
+for (var sti = 0; sti < sTmp.length; sti++) {
+sTmp[sti]._relation = sLbl;
+mOut.push(sTmp[sti]);
+}
+}
+}
 var mItems = [];
 var uiItems = [];
+var mSeenIds = new _NSet();
 var mEng = detectEngines();
 var mPrim = mEng.length ? mEng[0] : "";
 for (var mri = 0; mri < mOut.length; mri++) {
 var mh = mOut[mri];
-if (mh.id === locMir) continue;
+if (mh.id === locMir || mSeenIds.has(mh.id)) continue;
+mSeenIds.add(mh.id);
 var mcl = classifyHitAuthority(mh);
 watchRefs.set(mh.id, mh);
 var mObj = {
@@ -4833,6 +5227,7 @@ type: mh.dt,
 kind: mh.kind,
 role: mcl.role,
 score: mcl.score,
+relation: mh._relation || "exact",
 engine: mPrim
 };
 if (mcl.role === "ui") uiItems.push(mObj);
@@ -4972,30 +5367,87 @@ return { ok: true, frameId: FRAME_ID, val: formatVal(vJ, dtR) };
 if (locR.indexOf("ls:") === 0 || locR.indexOf("ss:") === 0) {
 var tagR = locR.slice(0, 2);
 var bodyR = locR.slice(3);
-var stR = tagR === "ls" ? window.localStorage : window.sessionStorage;
-var jPos = bodyR.indexOf("${'$'}.");
 var recS = null;
+var isB64R = bodyR.indexOf("b64:") === 0;
+var isUriR = bodyR.indexOf("uri:") === 0;
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_10 = """
+var cleanBodyR = (isB64R || isUriR) ? bodyR.slice(4) : bodyR;
+var jPos = cleanBodyR.indexOf("${'$'}.");
 if (jPos !== -1) {
-var kName = bodyR.slice(0, jPos);
-var jp = bodyR.slice(jPos + 2).split(".");
-recS = { id: locR, kind: tagR + "json", key: kName, jpath: jp, dt: dtR, prev: 0 };
+var kName = cleanBodyR.slice(0, jPos);
+var jp = cleanBodyR.slice(jPos + 2).split(".");
+var kindR = isB64R ? (tagR + "b64") : (isUriR ? (tagR + "uri") : (tagR + "json"));
+recS = { id: locR, kind: kindR, key: kName, jpath: jp, dt: dtR, prev: 0 };
 } else {
-recS = { id: locR, kind: tagR, key: bodyR, dt: dtR, prev: 0 };
+recS = { id: locR, kind: tagR, key: cleanBodyR, dt: dtR, prev: 0 };
 }
 var rdS = readHitCurrent(recS);
 if (!rdS.ok) return { ok: false, frameId: FRAME_ID, error: "Storage key missing" };
 recS.prev = rdS.val;
 watchRefs.set(locR, recS);
-return { ok: true, frameId: FRAME_ID, val: formatVal(rdS.val, dtR) };
+return { ok: true, frameId: FRAME_ID, addr: qualifyId(locR), method: isB64R ? "storage_b64" : (isUriR ? "storage_uri" : "storage"), val: formatVal(rdS.val, dtR) };
+}
+if (locR.indexOf("idb:") === 0) {
+try { hydrateExistingIdb(); } catch (_) {}
+var idbRest = locR.slice(4);
+var ijPos = idbRest.indexOf("${'$'}.");
+var idbHead = ijPos !== -1 ? idbRest.slice(0, ijPos) : idbRest;
+var idbJp = ijPos !== -1 ? idbRest.slice(ijPos + 2).split(".") : [];
+for (var ii = 0; ii < idbSaveCache.length; ii++) {
+var ie = idbSaveCache[ii];
+var candHead = (ie.dbName ? (ie.dbName + "/") : "") + ie.store + "/" + (ie.key || ("#" + ii));
+if (candHead === idbHead) {
+var iObj = (ie.ref ? ie.ref.deref() : null) || ie.strongObj;
+var recI = { id: locR, kind: "idb", objRef: iObj ? mkRef(iObj) : null, strongObj: iObj, idbDb: ie.dbName, idbStore: ie.store, idbKey: ie.rawKey, jpath: idbJp, dt: dtR, prev: ie.prim || 0 };
+var rdI = readHitCurrent(recI);
+if (rdI.ok) {
+recI.prev = rdI.val;
+watchRefs.set(locR, recI);
+return { ok: true, frameId: FRAME_ID, addr: qualifyId(locR), method: "idb", val: formatVal(rdI.val, dtR) };
+}
+}
+}
+return { ok: false, frameId: FRAME_ID, error: "IndexedDB record not hydrated yet" };
+}
+if (locR.indexOf("canvas2d:") === 0) {
+var cBody = locR.slice(9);
+var pIdx = cBody.indexOf("(");
+var slotR = pIdx !== -1 ? cBody.slice(0, pIdx) : cBody;
+var ceR = canvasHudEntries.get(slotR);
+if (ceR) {
+var recC = { id: locR, kind: "canvas2d", slotKey: slotR, dt: dtR, prev: dtR === "str" ? ceR.text : ceR.num };
+watchRefs.set(locR, recC);
+return { ok: true, frameId: FRAME_ID, addr: qualifyId(locR), method: "canvas2d", val: formatVal(recC.prev, dtR) };
+}
+return { ok: false, frameId: FRAME_ID, error: "Canvas2D HUD slot not drawn yet" };
+}
+if (locR.indexOf("dom:") === 0 && window.document) {
+var domBody = locR.slice(4);
+var attrM = /\[([a-zA-Z0-9_\-:]+)\]${'$'}/.exec(domBody);
+var domAttrR = attrM ? attrM[1] : "";
+var selClean = attrM ? domBody.slice(0, attrM.index) : domBody;
+selClean = selClean.replace(/^(shadow\d+>|svg>|leaf:)/, "").replace(/\.(text|value)${'$'}/, "");
+var elR = null;
+try { elR = window.document.querySelector(selClean); } catch (_) {}
+if (elR) {
+var isInp = elR.tagName === "INPUT" || elR.tagName === "TEXTAREA" || elR.tagName === "SELECT";
+var recD = { id: locR, kind: "dom", elRef: mkRef(elR), domProp: isInp ? "value" : "textContent", domAttr: domAttrR || null, uiInteractive: isInp, dt: dtR, prev: 0 };
+var rdD = readHitCurrent(recD);
+if (rdD.ok) {
+recD.prev = rdD.val;
+watchRefs.set(locR, recD);
+return { ok: true, frameId: FRAME_ID, addr: qualifyId(locR), method: "dom", val: formatVal(rdD.val, dtR) };
+}
+}
+return { ok: false, frameId: FRAME_ID, error: "DOM element not found" };
 }
 var wm = /^wasm#(\d+)\+0x([0-9a-fA-F]+):([a-z0-9]+)${'$'}/.exec(locR);
 if (wm) {
 var wid = Number(wm[1]), woff = parseInt(wm[2], 16), wdt = wm[3];
 var liveM = liveWasmEntries();
 var foundM = null;
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_9 = """
 for (var mi = 0; mi < liveM.length; mi++) { if (liveM[mi].id === wid) { foundM = liveM[mi]; break; } }
 if (!foundM || woff >= foundM.mem.buffer.byteLength) return { ok: false, frameId: FRAME_ID, error: "WASM offset invalid" };
 var recW = { id: locR, kind: "wasm", bufIdx: wid, memRef: foundM.ref, abRef: null, off: woff, dt: wdt, len: 4, prev: 0, scale: 0 };
@@ -5107,6 +5559,7 @@ scanBuffer(mb, 0, mb.byteLength, "wasm", mems[mi].id, "wasm#" + mems[mi].id, dt,
 if (!stateFlags.timedOut) {
 scanStorage(dt, sc, v1, v2, s1, out, cap);
 scanDomUiState(dt, sc, v1, v2, s1, out, cap);
+scanWorkerMsgEntries(dt, sc, v1, v2, s1, out, cap);
 }
 if (!stateFlags.timedOut) {
 collectJsAndTypedArrays(dt, sc, v1, v2, s1, aob, out, cap, scannedBufs, deadlineMs, stateFlags);
@@ -5357,6 +5810,9 @@ try { vv = oP[kk]; } catch (_) { continue; }
 var fullP = cP.depth === 0 ? kk : (cP.path + "." + kk);
 if (vv === targetObj) {
 pItems.push({ ptrAddr: "js:" + fullP, pointsTo: recPtr.id, offset: "." + String(recPtr.key), region: "JS Ref" });
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_11 = """
 } else if (vv && typeof vv === "object" && cP.depth < 7 && !SKIP_SUBTREE_KEYS.has(kk)) {
 try { if (!visP.has(vv)) qP.push({ obj: vv, path: fullP, depth: cP.depth + 1 }); } catch (_) {}
 }
@@ -5454,9 +5910,6 @@ totalKb += kb;
 var isSh = isSharedBuf(memsR[rmi].mem.buffer);
 regs.push({ start: qualifyId("wasm#" + memsR[rmi].id), end: "0x" + memsR[rmi].mem.buffer.byteLength.toString(16).toUpperCase(), kb: kb, perms: isSh ? "rw-sab-wasm" : "rw-wasm", label: prefixLbl + "WebAssembly.Memory #" + memsR[rmi].id });
 }
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_10 = """
 var seenR = new WeakSet();
 for (var rmi2 = 0; rmi2 < memsR.length; rmi2++) seenR.add(memsR[rmi2].mem.buffer);
 var rawR = liveRawBuffers(seenR);
@@ -5484,6 +5937,7 @@ return { ok: true, frameId: FRAME_ID, count: regs.length, totalKb: totalKb, work
 if (cmd.op === "scanPhysics") return handleScanPhysics(cmd);
 if (cmd.op === "probePhysics") return handleProbePhysics(cmd);
 if (cmd.op === "analyzeProtection") return handleAnalyzeProtection(cmd);
+if (cmd.op === "traceValueFlow") return handleTraceValueFlow(cmd);
 if (cmd.op === "clickPlay") return handleClickPlay();
 if (cmd.op === "liveAudit") return handleLiveAudit(cmd);
 return { ok: false, error: "Unknown op" };
@@ -5612,7 +6066,7 @@ var deadline = t0 + Math.max(800, Math.min(8000, Number(cmd.timeoutMs) || 3500))
 var maxRet = Math.max(10, Math.min(200, Number(cmd.maxReturn) || 80));
 var items = [];
 var vectors = [];
-var seenIds = new Set();
+var seenIds = new _NSet();
 var visited = new WeakSet();
 var queue = [{ obj: window, path: "window", depth: 0 }];
 try { seedEngineAndFrameworkRoots(window, queue, visited); } catch (_) {}
@@ -5802,6 +6256,9 @@ else if (pCls && (pCls.cat === "gravity" || pCls.cat === "jump")) posCorr = 76;
 else if (rec.kind === "wasm" && rec.dt === "f32") posCorr = 68;
 else posCorr = uiLike >= 70 ? 8 : 42;
 if (coupledAccel > 0) accelCorr = 92;
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_12 = """
 else if (pCls && (pCls.cat === "accel_drag" || pCls.cat === "gravity" || pCls.cat === "jump")) accelCorr = 86;
 else if (hasAccelSib) accelCorr = 54;
 else accelCorr = 18;
@@ -5910,9 +6367,6 @@ writable = writeHitValue(rec, String(probeV), true);
 var rd1 = readHitCurrent(rec);
 if (writable && rd1.ok) {
 restoredImm = isNum ? (Math.abs(Number(rd1.val) - origVal) <= 0.01) : (String(rd1.val) === String(origVal));
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_11 = """
 for (var ppi = 0; ppi < peerSnap.length; ppi++) {
 var pNow = readHitCurrent(peerSnap[ppi].rec);
 if (pNow.ok && typeof pNow.val === "number" && Math.abs(pNow.val - probeV) <= 0.01 && peerSnap[ppi].role !== "ui") propGame++;
@@ -5960,7 +6414,7 @@ likelyServerRestored: likelyServer
 }
 function extractVisibleNumericHints() {
 var found = [];
-var seen = new Set();
+var seen = new _NSet();
 try {
 var nodes = document.querySelectorAll("input,span,div,p,b,strong,td,button,label,svg text");
 var lim = Math.min(nodes.length, 450);
@@ -6159,6 +6613,307 @@ var obj = origJsonParse(dec);
 return (obj && typeof obj === "object") ? obj : null;
 } catch (_) { return null; }
 }
+
+function scanWorkerMsgEntries(dt, sc, v1, v2, s1, out, cap) {
+if (!workerMsgEntries.size || dt === "aob" || dt === "str" || out.length >= cap) return;
+var cutoffW = origDateNow() - 180000;
+workerMsgEntries.forEach(function(we) {
+if (out.length >= cap || we.ts < cutoffW) return;
+if (matchNum(we.num, we.prevNum, we.updates > 1, dt === "auto" ? "f64" : dt, sc, v1, v2)) {
+out.push({ id: "wmsg:" + we.path, kind: "worker_msg", wPath: we.path, dt: Number.isInteger(we.num) ? "i32" : "f64", prev: we.num });
+}
+});
+}
+function valueFlowLayerOf(rec, role) {
+if (!rec) return 3;
+if (rec.kind === "idb" || isStorageKind(rec.kind)) return 0; // storage backing
+if (rec.kind === "wasm" || rec.kind === "ab" || rec.kind === "ta") return 1; // binary/WASM model
+if (rec.kind === "js" || rec.kind === "map") {
+if (role === "ui" || role === "wrapper") return 3;
+return 1; // JS game model
+}
+if (rec.kind === "worker_msg") return 2; // worker boundary
+if (rec.kind === "dom" && role === "ui_state") return 2;
+return 3; // display HUD (dom ui / canvas2d)
+}
+function valueFlowLayerName(layerIdx, rec) {
+if (layerIdx === 0) return "storage";
+if (layerIdx === 1) return (rec && (rec.kind === "wasm" || rec.kind === "ab" || rec.kind === "ta")) ? "wasm_mem" : "game_model";
+if (layerIdx === 2) return (rec && rec.kind === "worker_msg") ? "worker" : "ui_control";
+return (rec && rec.kind === "canvas2d") ? "canvas_hud" : "dom_display";
+}
+function handleTraceValueFlow(cmd) {
+if (!isForThisFrame(cmd.id)) return { ok: false, skippedFrame: true };
+var locT = stripOwnFramePrefix(cmd.id);
+var recT = watchRefs.get(locT);
+if (!recT) return { ok: false, error: "Entry not found in frame" };
+var rdT = readHitCurrent(recT);
+if (!rdT.ok) return { ok: false, error: "Target unreadable" };
+var baseVal = Number(cleanNumStr(rdT.val));
+if (!Number.isFinite(baseVal)) return { ok: false, error: "Value-Flow requires a numeric value" };
+
+var deadF = Date.now() + 5000;
+var flagsF = { timedOut: false };
+var rawCands = [];
+var seenBufsF = new WeakSet();
+var mWasmF = liveWasmEntries();
+for (var wi = 0; wi < mWasmF.length && rawCands.length < 120; wi++) {
+var wb = mWasmF[wi].mem.buffer; seenBufsF.add(wb);
+scanBuffer(wb, 0, wb.byteLength, "wasm", mWasmF[wi].id, "wasm#" + mWasmF[wi].id, "auto", "exact", baseVal, 0, "", { bytes: [], mask: [] }, rawCands, 120, mWasmF[wi].ref, deadF, flagsF);
+}
+scanStorage("auto", "exact", baseVal, 0, String(baseVal), rawCands, 160);
+scanDomUiState("auto", "exact", baseVal, 0, String(baseVal), rawCands, 200);
+scanCanvasHudEntries("auto", "exact", baseVal, 0, String(baseVal), rawCands, 230);
+scanIdbCacheForHits("auto", "exact", baseVal, 0, String(baseVal), rawCands, 260);
+scanWorkerMsgEntries("auto", "exact", baseVal, 0, String(baseVal), rawCands, 280);
+collectJsAndTypedArrays("auto", "exact", baseVal, 0, String(baseVal), { bytes: [], mask: [] }, rawCands, 340, seenBufsF, deadF, flagsF);
+
+// Scaled candidates (e.g. raw x100 fixed-point <-> HUD display)
+var scaleSpecs = [[10, "x10"], [100, "x100"], [1000, "x1000"], [0.1, "/10"], [0.01, "/100"], [0.001, "/1000"]];
+if (baseVal !== 0 && !flagsF.timedOut) {
+for (var si = 0; si < scaleSpecs.length && rawCands.length < 400 && !flagsF.timedOut; si++) {
+var sf = scaleSpecs[si][0], sl = scaleSpecs[si][1];
+var stg = baseVal * sf;
+if (!Number.isFinite(stg) || Math.abs(stg) < 1 || Math.abs(stg) > 9007199254740991) continue;
+if (sf < 1 && Math.abs(stg - Math.round(stg)) > 0.001) continue;
+var scOut = [];
+var scSeen = new WeakSet();
+for (var sw = 0; sw < mWasmF.length && scOut.length < 16; sw++) {
+var swb2 = mWasmF[sw].mem.buffer; scSeen.add(swb2);
+scanBuffer(swb2, 0, swb2.byteLength, "wasm", mWasmF[sw].id, "wasm#" + mWasmF[sw].id, "auto", "exact", stg, 0, "", { bytes: [], mask: [] }, scOut, 16, mWasmF[sw].ref, deadF, flagsF);
+}
+collectJsAndTypedArrays("auto", "exact", stg, 0, "", { bytes: [], mask: [] }, scOut, 24, scSeen, deadF, flagsF);
+for (var sj = 0; sj < scOut.length; sj++) {
+scOut[sj]._flowScale = sf;
+scOut[sj]._flowRel = sl;
+rawCands.push(scOut[sj]);
+}
+}
+}
+
+// Build deduplicated node cluster (always include target first)
+var nodeMap = new _NMap();
+function addFlowNode(recN, relStr, scaleF) {
+if (!recN || !recN.id || nodeMap.has(recN.id)) return;
+var clN = classifyHitAuthority(recN);
+if (clN.role === "wrapper" && recN.id !== locT) return;
+var rdN = readHitCurrent(recN);
+if (!rdN.ok) return;
+var numN = Number(cleanNumStr(rdN.val));
+if (!Number.isFinite(numN)) return;
+watchRefs.set(recN.id, recN);
+var lyr = valueFlowLayerOf(recN, clN.role);
+var teN = traceMap.get(recN.id);
+var wCat = "";
+if (teN && teN.writerStats && teN.writerStats.size > 0) {
+var bestW = null;
+teN.writerStats.forEach(function(ws) { if (!bestW || ws.count > bestW.count) bestW = ws; });
+if (bestW) wCat = bestW.category;
+}
+nodeMap.set(recN.id, {
+localId: recN.id,
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_13 = """
+addr: qualifyId(recN.id),
+rec: recN,
+kind: recN.kind,
+role: clN.role,
+baseScore: clN.score,
+layerIdx: lyr,
+layer: valueFlowLayerName(lyr, recN),
+relation: relStr || "exact",
+scaleFactor: scaleF || 1,
+origVal: numN,
+valStr: formatVal(rdN.val, recN.dt),
+writable: (recN.kind !== "canvas2d" && recN.kind !== "worker_msg"),
+propagatedTo: 0,
+receivedFrom: 0,
+writerCategory: wCat,
+isTarget: recN.id === locT
+});
+}
+addFlowNode(recT, "exact", 1);
+rawCands.sort(function(a, b) {
+var sa = classifyHitAuthority(a).score + (a._flowRel && a._flowRel !== "exact" ? 25 : 0) - (String(a.id || "").indexOf("js:closure#") === 0 ? 50 : 0);
+var sb = classifyHitAuthority(b).score + (b._flowRel && b._flowRel !== "exact" ? 25 : 0) - (String(b.id || "").indexOf("js:closure#") === 0 ? 50 : 0);
+return sb - sa;
+});
+for (var ri = 0; ri < rawCands.length && nodeMap.size < 28; ri++) {
+addFlowNode(rawCands[ri], rawCands[ri]._flowRel || "exact", rawCands[ri]._flowScale || 1);
+}
+var nodes = Array.from(nodeMap.values());
+
+// Non-destructive directional causal probing across top writable nodes (up to 6 + target)
+var edges = [];
+var edgeKeys = new _NSet();
+function pushEdge(fromAddr, toAddr, rel, proof) {
+var ek = fromAddr + "->" + toAddr + ":" + proof;
+if (fromAddr === toAddr || edgeKeys.has(ek)) return;
+edgeKeys.add(ek);
+edges.push({ from: fromAddr, to: toAddr, relation: rel || "exact", proof: proof });
+}
+function probePriority(n) {
+var scP = n.baseScore;
+if (n.isTarget) scP += 200;
+if (n.relation !== "exact") scP += 45; // prioritize scaled backing candidates (e.g. x100 rawCoins)
+if (n.addr.indexOf("js:closure#") === 0 || n.addr.indexOf("js:cmap#") === 0) scP -= 55;
+if (n.kind === "js" && n.rec && n.rec.objRef) {
+try {
+var po = n.rec.objRef.deref();
+var d = po ? findPropertyDescriptorChain(po, n.rec.key) : null;
+if (d && d.desc && typeof d.desc.set === "function") scP += 35; // accessors/setters are prime causal hubs
+} catch (_) {}
+}
+return scP;
+}
+var probeList = nodes.filter(function(n) { return n.writable; }).sort(function(a, b) {
+return probePriority(b) - probePriority(a);
+}).slice(0, 14);
+
+for (var pi = 0; pi < probeList.length; pi++) {
+var srcN = probeList[pi];
+var delta = srcN.scaleFactor >= 1 ? Math.round(srcN.scaleFactor) : 1;
+var probeVal = srcN.origVal + delta;
+var beforeMap = [];
+for (var bi = 0; bi < nodes.length; bi++) {
+var bRd = readHitCurrent(nodes[bi].rec);
+beforeMap.push(bRd.ok ? Number(cleanNumStr(bRd.val)) : NaN);
+}
+var wOk = writeHitValue(srcN.rec, String(probeVal), true);
+if (!wOk) { srcN.writable = false; continue; }
+var afterSrc = readHitCurrent(srcN.rec);
+var srcChanged = afterSrc.ok && Math.abs(Number(cleanNumStr(afterSrc.val)) - probeVal) <= 0.05;
+var affectedOthers = [];
+for (var bj = 0; bj < nodes.length; bj++) {
+var dstN = nodes[bj];
+if (dstN.localId === srcN.localId) continue;
+var aRd = readHitCurrent(dstN.rec);
+if (!aRd.ok) continue;
+var aNum = Number(cleanNumStr(aRd.val));
+var bNum = beforeMap[bj];
+if (!Number.isFinite(aNum) || !Number.isFinite(bNum)) continue;
+var observedDelta = aNum - bNum;
+if (Math.abs(observedDelta) < 0.0005) continue;
+var expectedDelta = delta * (dstN.scaleFactor / srcN.scaleFactor);
+var ratioOk = Math.abs(observedDelta - expectedDelta) <= Math.max(0.05, Math.abs(expectedDelta) * 0.02);
+if (ratioOk) {
+srcN.propagatedTo++;
+dstN.receivedFrom++;
+var isScaledEdge = Math.abs(dstN.scaleFactor - srcN.scaleFactor) > 0.0001;
+pushEdge(srcN.addr, dstN.addr, isScaledEdge ? (dstN.relation !== "exact" ? dstN.relation : srcN.relation) : "exact", isScaledEdge ? "scaled-probe" : "causal-probe");
+affectedOthers.push({ node: dstN, before: bNum });
+}
+}
+// Restore source node cleanly, and verify any affected peers reverted too
+writeHitValue(srcN.rec, String(srcN.origVal), true);
+for (var rk = 0; rk < affectedOthers.length; rk++) {
+var pChk = readHitCurrent(affectedOthers[rk].node.rec);
+if (pChk.ok && Math.abs(Number(cleanNumStr(pChk.val)) - affectedOthers[rk].before) > 0.01 && affectedOthers[rk].node.writable) {
+writeHitValue(affectedOthers[rk].node.rec, String(affectedOthers[rk].before), true);
+}
+}
+if (!srcChanged && affectedOthers.length === 0) {
+srcN.writable = false;
+}
+}
+
+// Check additive derived sibling relationship on JS container (a + b === baseVal)
+var derivedNotes = [];
+if (recT.kind === "js" && recT.objRef) {
+var pObj = recT.objRef.deref();
+if (pObj) {
+try {
+var pKeys = Object.keys(pObj).filter(function(k) { return k !== recT.key && typeof pObj[k] === "number" && Number.isFinite(pObj[k]) && pObj[k] !== 0; }).slice(0, 16);
+for (var ai = 0; ai < pKeys.length && derivedNotes.length < 2; ai++) {
+for (var aj = ai + 1; aj < pKeys.length && derivedNotes.length < 2; aj++) {
+if (Math.abs((pObj[pKeys[ai]] + pObj[pKeys[aj]]) - baseVal) <= 0.01) {
+derivedNotes.push(pKeys[ai] + " + " + pKeys[aj] + " = " + recT.key);
+}
+}
+}
+} catch (_) {}
+}
+}
+
+// Add inferred layer-mirror edges for displays (Canvas2D / read-only DOM) without synchronous causal edges
+var causalEdgeCount = edges.length;
+var bestBacking = nodes.filter(function(n) { return n.writable && n.layerIdx <= 1; }).sort(function(a, b) {
+return (b.propagatedTo * 25 + b.baseScore) - (a.propagatedTo * 25 + a.baseScore);
+})[0] || null;
+if (bestBacking) {
+for (var di = 0; di < nodes.length; di++) {
+var dn = nodes[di];
+if (dn.localId === bestBacking.localId) continue;
+if (dn.layerIdx >= 2 && dn.receivedFrom === 0) {
+var relD = dn.relation !== "exact" ? dn.relation : bestBacking.relation;
+pushEdge(bestBacking.addr, dn.addr, relD, "layer-mirror");
+}
+}
+}
+
+// Rank nodes to pick the true Authoritative Root
+var ranked = nodes.slice().sort(function(a, b) {
+function rankScore(n) {
+var s = n.baseScore;
+if (!n.writable) s -= 60;
+if (n.propagatedTo > 0) s += 55 + Math.min(30, n.propagatedTo * 12);
+if (n.receivedFrom > 0 && n.propagatedTo === 0) s -= 40;
+if (n.receivedFrom > 0 && n.propagatedTo > 0) s -= Math.min(24, n.receivedFrom * 12);
+if (n.addr.indexOf("js:closure#") === 0 || n.addr.indexOf("js:cmap#") === 0) s -= 30;
+if (n.writerCategory === "ui_render" || n.writerCategory === "framework") s -= 35;
+if (n.writerCategory === "gameplay" || n.writerCategory === "physics_loop") s += 12;
+if (n.layerIdx === 1) s += 10;
+return s;
+}
+return rankScore(b) - rankScore(a);
+});
+var recRoot = ranked[0] || null;
+var rootProof = "inferred";
+var rootReason = "Highest-ranked writable backing candidate";
+if (recRoot) {
+if (recRoot.propagatedTo > recRoot.receivedFrom) {
+rootProof = "proven-causal-root";
+rootReason = "Editing causally propagated to " + recRoot.propagatedTo + " downstream node(s)";
+} else if (recRoot.propagatedTo > 0) {
+rootProof = "proven-bidirectional";
+rootReason = "Bidirectionally linked to " + recRoot.propagatedTo + " peer(s)";
+} else if (!recRoot.writable) {
+rootProof = "no-writable-root";
+rootReason = "Only read-only / display copies found locally";
+}
+}
+var displayNodes = ranked.filter(function(n) { return n.isTarget || n.propagatedTo > 0 || n.receivedFrom > 0 || n.addr.indexOf("js:closure#") !== 0; });
+for (var oi = 0; oi < ranked.length && displayNodes.length < 16; oi++) {
+if (displayNodes.indexOf(ranked[oi]) === -1) displayNodes.push(ranked[oi]);
+}
+var outNodes = displayNodes.slice(0, 16).map(function(n) {
+return {
+addr: n.addr, kind: n.kind, role: n.role, layer: n.layer, val: n.valStr,
+relation: n.relation, writable: n.writable,
+propagatedTo: n.propagatedTo, receivedFrom: n.receivedFrom,
+writerCategory: n.writerCategory, isTarget: n.isTarget
+};
+});
+return {
+ok: true,
+frameId: FRAME_ID,
+targetAddr: cmd.id,
+targetVal: formatVal(rdT.val, recT.dt),
+nodeCount: outNodes.length,
+edgeCount: edges.length,
+causalEdgeCount: causalEdgeCount,
+derivedNotes: derivedNotes,
+nodes: outNodes,
+edges: edges.slice(0, 24),
+recommendedRoot: recRoot ? {
+addr: recRoot.addr, kind: recRoot.kind, role: recRoot.role, layer: recRoot.layer,
+val: recRoot.valStr, relation: recRoot.relation, writable: recRoot.writable,
+propagatedTo: recRoot.propagatedTo, proof: rootProof, reason: rootReason
+} : null
+};
+}
+
 function scanCanvasHudEntries(dt, sc, v1, v2, s1, out, cap) {
 if (!canvasHudEntries.size || dt === "aob" || out.length >= cap) return;
 var cutoff = origDateNow() - 120000;
@@ -6371,9 +7126,6 @@ if (fn.sibling && fNodes.length < 24) fNodes.push(fn.sibling);
 }
 function isWebsiteChromePath(fullPath) {
 var p = String(fullPath || "").toLowerCase();
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_12 = """
 return /^(window\.)?(screen|navigator|location|history|performance|visualviewport|document|style|inner|outer|scroll|page[xy]|client|offset|crazygames|pokisdk|gtag|analytics|adsbygoogle|gpt|pbjs)/i.test(p) ||
 /(header|navbar|footer|sidebar|cookiebanner|consent|adunit|tooltip|dropdown|modal|carousel)/i.test(p);
 }

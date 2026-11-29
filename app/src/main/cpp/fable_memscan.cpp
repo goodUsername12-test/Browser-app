@@ -2437,6 +2437,9 @@ std::string mem_resolve_signature_impl(const std::string& sig_hex, int value_off
 std::string mem_test_authority_impl(std::uint64_t addr, int dtype) {
     const std::size_t sz = type_size(dtype, 0);
     if (sz == 0 || sz > 8) return "{\"ok\":false,\"error\":\"Authority test requires numeric type\"}";
+    if (!is_addr_in_safe_rw_region(addr, sz)) {
+        return "{\"ok\":true,\"writable\":false,\"accepted\":false,\"externallyRestored\":false,\"score\":5,\"verdict\":\"read-only\"}";
+    }
     SafeMemIo io(true);
     if (!io.valid()) return "{\"ok\":false,\"error\":\"Cannot access self mem\"}";
     std::uint8_t orig[8] = {0};
@@ -2568,6 +2571,7 @@ std::string mem_analyze_protection_impl(std::uint64_t addr, int dtype) {
     const std::size_t sz = type_size(dtype, 0);
     if (sz == 0 || sz > 8) return "{\"ok\":false,\"error\":\"Protection analyzer requires numeric type\"}";
     std::string perms = "----";
+    std::string mapping_lbl = "[anon]";
     bool in_maps = false;
     {
         FILE* fp = std::fopen("/proc/self/maps", "r");
@@ -2576,10 +2580,16 @@ std::string mem_analyze_protection_impl(std::uint64_t addr, int dtype) {
             while (std::fgets(line, sizeof(line), fp)) {
                 unsigned long long a = 0, b = 0;
                 char pbuf[8] = {0};
-                if (std::sscanf(line, "%llx-%llx %4s", &a, &b, pbuf) == 3) {
+                int npos = 0;
+                if (std::sscanf(line, "%llx-%llx %4s %*x %*s %*u %n", &a, &b, pbuf, &npos) >= 3) {
                     if (addr >= static_cast<std::uint64_t>(a) && addr + sz <= static_cast<std::uint64_t>(b)) {
                         in_maps = true;
                         perms = pbuf;
+                        if (npos > 0) {
+                            std::string tail(line + npos);
+                            while (!tail.empty() && (tail.back() == '\n' || tail.back() == '\r' || tail.back() == ' ')) tail.pop_back();
+                            if (!tail.empty()) mapping_lbl = tail.substr(0, 64);
+                        }
                         break;
                     }
                 }
@@ -2643,12 +2653,12 @@ std::string mem_analyze_protection_impl(std::uint64_t addr, int dtype) {
         expl = "Another thread or loop overwrote the value immediately";
     } else if (restored_del) {
         verdict = "rewritten-by-local-loop";
-        expl = "Value reverted within 25ms — local update loop or mirror sync suspected";
+        expl = "Value reverted within 25ms (local update loop or mirror sync suspected)";
     } else if (nearby_mirrors > 0) {
         verdict = "linked-copies-suspected";
         expl = "Writable, with " + std::to_string(nearby_mirrors) + " nearby identical copy/copies in +-128B struct";
     }
-    std::string out = "{\"ok\":true,\"perms\":\"" + perms + "\"";
+    std::string out = "{\"ok\":true,\"perms\":\"" + perms + "\",\"mapping\":\"" + json_escape(mapping_lbl) + "\"";
     out += ",\"writable\":" + std::string(writable ? "true" : "false");
     out += ",\"readOnly\":" + std::string((!writable) ? "true" : "false");
     out += ",\"restoredImmediately\":" + std::string(restored_imm ? "true" : "false");

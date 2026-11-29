@@ -45,6 +45,7 @@ import com.fable.browser.engine.MemPerfProfile
 import com.fable.browser.engine.MemScanResultItem
 import com.fable.browser.engine.MemScope
 import com.fable.browser.engine.MemStructField
+import com.fable.browser.engine.MemValueFlowNode
 import com.fable.browser.engine.MemWatchEntry
 import com.fable.browser.engine.MemoryEngineUiState
 
@@ -302,6 +303,9 @@ internal fun CeWatchTabContent(
     onClearPhysicsProbe: () -> Unit = {},
     onAnalyzeWatchProtection: (String) -> Unit = {},
     onClearProtectionReport: () -> Unit = {},
+    onTraceWatchValueFlow: (String) -> Unit = {},
+    onClearValueFlowReport: () -> Unit = {},
+    onWatchValueFlowNode: (MemValueFlowNode) -> Unit = {},
     onToggleWatchFavorite: (String) -> Unit,
     onCycleWatchColorTag: (String) -> Unit,
     onSaveCheatRecipe: (String) -> Unit,
@@ -809,6 +813,68 @@ internal fun CeWatchTabContent(
                 }
                 Spacer(Modifier.height((4f * s).dp))
             }
+            state.valueFlowReport?.let { vf ->
+                val isProven = vf.rootProof.startsWith("proven")
+                Column(
+                    verticalArrangement = Arrangement.spacedBy((3f * s).dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF0A192F), RoundedCornerShape((8f * s).dp))
+                        .border(1.dp, if (isProven) Color(0xFF38BDF8) else Color(0xFF64748B), RoundedCornerShape((8f * s).dp))
+                        .padding((6f * s).dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "Value-Flow: ${vf.nodeCount} nodes · ${vf.causalEdgeCount} causal",
+                            color = Color(0xFF7DD3FC),
+                            fontSize = fsTiny,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(text = "✕", color = Color(0xFFF87171), fontSize = fsSmall, fontWeight = FontWeight.Bold, modifier = Modifier.clickable(onClick = onClearValueFlowReport).padding(horizontal = (4f * s).dp))
+                    }
+                    if (vf.rootAddr.isNotBlank()) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy((4f * s).dp)) {
+                            Text(
+                                text = "${if (isProven) "PROVEN ROOT" else "ROOT"} [${vf.rootLayer}/${vf.rootRelation}]: ${vf.rootAddr.takeLast(30)} = ${vf.rootVal}",
+                                color = if (isProven) Color(0xFF6EE7B7) else Color(0xFFFDE68A),
+                                fontSize = fsTiny,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            val rootNode = vf.nodes.firstOrNull { it.addr == vf.rootAddr }
+                            if (rootNode != null && !rootNode.isTarget) {
+                                Surface(
+                                    shape = RoundedCornerShape((5f * s).dp),
+                                    color = Color(0xFF0284C7),
+                                    modifier = Modifier.clickable(enabled = !previewMode) { onWatchValueFlowNode(rootNode) }
+                                ) {
+                                    Text(text = "+ Watch Root", color = Color.White, fontSize = fsTiny, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = (6f * s).dp, vertical = (2.5f * s).dp))
+                                }
+                            }
+                        }
+                        if (vf.rootReason.isNotBlank()) {
+                            Text(text = vf.rootReason, color = Color(0xFFCBD5E1), fontSize = fsTiny)
+                        }
+                    }
+                    vf.edges.take(4).forEach { ed ->
+                        Text(
+                            text = "${ed.from.takeLast(20)} -> ${ed.to.takeLast(20)} [${ed.proof}/${ed.relation}]",
+                            color = Color(0xFF93C5FD),
+                            fontSize = fsTiny,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    vf.derivedNotes.take(2).forEach { dn ->
+                        Text(text = "Derived: $dn", color = Color(0xFFFCD34D), fontSize = fsTiny, fontFamily = FontFamily.Monospace)
+                    }
+                }
+                Spacer(Modifier.height((4f * s).dp))
+            }
             state.protectionReport?.let { pr ->
                 val isWarn = pr.readOnly || pr.likelyServerRestored || pr.verdict == "display-only-ui"
                 Column(
@@ -869,6 +935,7 @@ internal fun CeWatchTabContent(
                     onQuickRetype = { sug -> onRetypeWatch(w.id, sug, 0) },
                     onProbePhysics = { onProbeWatchPhysics(w.id) },
                     onAnalyzeProtection = { onAnalyzeWatchProtection(w.id) },
+                    onTraceValueFlow = { onTraceWatchValueFlow(w.id) },
                     onSaveRecipe = { onSaveCheatRecipe(w.id) },
                     onToggleFavorite = { onToggleWatchFavorite(w.id) },
                     onCycleColor = { onCycleWatchColorTag(w.id) },
@@ -913,6 +980,7 @@ private fun CeWatchEntryCard(
     onQuickRetype: (String) -> Unit,
     onProbePhysics: () -> Unit = {},
     onAnalyzeProtection: () -> Unit = {},
+    onTraceValueFlow: () -> Unit = {},
     onSaveRecipe: () -> Unit,
     onToggleFavorite: () -> Unit,
     onCycleColor: () -> Unit,
@@ -1114,6 +1182,7 @@ private fun CeWatchEntryCard(
         ) {
             listOf(
                 Triple("Find Same", Color(0xFF0369A1), onFindSame),
+                Triple("Flow", Color(0xFF0284C7), onTraceValueFlow),
                 Triple("Test Real", Color(0xFF4C1D95), onTestAuthority),
                 Triple("Types", Color(0xFF0F766E), onInspectTypes),
                 Triple("Phys", Color(0xFF0E7490), onProbePhysics),
@@ -1239,15 +1308,30 @@ private fun CeWatchEntryCard(
             Spacer(Modifier.height((3.5f * s).dp))
             Column(modifier = Modifier.fillMaxWidth().background(Color(0xFF070B14), RoundedCornerShape((6f * s).dp)).padding((5f * s).dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(text = "Write-Watcher (${w.traceCount} writes)", color = Color(0xFFFCA5A5), fontSize = fsTiny, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    val modeTag = if (w.traceMode.isNotBlank()) " [${w.traceMode}]" else ""
+                    val catTag = if (w.dominantWriterCategory.isNotBlank()) " · ${w.dominantWriterCategory.uppercase()}" else ""
+                    Text(text = "Write-Watcher (${w.traceCount})$modeTag$catTag", color = Color(0xFFFCA5A5), fontSize = fsTiny, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                     Text(text = "Clear", color = Color(0xFF94A3B8), fontSize = fsTiny, modifier = Modifier.clickable(enabled = !previewMode, onClick = onClearTrace))
+                }
+                if (w.topWriters.isNotEmpty()) {
+                    w.topWriters.take(2).forEach { tw ->
+                        Text(
+                            text = "Top: ${tw.caller} [${tw.category}] x${tw.count} (${tw.lastDelta})",
+                            color = Color(0xFF7DD3FC),
+                            fontSize = fsTiny,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
                 if (w.traceEvents.isEmpty()) {
                     Text(text = "Waiting for external game writes...", color = Color(0xFF64748B), fontSize = fsTiny)
                 } else {
                     w.traceEvents.takeLast(5).reversed().forEach { ev ->
+                        val cLbl = if (ev.category.isNotBlank()) "[${ev.category}] " else ""
                         Text(
-                            text = "${ev.oldVal} -> ${ev.newVal} (${ev.delta}) · ${ev.caller}",
+                            text = "${ev.oldVal} -> ${ev.newVal} (${ev.delta}) · $cLbl${ev.caller}",
                             color = Color(0xFFE2E8F0),
                             fontSize = fsTiny,
                             fontFamily = FontFamily.Monospace,

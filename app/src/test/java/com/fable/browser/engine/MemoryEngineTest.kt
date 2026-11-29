@@ -276,4 +276,44 @@ class MemoryEngineTest {
         assertEquals(3, mergedLa.optInt("canvasHits"))
         assertTrue(mergedLa.optBoolean("deepFreezeOk"))
     }
+
+    @Test
+    fun mergeMultiFrameTraceValueFlowAndFingerprintCodecRoundTrip() {
+        val vfSkip = """{"ok":false,"skippedFrame":true}"""
+        val vfHit = """{"ok":true,"targetAddr":"canvas2d:c2d@20,40#0","targetVal":"54321","nodeCount":4,"edgeCount":3,"causalEdgeCount":2,"recommendedRoot":{"addr":"js:valkGame.rawCoins","proof":"proven-causal-root","relation":"x100"}}"""
+        val mergedVf = org.json.JSONObject(WebsiteMemoryEngine.mergeMultiFrameResults(listOf(vfSkip, vfHit), "traceValueFlow"))
+        assertTrue(mergedVf.optBoolean("ok"))
+        assertEquals(2, mergedVf.optInt("causalEdgeCount"))
+        assertEquals("js:valkGame.rawCoins", mergedVf.optJSONObject("recommendedRoot")?.optString("addr"))
+
+        val fpJson = """{"kind":"js","sib":["hp","mana","armor"],"toks":["scene","actors","coins"]}"""
+        val entry = MemWatchEntry(
+            id = "PAGE_WASM|js:scene.actors[0].coins",
+            scope = MemScope.PAGE_WASM,
+            addr = "js:scene.actors[0].coins",
+            label = "ActorCoins",
+            dataType = MemDataType.INT32,
+            currentValue = "54321",
+            originalValue = "54321",
+            savedFingerprint = fpJson
+        )
+        val table = MemSavedTable("t_v72", "Valkyrie Table", "127.0.0.1", 1000L, listOf(entry))
+        val decTable = MemoryCheatTableCodec.decodeSingleTable(MemoryCheatTableCodec.encodeSingleTable(table))
+        assertTrue(decTable != null)
+        assertEquals(fpJson, decTable!!.entries[0].savedFingerprint)
+
+        val recipe = MemCheatRecipe(
+            id = "r_v72",
+            name = "ActorCoins",
+            origin = "127.0.0.1",
+            targetAddr = "js:scene.actors[0].coins",
+            targetType = MemDataType.INT32,
+            savedFingerprint = fpJson,
+            rule = MemFreezeRule.EXACT,
+            targetValue = "999999"
+        )
+        val decRec = MemCheatRecipeCodec.decode(MemCheatRecipeCodec.encode(listOf(recipe)))
+        assertEquals(1, decRec.size)
+        assertEquals(fpJson, decRec[0].savedFingerprint)
+    }
 }

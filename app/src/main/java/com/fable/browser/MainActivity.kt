@@ -1169,6 +1169,138 @@ class MainActivity : FragmentActivity() {
                                 )
                                 memoryEngineManager.clearWatchList()
                                 memoryEngineManager.resetScan()
+                            } else if (intent.getStringExtra("fable_test_mem_mode") == "valkyrie_ce") {
+                                suspend fun waitScanDoneV() {
+                                    var wc = 0
+                                    while (wc < 45) {
+                                        kotlinx.coroutines.delay(120)
+                                        wc++
+                                        if (!memoryEngineManager.state.value.busy && wc >= 2) break
+                                    }
+                                }
+                                memoryEngineManager.clearWatchList()
+                                memoryEngineManager.clearValueFlowReport()
+                                memoryEngineManager.setScanTimeoutSec(20)
+                                memoryEngineManager.setScope(com.fable.browser.engine.MemScope.PAGE_WASM)
+                                memoryEngineManager.setDataType(com.fable.browser.engine.MemDataType.AUTO)
+                                memoryEngineManager.setScanType(com.fable.browser.engine.MemScanType.EXACT)
+                                kotlinx.coroutines.delay(550)
+                                memoryEngineManager.firstScan("54321")
+                                waitScanDoneV()
+                                val resV = memoryEngineManager.state.value.results
+                                val noSelfCap = resV.none { it.addr.contains("c2d@") && it.addr.startsWith("js:cmap") }
+                                val c2dHit = resV.firstOrNull { it.kind == "canvas2d" }
+                                val b64Hit = resV.firstOrNull { it.addr.contains("ls:b64:valk_save\$.coins") }
+                                val uriHit = resV.firstOrNull { it.addr.contains("ls:uri:valk_uri\$.gold") }
+                                val mapHit = resV.firstOrNull { it.kind == "map" }
+                                val jsCoinsHit = resV.firstOrNull { it.addr.contains("js:valkGame.coins") }
+                                val actorHit = resV.firstOrNull { it.addr.contains("js:scene.actors[0].coins") }
+                                val wmsgHit = resV.firstOrNull { it.kind == "worker_msg" }
+
+                                // 0. Add ValkActor early & capture its structural fingerprint while scene.actors[0] is still live!
+                                var wActId = ""
+                                if (actorHit != null) {
+                                    memoryEngineManager.addToWatch(actorHit, "ValkActor")
+                                    wActId = memoryEngineManager.state.value.watchList.lastOrNull()?.id.orEmpty()
+                                    if (wActId.isNotBlank()) {
+                                        memoryEngineManager.captureWatchIdentityAsync(wActId)
+                                        kotlinx.coroutines.delay(250)
+                                    }
+                                }
+
+                                // 1. Value-Flow Graph starting from Canvas2D HUD hit -> must prove js:valkGame.rawCoins (x100)!
+                                var flowOk = false
+                                var flowCausalCnt = 0
+                                if (c2dHit != null) {
+                                    memoryEngineManager.addToWatch(c2dHit, "ValkHud")
+                                    val wC2d = memoryEngineManager.state.value.watchList.lastOrNull()
+                                    if (wC2d != null) {
+                                        memoryEngineManager.traceWatchValueFlow(wC2d.id)
+                                        kotlinx.coroutines.delay(750)
+                                        val vf = memoryEngineManager.state.value.valueFlowReport
+                                        flowCausalCnt = vf?.causalEdgeCount ?: 0
+                                        flowOk = vf != null && vf.rootAddr.contains("valkGame.rawCoins") &&
+                                            vf.rootProof == "proven-causal-root" && vf.causalEdgeCount >= 2
+                                    }
+                                }
+
+                                // 2. Universal Writer Tracing (JS gameplay + Map + Base64 Storage + Canvas2D)!
+                                var traceOk = false
+                                if (jsCoinsHit != null && mapHit != null && b64Hit != null && c2dHit != null) {
+                                    memoryEngineManager.addToWatch(jsCoinsHit, "ValkCoins")
+                                    val wJs = memoryEngineManager.state.value.watchList.lastOrNull()
+                                    memoryEngineManager.addToWatch(mapHit, "ValkMap")
+                                    val wMap = memoryEngineManager.state.value.watchList.lastOrNull()
+                                    memoryEngineManager.addToWatch(b64Hit, "ValkB64")
+                                    val wB64 = memoryEngineManager.state.value.watchList.lastOrNull()
+                                    val wC2dTr = memoryEngineManager.state.value.watchList.firstOrNull { it.label == "ValkHud" }
+                                    if (wJs != null && wMap != null && wB64 != null && wC2dTr != null) {
+                                        memoryEngineManager.toggleWatchTrace(wJs.id)
+                                        memoryEngineManager.toggleWatchTrace(wMap.id)
+                                        memoryEngineManager.toggleWatchTrace(wB64.id)
+                                        memoryEngineManager.toggleWatchTrace(wC2dTr.id)
+                                        kotlinx.coroutines.delay(2200)
+                                        val wlT = memoryEngineManager.state.value.watchList
+                                        val jsTr = wlT.firstOrNull { it.id == wJs.id }
+                                        val mapTr = wlT.firstOrNull { it.id == wMap.id }
+                                        val b64Tr = wlT.firstOrNull { it.id == wB64.id }
+                                        val c2dTr = wlT.firstOrNull { it.id == wC2dTr.id }
+                                        traceOk = (jsTr != null && jsTr.traceCount >= 1 && jsTr.dominantWriterCategory == "gameplay") &&
+                                            (mapTr != null && mapTr.traceCount >= 1 && mapTr.traceMode == "map-spy") &&
+                                            (b64Tr != null && b64Tr.traceCount >= 1 && b64Tr.dominantWriterCategory == "storage_sync") &&
+                                            (c2dTr != null && c2dTr.traceCount >= 1 && c2dTr.dominantWriterCategory == "ui_render")
+                                        memoryEngineManager.toggleWatchTrace(wJs.id)
+                                        memoryEngineManager.toggleWatchTrace(wMap.id)
+                                        memoryEngineManager.toggleWatchTrace(wB64.id)
+                                        memoryEngineManager.toggleWatchTrace(wC2dTr.id)
+                                    }
+                                }
+
+                                // 3. Instant 0-Slip Base64 & URI Storage Freeze Traps!
+                                var b64FreezeOk = false
+                                var uriFreezeOk = false
+                                var b64Blocked = 0L
+                                if (b64Hit != null && uriHit != null) {
+                                    val wB64F = memoryEngineManager.state.value.watchList.firstOrNull { it.addr == b64Hit.addr }
+                                    memoryEngineManager.addToWatch(uriHit, "ValkUri")
+                                    val wUriF = memoryEngineManager.state.value.watchList.lastOrNull()
+                                    if (wB64F != null && wUriF != null) {
+                                        memoryEngineManager.setWatchValue(wB64F.id, "999888")
+                                        memoryEngineManager.setWatchValue(wUriF.id, "777555")
+                                        kotlinx.coroutines.delay(300)
+                                        memoryEngineManager.toggleWatchFreeze(wB64F.id)
+                                        memoryEngineManager.toggleWatchFreeze(wUriF.id)
+                                        kotlinx.coroutines.delay(1400)
+                                        val wlF = memoryEngineManager.state.value.watchList
+                                        val fB = wlF.firstOrNull { it.id == wB64F.id }
+                                        val fU = wlF.firstOrNull { it.id == wUriF.id }
+                                        b64Blocked = fB?.blockedWrites ?: 0L
+                                        b64FreezeOk = fB != null && fB.frozen && fB.freezeMode == "trap" && fB.blockedWrites >= 2
+                                        uriFreezeOk = fU != null && fU.frozen && fU.freezeMode == "trap" && fU.blockedWrites >= 2
+                                    }
+                                }
+
+                                // 4. Structural Sibling-Fingerprint Reattachment after Actor Moves!
+                                var structReattachOk = false
+                                if (wActId.isNotBlank()) {
+                                    kotlinx.coroutines.delay(500)
+                                    memoryEngineManager.triggerReattachAll()
+                                    kotlinx.coroutines.delay(850)
+                                    val actAfter = memoryEngineManager.state.value.watchList.firstOrNull { it.id == wActId }
+                                    structReattachOk = actAfter != null && actAfter.attached &&
+                                        actAfter.addr.contains("scene.activeParty[0].coins") &&
+                                        actAfter.reattachStatus.contains("struct_fingerprint")
+                                }
+
+                                val valkyrieOk = noSelfCap && flowOk && traceOk && b64FreezeOk && uriFreezeOk && structReattachOk && (wmsgHit != null)
+                                val engLblV = memoryEngineManager.state.value.activeEngineLabel
+                                android.util.Log.i(
+                                    "FABLE-MEM-CHECK",
+                                    "scope=$scopeName engine=$engLblV valkyrieOk=$valkyrieOk noSelfCap=$noSelfCap flowOk=$flowOk causal=$flowCausalCnt traceOk=$traceOk b64Frz=$b64FreezeOk b64Blk=$b64Blocked uriFrz=$uriFreezeOk structRe=$structReattachOk wmsg=${wmsgHit != null}"
+                                )
+                                memoryEngineManager.clearWatchList()
+                                memoryEngineManager.clearValueFlowReport()
+                                memoryEngineManager.resetScan()
                             } else {
                                 val queryVal = intent.getStringExtra("fable_test_mem_query")?.takeIf { it.isNotBlank() } ?: "133700"
                                 val writeVal = intent.getStringExtra("fable_test_mem_write").orEmpty()

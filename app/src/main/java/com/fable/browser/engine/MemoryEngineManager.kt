@@ -74,6 +74,7 @@ data class MemCheatRecipe(
     val targetType: MemDataType,
     val savedSig: String = "",
     val savedSigOff: Int = 12,
+    val savedFingerprint: String = "",
     val rule: MemFreezeRule = MemFreezeRule.UNLIMITED_MAX,
     val targetValue: String = "",
     val linkMirrors: Boolean = true,
@@ -107,7 +108,57 @@ data class MemTraceEvent(
     val oldVal: String,
     val newVal: String,
     val delta: String,
-    val caller: String
+    val caller: String,
+    val category: String = ""
+)
+
+data class MemWriterSummary(
+    val caller: String,
+    val category: String,
+    val count: Int,
+    val lastDelta: String = ""
+)
+
+data class MemValueFlowNode(
+    val addr: String,
+    val kind: String,
+    val role: String,
+    val layer: String,
+    val value: String,
+    val relation: String = "exact",
+    val writable: Boolean = true,
+    val propagatedTo: Int = 0,
+    val receivedFrom: Int = 0,
+    val writerCategory: String = "",
+    val isTarget: Boolean = false
+)
+
+data class MemValueFlowEdge(
+    val from: String,
+    val to: String,
+    val relation: String = "exact",
+    val proof: String = "layer-mirror"
+)
+
+data class MemValueFlowReport(
+    val watchId: String = "",
+    val targetAddr: String = "",
+    val targetVal: String = "",
+    val nodeCount: Int = 0,
+    val edgeCount: Int = 0,
+    val causalEdgeCount: Int = 0,
+    val derivedNotes: List<String> = emptyList(),
+    val nodes: List<MemValueFlowNode> = emptyList(),
+    val edges: List<MemValueFlowEdge> = emptyList(),
+    val rootAddr: String = "",
+    val rootKind: String = "",
+    val rootLayer: String = "",
+    val rootVal: String = "",
+    val rootRelation: String = "exact",
+    val rootWritable: Boolean = false,
+    val rootPropagatedTo: Int = 0,
+    val rootProof: String = "",
+    val rootReason: String = ""
 )
 
 data class MemScanResultItem(
@@ -154,9 +205,13 @@ data class MemWatchEntry(
     val authorityVerdict: String = "",
     val savedSig: String = "",
     val savedSigOff: Int = 12,
+    val savedFingerprint: String = "",
     val reattachStatus: String = "",
     val tracing: Boolean = false,
+    val traceMode: String = "",
     val traceCount: Int = 0,
+    val dominantWriterCategory: String = "",
+    val topWriters: List<MemWriterSummary> = emptyList(),
     val traceEvents: List<MemTraceEvent> = emptyList(),
     val typeHint: String = "",
     val suggestedType: String = "",
@@ -318,6 +373,7 @@ data class MemoryEngineUiState(
     val physicsVectors: List<MemPhysicsVector> = emptyList(),
     val physicsProbe: MemPhysicsProbe? = null,
     val protectionReport: MemProtectionReport? = null,
+    val valueFlowReport: MemValueFlowReport? = null,
     val canUndoTx: Boolean = false,
     val lastTxLabel: String = "",
     val statusText: String = "Enter a number and tap First Scan",
@@ -357,6 +413,7 @@ object MemoryCheatTableCodec {
                 put("rule", e.freezeRule.jsCode)
                 put("fval", e.frozenValue)
                 if (e.savedSig.isNotBlank()) { put("sig", e.savedSig); put("sigOff", e.savedSigOff) }
+                if (e.savedFingerprint.isNotBlank()) put("fp", e.savedFingerprint.take(512))
                 if (e.groupTag.isNotBlank()) put("grp", e.groupTag)
                 if (e.favorite) put("fav", true)
                 if (e.colorTag != 0) put("col", e.colorTag)
@@ -419,6 +476,7 @@ object MemoryCheatTableCodec {
                     freezeRule = rule,
                     savedSig = eo.optString("sig", ""),
                     savedSigOff = eo.optInt("sigOff", 12),
+                    savedFingerprint = eo.optString("fp", "").take(512),
                     groupTag = eo.optString("grp", ""),
                     favorite = eo.optBoolean("fav", false),
                     colorTag = eo.optInt("col", 0),
@@ -452,6 +510,7 @@ object MemCheatRecipeCodec {
                 put("dt", r.targetType.jsCode)
                 put("sig", r.savedSig)
                 put("sigOff", r.savedSigOff)
+                if (r.savedFingerprint.isNotBlank()) put("fp", r.savedFingerprint.take(512))
                 put("rule", r.rule.jsCode)
                 put("val", r.targetValue)
                 put("mir", r.linkMirrors)
@@ -478,6 +537,7 @@ object MemCheatRecipeCodec {
                     targetType = MemDataType.entries.firstOrNull { it.jsCode == o.optString("dt") } ?: MemDataType.INT32,
                     savedSig = o.optString("sig"),
                     savedSigOff = o.optInt("sigOff", 12),
+                    savedFingerprint = o.optString("fp", "").take(512),
                     rule = MemFreezeRule.fromCode(o.optString("rule")),
                     targetValue = o.optString("val"),
                     linkMirrors = o.optBoolean("mir", true),
@@ -677,6 +737,9 @@ class MemoryEngineManager @Inject constructor(
                     put("sig", e.savedSig)
                     put("sigOff", e.savedSigOff)
                 }
+                if (e.savedFingerprint.isNotBlank()) {
+                    put("fingerprint", e.savedFingerprint)
+                }
             }
             val raw = runPageCommand(JSONObject().apply {
                 put("op", "reattachIdentity")
@@ -691,11 +754,13 @@ class MemoryEngineManager @Inject constructor(
                 val newAddr = obj.optString("addr").ifBlank { e.addr }
                 val moved = obj.optBoolean("moved", false)
                 val method = obj.optString("method", "live")
+                val conf = obj.optInt("confidence", 0)
+                val confTxt = if (conf > 0) " ${conf}%" else ""
                 val upd = e.copy(
                     addr = newAddr,
                     currentValue = liveVal,
                     attached = true,
-                    reattachStatus = if (moved) "Moved ($method)" else "Reattached ✓",
+                    reattachStatus = if (moved) "Moved ($method$confTxt)" else "Reattached ✓",
                     freezeStatus = if (e.frozen) "arming" else ""
                 )
                 updatedById[e.id] = upd
@@ -720,6 +785,10 @@ class MemoryEngineManager @Inject constructor(
         if (toRearm.isNotEmpty()) {
             applyFreezeBatch(toRearm, freeze = true)
         }
+    }
+
+    fun triggerReattachAll() {
+        scope.launch { autoReattachAndRearmAfterReload() }
     }
 
     fun findMirrorsForWatch(watchId: String) {
@@ -891,6 +960,119 @@ class MemoryEngineManager @Inject constructor(
 
     fun clearProtectionReport() {
         _state.update { it.copy(protectionReport = null) }
+    }
+
+    fun clearValueFlowReport() {
+        _state.update { it.copy(valueFlowReport = null) }
+    }
+
+    fun traceWatchValueFlow(watchId: String) {
+        val entry = _state.value.watchList.firstOrNull { it.id == watchId } ?: return
+        if (entry.scope != MemScope.PAGE_WASM) {
+            _state.update { it.copy(statusText = "Value-Flow Graph is for Website/WASM values") }
+            return
+        }
+        _state.update { it.copy(statusText = "Tracing causal Value-Flow for ${entry.label}...") }
+        scope.launch {
+            val (tFrame, _) = WebsiteMemoryEngine.splitFrameAddr(entry.addr)
+            val raw = runPageCommand(JSONObject().apply {
+                put("op", "traceValueFlow")
+                put("id", entry.addr)
+                if (tFrame != null) put("targetFrame", tFrame)
+            })
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+            if (obj != null && obj.optBoolean("ok", false)) {
+                val nArr = obj.optJSONArray("nodes") ?: JSONArray()
+                val nodes = ArrayList<MemValueFlowNode>(nArr.length())
+                for (i in 0 until nArr.length()) {
+                    val no = nArr.optJSONObject(i) ?: continue
+                    nodes.add(
+                        MemValueFlowNode(
+                            addr = no.optString("addr"),
+                            kind = no.optString("kind"),
+                            role = no.optString("role", "game"),
+                            layer = no.optString("layer"),
+                            value = no.optString("val"),
+                            relation = no.optString("relation", "exact"),
+                            writable = no.optBoolean("writable", false),
+                            propagatedTo = no.optInt("propagatedTo", 0),
+                            receivedFrom = no.optInt("receivedFrom", 0),
+                            writerCategory = no.optString("writerCategory"),
+                            isTarget = no.optBoolean("isTarget", false)
+                        )
+                    )
+                }
+                val eArr = obj.optJSONArray("edges") ?: JSONArray()
+                val edges = ArrayList<MemValueFlowEdge>(eArr.length())
+                for (i in 0 until eArr.length()) {
+                    val eo = eArr.optJSONObject(i) ?: continue
+                    edges.add(
+                        MemValueFlowEdge(
+                            from = eo.optString("from"),
+                            to = eo.optString("to"),
+                            relation = eo.optString("relation", "exact"),
+                            proof = eo.optString("proof", "layer-mirror")
+                        )
+                    )
+                }
+                val dArr = obj.optJSONArray("derivedNotes")
+                val dNotes = ArrayList<String>()
+                if (dArr != null) for (i in 0 until dArr.length()) {
+                    val dn = dArr.optString(i)
+                    if (dn.isNotBlank()) dNotes.add(dn)
+                }
+                val rObj = obj.optJSONObject("recommendedRoot")
+                val report = MemValueFlowReport(
+                    watchId = watchId,
+                    targetAddr = obj.optString("targetAddr", entry.addr),
+                    targetVal = obj.optString("targetVal", entry.currentValue),
+                    nodeCount = obj.optInt("nodeCount", nodes.size),
+                    edgeCount = obj.optInt("edgeCount", edges.size),
+                    causalEdgeCount = obj.optInt("causalEdgeCount", 0),
+                    derivedNotes = dNotes,
+                    nodes = nodes,
+                    edges = edges,
+                    rootAddr = rObj?.optString("addr").orEmpty(),
+                    rootKind = rObj?.optString("kind").orEmpty(),
+                    rootLayer = rObj?.optString("layer").orEmpty(),
+                    rootVal = rObj?.optString("val").orEmpty(),
+                    rootRelation = rObj?.optString("relation", "exact").orEmpty(),
+                    rootWritable = rObj?.optBoolean("writable", false) ?: false,
+                    rootPropagatedTo = rObj?.optInt("propagatedTo", 0) ?: 0,
+                    rootProof = rObj?.optString("proof").orEmpty(),
+                    rootReason = rObj?.optString("reason").orEmpty()
+                )
+                _state.update {
+                    it.copy(
+                        valueFlowReport = report,
+                        statusText = if (report.rootAddr.isNotBlank()) {
+                            "Flow: ${report.nodeCount} nodes, ${report.causalEdgeCount} causal · Root=${report.rootAddr.takeLast(28)} (${report.rootProof})"
+                        } else {
+                            "Flow: ${report.nodeCount} nodes, ${report.edgeCount} edges"
+                        }
+                    )
+                }
+            } else {
+                _state.update { it.copy(statusText = obj?.optString("error") ?: "Value-Flow analysis failed") }
+            }
+        }
+    }
+
+    fun watchValueFlowNode(node: MemValueFlowNode) {
+        if (node.addr.isBlank()) return
+        val dt = if (node.value.contains(".")) "f64" else "i32"
+        addToWatch(
+            MemScanResultItem(
+                addr = node.addr,
+                value = node.value,
+                prevValue = node.value,
+                type = dt,
+                kind = node.kind.ifBlank { "js" },
+                role = node.role.ifBlank { "game" },
+                score = if (node.propagatedTo > 0) 99 else 88
+            ),
+            customLabel = "Root:${node.addr.substringAfterLast('.').substringAfterLast(':').take(20)}"
+        )
     }
 
     fun clearPhysicsScan() {
@@ -1226,9 +1408,16 @@ class MemoryEngineManager @Inject constructor(
             val idObj = obj.optJSONObject("identity") ?: obj
             val sig = idObj.optString("sig")
             val sigOff = idObj.optInt("sigOff", idObj.optInt("valueOffset", 12))
-            if (sig.isNotBlank()) {
+            val fp = idObj.optString("fingerprint").take(512)
+            if (sig.isNotBlank() || fp.isNotBlank()) {
                 _state.update { st ->
-                    st.copy(watchList = st.watchList.map { if (it.id == watchId) it.copy(savedSig = sig, savedSigOff = sigOff) else it })
+                    st.copy(watchList = st.watchList.map {
+                        if (it.id == watchId) it.copy(
+                            savedSig = sig.ifBlank { it.savedSig },
+                            savedSigOff = if (sig.isNotBlank()) sigOff else it.savedSigOff,
+                            savedFingerprint = fp.ifBlank { it.savedFingerprint }
+                        ) else it
+                    })
                 }
             }
         }
@@ -1454,6 +1643,7 @@ class MemoryEngineManager @Inject constructor(
             targetType = entry.dataType,
             savedSig = entry.savedSig,
             savedSigOff = entry.savedSigOff,
+            savedFingerprint = entry.savedFingerprint,
             rule = entry.freezeRule,
             targetValue = entry.frozenValue.ifBlank { entry.currentValue },
             linkMirrors = true,
@@ -1505,6 +1695,7 @@ class MemoryEngineManager @Inject constructor(
                     put("lastVal", r.targetValue)
                     put("sig", r.savedSig)
                     put("sigOff", r.savedSigOff)
+                    if (r.savedFingerprint.isNotBlank()) put("fingerprint", r.savedFingerprint)
                 })
             })
             val obj = runCatching { JSONObject(raw) }.getOrNull()
@@ -1517,6 +1708,7 @@ class MemoryEngineManager @Inject constructor(
                     dataType = r.targetType, currentValue = liveVal, originalValue = liveVal,
                     frozen = true, frozenValue = r.targetValue, freezeRule = r.rule, freezeStatus = "arming",
                     savedSig = r.savedSig, savedSigOff = r.savedSigOff,
+                    savedFingerprint = r.savedFingerprint,
                     reattachStatus = "Recipe ✓ (${obj.optString("method", "live")})", attached = true
                 )
                 _state.update { st -> st.copy(watchList = st.watchList.filterNot { it.id == wid } + entry) }
@@ -2793,15 +2985,39 @@ class MemoryEngineManager @Inject constructor(
                                 oldVal = eo.optString("oldVal"),
                                 newVal = eo.optString("newVal"),
                                 delta = eo.optString("delta"),
-                                caller = eo.optString("caller")
+                                caller = eo.optString("caller"),
+                                category = eo.optString("category")
                             )
                         )
                     }
                 }
+                val twArr = tInfo.optJSONArray("topWriters")
+                val topWriters = ArrayList<MemWriterSummary>()
+                if (twArr != null) {
+                    for (wi in 0 until minOf(twArr.length(), 4)) {
+                        val wo = twArr.optJSONObject(wi) ?: continue
+                        topWriters.add(
+                            MemWriterSummary(
+                                caller = wo.optString("caller"),
+                                category = wo.optString("category"),
+                                count = wo.optInt("count", 0),
+                                lastDelta = wo.optString("lastDelta")
+                            )
+                        )
+                    }
+                }
+                val domCat = tInfo.optString("dominantCategory")
+                val tMode = tInfo.optString("mode")
+                val uiWarn = detectUiWarningReason(e.role, e.addr, evList).ifBlank {
+                    if (tInfo.optBoolean("likelyUiWriter", false)) "Writer classified as $domCat · tap Flow to find backing root" else ""
+                }
                 e.copy(
+                    traceMode = tMode.ifBlank { e.traceMode },
                     traceCount = tInfo.optInt("count", evList.size),
+                    dominantWriterCategory = domCat,
+                    topWriters = topWriters,
                     traceEvents = evList,
-                    uiWarningReason = detectUiWarningReason(e.role, e.addr, evList)
+                    uiWarningReason = uiWarn
                 )
             })
         }

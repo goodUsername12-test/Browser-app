@@ -510,7 +510,9 @@ class TabManager @Inject constructor(
         val tab = activeTab ?: return
         if (!settings.hybridMirrorInputToGecko && !tab.isIncognito && !tab.isSuper) proxyConfig.syncBlinkCookiesToGecko(tab.url.value)
         if (tab.isEvicted || isGated(tab)) return
-        FableUnifiedEngine.setFrameMonitorActive(tab.isHybridBlink.value)
+        val monitorOn = PerformanceTelemetry.hudEnabled ||
+            (tab.isHybridBlink.value && HybridEngineBridge.isPure3dGameUrl(tab.url.value, settings.hybridCustomDomains))
+        FableUnifiedEngine.setFrameMonitorActive(monitorOn)
         runCatching { tab.session.takeIf { it.isOpen }?.setActive(true) }
     }
 
@@ -1353,29 +1355,50 @@ class TabManager @Inject constructor(
         tab.updateFindMatch(null)
     }
 
-    fun evictBackgroundTabs() {
+    fun evictBackgroundTabs(includeRetainedBlink: Boolean = false): Int {
         val activeId = _activeTabId.value
+        var evicted = 0
         _tabs.value
-            .filter {
-                it.id != activeId && !it.isPinned.value && !it.isMediaPlaying &&
-                    !(it.isHybridBlink.value && it.retainedBlinkView != null)
+            .filter { it.id != activeId && !it.isPinned.value && !it.isMediaPlaying }
+            .forEach { tab ->
+                val hasBlink = tab.isHybridBlink.value && tab.retainedBlinkView != null
+                if (hasBlink) {
+                    if (includeRetainedBlink) {
+                        tab.destroyRetainedBlinkView()
+                        unload(tab)
+                        evicted++
+                    } else {
+                        runCatching {
+                            val wv = tab.retainedBlinkView
+                            wv?.onPause()
+                            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                                wv?.setRendererPriorityPolicy(android.webkit.WebView.RENDERER_PRIORITY_WAIVED, true)
+                            }
+                        }
+                    }
+                } else {
+                    unload(tab)
+                    evicted++
+                }
             }
-            .forEach { unload(it) }
+        return evicted
     }
+
+    fun retainedBlinkCount(): Int = _tabs.value.count { it.retainedBlinkView != null }
 
     fun onTrimMemory(level: Int) {
         if (level == TRIM_UI_HIDDEN) return
         val gaming = settings.gameMode && (_manualFullScreen.value || activeTab?.isFullScreen?.value == true)
         if (gaming && level >= TRIM_RUNNING_LOW) {
-            evictBackgroundTabs()
+            evictBackgroundTabs(includeRetainedBlink = level >= TRIM_RUNNING_CRITICAL)
             return
         }
         val policy = memoryPolicy()
         when {
-            level >= TRIM_COMPLETE -> evictBackgroundTabs()
-            level >= TRIM_BACKGROUND -> if (policy.unloadOnBackgroundTrim) evictBackgroundTabs()
-            level >= TRIM_RUNNING_CRITICAL -> evictBackgroundTabs()
-            level >= TRIM_RUNNING_LOW -> if (policy.keepLoaded >= 0) evictBackgroundTabs()
+            level >= TRIM_COMPLETE -> evictBackgroundTabs(includeRetainedBlink = true)
+            level >= TRIM_BACKGROUND -> if (policy.unloadOnBackgroundTrim) evictBackgroundTabs(includeRetainedBlink = false)
+            level >= TRIM_RUNNING_CRITICAL -> evictBackgroundTabs(includeRetainedBlink = true)
+            level >= TRIM_RUNNING_LOW -> if (policy.keepLoaded >= 0) evictBackgroundTabs(includeRetainedBlink = false)
         }
     }
 

@@ -123,14 +123,12 @@ fun BrowserScreen(
     val context = LocalContext.current
     var menuOpen by rememberSaveable { mutableStateOf(false) }
     val isScreenRecording by ScreenRecorderManager.isRecording.collectAsStateWithLifecycle()
-    val captureState by viewModel.captureState.collectAsStateWithLifecycle()
-    val memState by viewModel.memoryEngineState.collectAsStateWithLifecycle()
     LaunchedEffect(settings.memoryEngineEnabled) {
         viewModel.memoryEngineManager.setEngineActive(settings.memoryEngineEnabled)
     }
-    val perfSnap by viewModel.perfSnapshot.collectAsStateWithLifecycle()
-    val recElapsedSec by ScreenRecorderManager.elapsedSeconds.collectAsStateWithLifecycle()
-    val lastButtonPress by ScreenRecorderManager.lastButtonPress.collectAsStateWithLifecycle()
+    LaunchedEffect(settings.perfHudEnabled) {
+        com.fable.browser.engine.PerformanceTelemetry.hudEnabled = settings.perfHudEnabled
+    }
 
     val projectionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -465,6 +463,7 @@ fun BrowserScreen(
 
 
         if (isScreenRecording) {
+            val recElapsedSec by ScreenRecorderManager.elapsedSeconds.collectAsStateWithLifecycle()
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = Color(0xCCDC2626),
@@ -487,23 +486,25 @@ fun BrowserScreen(
                     )
                 }
             }
-        }
-
-        if (isScreenRecording && settings.recShowButtonPresses && !lastButtonPress.isNullOrBlank()) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = Color(0xBB1E293B),
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(bottom = 84.dp)
-            ) {
-                Text(
-                    text = lastButtonPress.orEmpty(),
-                    color = Color.White,
-                    style = MaterialTheme.typography.labelLarge,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-                )
+            if (settings.recShowButtonPresses) {
+                val lastButtonPress by ScreenRecorderManager.lastButtonPress.collectAsStateWithLifecycle()
+                if (!lastButtonPress.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color(0xBB1E293B),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(bottom = 84.dp)
+                    ) {
+                        Text(
+                            text = lastButtonPress.orEmpty(),
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelLarge,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                        )
+                    }
+                }
             }
         }
 
@@ -514,26 +515,21 @@ fun BrowserScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        if (captureState.phase == com.fable.browser.engine.CapturePhase.CAPTURING ||
-            captureState.phase == com.fable.browser.engine.CapturePhase.PAUSED ||
-            captureState.phase == com.fable.browser.engine.CapturePhase.FINALIZING
-        ) {
-            CaptureControlHud(
-                state = captureState,
-                onPause = viewModel::pauseCapture,
-                onResume = viewModel::resumeCapture,
-                onStopAndSave = viewModel::stopAndSaveCapture,
-                onCancel = viewModel::cancelCapture,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = if (toolbarAtTop || !showToolbar) 14.dp else 68.dp)
-            )
-        }
+        IsolatedCaptureHud(
+            captureStateFlow = viewModel.captureState,
+            onPause = viewModel::pauseCapture,
+            onResume = viewModel::resumeCapture,
+            onStopAndSave = viewModel::stopAndSaveCapture,
+            onCancel = viewModel::cancelCapture,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 12.dp, vertical = if (toolbarAtTop || !showToolbar) 14.dp else 68.dp)
+        )
 
         if (settings.perfHudEnabled) {
-            PerfOverlayHud(
-                snap = perfSnap,
+            IsolatedPerfOverlayHud(
+                perfFlow = viewModel.perfSnapshot,
                 onClick = {
                     val line = com.fable.browser.engine.PerformanceTelemetry.dumpSummary("hud_tap")
                     viewModel.toast(line.take(120))
@@ -590,6 +586,7 @@ fun BrowserScreen(
             viewModel.memoryEngineManager.onActiveTabPageStateChanged(url, loading)
         }
         if (settings.memoryEngineEnabled && settings.memoryEngineShowPanel) {
+            val memState by viewModel.memoryEngineState.collectAsStateWithLifecycle()
             com.fable.browser.ui.components.DraggableMemoryEnginePanel(
                 state = memState,
                 widthPct = settings.memoryEnginePanelWidthPct,
@@ -1005,6 +1002,41 @@ private fun PerfOverlayHud(
             color = Color(0xFF86EFAC),
             style = MaterialTheme.typography.labelSmall,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+        )
+    }
+}
+
+@Composable
+private fun IsolatedPerfOverlayHud(
+    perfFlow: kotlinx.coroutines.flow.StateFlow<com.fable.browser.engine.PerfSnapshot>,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val snap by perfFlow.collectAsStateWithLifecycle()
+    PerfOverlayHud(snap = snap, onClick = onClick, modifier = modifier)
+}
+
+@Composable
+private fun IsolatedCaptureHud(
+    captureStateFlow: kotlinx.coroutines.flow.StateFlow<com.fable.browser.engine.CaptureSessionState>,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
+    onStopAndSave: () -> Unit,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val captureState by captureStateFlow.collectAsStateWithLifecycle()
+    if (captureState.phase == com.fable.browser.engine.CapturePhase.CAPTURING ||
+        captureState.phase == com.fable.browser.engine.CapturePhase.PAUSED ||
+        captureState.phase == com.fable.browser.engine.CapturePhase.FINALIZING
+    ) {
+        CaptureControlHud(
+            state = captureState,
+            onPause = onPause,
+            onResume = onResume,
+            onStopAndSave = onStopAndSave,
+            onCancel = onCancel,
+            modifier = modifier
         )
     }
 }

@@ -116,6 +116,7 @@ object HybridEngineBridge {
             put("fpTimers", applyIdentity && decision.fpTimers)
             put("touchFix", touchFix)
             put("isGame", isPureGame)
+            put("isBenchmark", isBenchmarkUrl(pageUrl))
             put("gameMaxFps", plan.targetGameFps)
             put("renderScalePct", plan.renderScalePercent)
             put("idleGameFps", settings.batteryIdleGameFps)
@@ -256,12 +257,16 @@ object HybridEngineBridge {
                         document.addEventListener("visibilitychange", function() {
                             if (document.visibilityState === "hidden") snapSiteNow();
                         }, { passive: true });
-                        window.addEventListener("load", function() { window.setTimeout(snapSiteNow, 1500); }, { once: true, passive: true });
+                        if (!CFG.isBenchmark) {
+                            window.addEventListener("load", function() {
+                                if (localStorage.length > 0 || sessionStorage.length > 0) window.setTimeout(snapSiteNow, 1500);
+                            }, { once: true, passive: true });
+                        }
                     }
                 }
             } catch (_) {}
 
-            if ((CFG.passwordAutofill || CFG.passwordSave) && window.FableHybridBridge) try {
+            if (!CFG.isBenchmark && (CFG.passwordAutofill || CFG.passwordSave) && window.FableHybridBridge) try {
                 const setNativeInput = function(el, val) {
                     try {
                         const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");

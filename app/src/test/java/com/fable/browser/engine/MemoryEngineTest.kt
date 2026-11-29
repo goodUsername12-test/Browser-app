@@ -316,4 +316,11 @@ class MemoryEngineTest {
         assertEquals(1, decRec.size)
         assertEquals(fpJson, decRec[0].savedFingerprint)
     }
+
+    @Test
+    fun benchmarkHostDetectionCoversSpeedometer31() {
+        assertTrue(HybridEngineBridge.isBenchmarkUrl("https://browserbench.org/Speedometer3.1/"))
+        assertTrue(HybridEngineBridge.isHeavy3dGameUrl("https://browserbench.org/Speedometer3.1/"))
+        assertFalse(HybridEngineBridge.isPure3dGameUrl("https://browserbench.org/Speedometer3.1/"))
+    }
 }

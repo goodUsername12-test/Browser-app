@@ -4995,7 +4995,7 @@ var cks = [];
 try { cks = Object.keys(ko); } catch (_) { continue; }
 for (var ci2 = 0; ci2 < cks.length && ci2 < 48; ci2++) {
 var ck2 = cks[ci2];
-if (kc.depth === 0 && (WIN_SKIP[ck2] || WRAPPER_PATH_RE.test(ck2))) continue;
+if (kc.depth === 0 && (SKIP_KEYS.has(ck2) || WRAPPER_PATH_RE.test(ck2))) continue;
 var cv2 = null;
 try { cv2 = ko[ck2]; } catch (_) { continue; }
 if (cv2 && typeof cv2 === "object" && !kv.has(cv2) && !isSkippedBuiltinObject(cv2)) {
@@ -5188,26 +5188,9 @@ for (var fwi = 0; fwi < mWasm.length && mOut.length < 120; fwi++) {
 scanBufferFallback(mWasm[fwi].mem.buffer, 0, mWasm[fwi].mem.buffer.byteLength, "wasm", mWasm[fwi].id, "wasm#" + mWasm[fwi].id, mVal, mOut, 120, mWasm[fwi].ref, mDead, mFlags);
 }
 }
-// Scaled mirror discovery (e.g. raw x100 fixed-point <-> HUD display value)
+// Fast O(1) single-pass scaled mirror discovery (x10, x100, x1000, /10, /100, /1000)
 if (mVal !== 0 && mOut.length < 80 && !mFlags.timedOut) {
-var scalePairs = [[10, "x10"], [100, "x100"], [1000, "x1000"], [0.1, "/10"], [0.01, "/100"], [0.001, "/1000"]];
-for (var spi = 0; spi < scalePairs.length && mOut.length < 120 && !mFlags.timedOut; spi++) {
-var sf = scalePairs[spi][0], sLbl = scalePairs[spi][1];
-var sTarget = mVal * sf;
-if (!Number.isFinite(sTarget) || Math.abs(sTarget) < 1 || Math.abs(sTarget) > 9007199254740991) continue;
-if (sf < 1 && Math.abs(sTarget - Math.round(sTarget)) > 0.001) continue;
-var sTmp = [];
-var sSeen = new WeakSet();
-for (var swi = 0; swi < mWasm.length && sTmp.length < 20; swi++) {
-var swb = mWasm[swi].mem.buffer; sSeen.add(swb);
-scanBuffer(swb, 0, swb.byteLength, "wasm", mWasm[swi].id, "wasm#" + mWasm[swi].id, "auto", "exact", sTarget, 0, "", { bytes: [], mask: [] }, sTmp, 20, mWasm[swi].ref, mDead, mFlags);
-}
-collectJsAndTypedArrays("auto", "exact", sTarget, 0, "", { bytes: [], mask: [] }, sTmp, 30, sSeen, mDead, mFlags);
-for (var sti = 0; sti < sTmp.length; sti++) {
-sTmp[sti]._relation = sLbl;
-mOut.push(sTmp[sti]);
-}
-}
+collectScaledTargetsSinglePass(mVal, mWasm, mOut, 120, mDead, mFlags);
 }
 var mItems = [];
 var uiItems = [];
@@ -5370,9 +5353,6 @@ var bodyR = locR.slice(3);
 var recS = null;
 var isB64R = bodyR.indexOf("b64:") === 0;
 var isUriR = bodyR.indexOf("uri:") === 0;
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_10 = """
 var cleanBodyR = (isB64R || isUriR) ? bodyR.slice(4) : bodyR;
 var jPos = cleanBodyR.indexOf("${'$'}.");
 if (jPos !== -1) {
@@ -5394,6 +5374,9 @@ try { hydrateExistingIdb(); } catch (_) {}
 var idbRest = locR.slice(4);
 var ijPos = idbRest.indexOf("${'$'}.");
 var idbHead = ijPos !== -1 ? idbRest.slice(0, ijPos) : idbRest;
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_10 = """
 var idbJp = ijPos !== -1 ? idbRest.slice(ijPos + 2).split(".") : [];
 for (var ii = 0; ii < idbSaveCache.length; ii++) {
 var ie = idbSaveCache[ii];
@@ -5810,9 +5793,6 @@ try { vv = oP[kk]; } catch (_) { continue; }
 var fullP = cP.depth === 0 ? kk : (cP.path + "." + kk);
 if (vv === targetObj) {
 pItems.push({ ptrAddr: "js:" + fullP, pointsTo: recPtr.id, offset: "." + String(recPtr.key), region: "JS Ref" });
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_11 = """
 } else if (vv && typeof vv === "object" && cP.depth < 7 && !SKIP_SUBTREE_KEYS.has(kk)) {
 try { if (!visP.has(vv)) qP.push({ obj: vv, path: fullP, depth: cP.depth + 1 }); } catch (_) {}
 }
@@ -5834,6 +5814,9 @@ var jsFields = [];
 var ksObj = [];
 try { ksObj = Object.getOwnPropertyNames(objP); } catch (_) { try { ksObj = Object.keys(objP); } catch (_2) {} }
 var parentBase = recP.id.slice(0, Math.max(3, recP.id.lastIndexOf(".")));
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_11 = """
 for (var ji = 0; ji < Math.min(ksObj.length, 64); ji++) {
 var jk = ksObj[ji];
 if (INTERNAL_KEY_RE.test(jk) || SENSITIVE_KEY_RE.test(jk)) continue;
@@ -6256,9 +6239,6 @@ else if (pCls && (pCls.cat === "gravity" || pCls.cat === "jump")) posCorr = 76;
 else if (rec.kind === "wasm" && rec.dt === "f32") posCorr = 68;
 else posCorr = uiLike >= 70 ? 8 : 42;
 if (coupledAccel > 0) accelCorr = 92;
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_12 = """
 else if (pCls && (pCls.cat === "accel_drag" || pCls.cat === "gravity" || pCls.cat === "jump")) accelCorr = 86;
 else if (hasAccelSib) accelCorr = 54;
 else accelCorr = 18;
@@ -6273,6 +6253,9 @@ evParts.push("Pos corr " + posCorr + "%, Accel corr " + accelCorr + "%");
 if (coupledPos > 0) evParts.push("coupled to " + coupledPos + " kinematic field(s)");
 else if (hasPosSib || hasVelSib) evParts.push("shares player physics object with pos/vel");
 }
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_12 = """
 if (restoredImm) evParts.push("reverted immediately by game");
 return {
 ok: true, frameId: FRAME_ID, addr: cmd.id, role: roleOut,
@@ -6642,6 +6625,94 @@ if (layerIdx === 1) return (rec && (rec.kind === "wasm" || rec.kind === "ab" || 
 if (layerIdx === 2) return (rec && rec.kind === "worker_msg") ? "worker" : "ui_control";
 return (rec && rec.kind === "canvas2d") ? "canvas_hud" : "dom_display";
 }
+
+function collectScaledTargetsSinglePass(baseVal, mWasm, out, cap, deadlineMs, stateFlags) {
+if (!Number.isFinite(baseVal) || baseVal === 0 || out.length >= cap) return;
+var scalePairs = [[10, "x10"], [100, "x100"], [1000, "x1000"], [0.1, "/10"], [0.01, "/100"], [0.001, "/1000"]];
+var exactMap = new _NMap();
+var i32Targets = new _NMap();
+for (var spi = 0; spi < scalePairs.length; spi++) {
+var sf = scalePairs[spi][0], sLbl = scalePairs[spi][1];
+var stg = baseVal * sf;
+if (!Number.isFinite(stg) || Math.abs(stg) < 1 || Math.abs(stg) > 9007199254740991) continue;
+if (sf < 1 && Math.abs(stg - Math.round(stg)) > 0.001) continue;
+var normT = Math.abs(stg - Math.round(stg)) <= 1e-6 ? Math.round(stg) : stg;
+var info = { sf: sf, label: sLbl, target: normT };
+exactMap.set(normT, info);
+if (Number.isInteger(normT) && normT >= -2147483648 && normT <= 2147483647) {
+i32Targets.set(normT | 0, info);
+}
+}
+if (exactMap.size === 0) return;
+
+// Single-pass WASM Int32Array scan across all live WASM memories
+if (i32Targets.size > 0 && mWasm && mWasm.length > 0) {
+for (var wi = 0; wi < mWasm.length && out.length < cap; wi++) {
+if (deadlineMs && Date.now() >= deadlineMs) { if (stateFlags) stateFlags.timedOut = true; return; }
+var wb = mWasm[wi].mem.buffer;
+var scanBytes = Math.min(wb.byteLength, 32 * 1024 * 1024) & ~3;
+var i32 = new Int32Array(wb, 0, scanBytes >>> 2);
+var wid = mWasm[wi].id;
+var wref = mWasm[wi].ref;
+var wHits = 0;
+for (var idx = 0; idx < i32.length && wHits < 24 && out.length < cap; idx++) {
+if ((idx & 131071) === 0 && deadlineMs && Date.now() >= deadlineMs) { if (stateFlags) stateFlags.timedOut = true; return; }
+var iv = i32[idx];
+var hitInfo = i32Targets.get(iv);
+if (hitInfo) {
+var off = idx << 2;
+out.push({
+id: "wasm#" + wid + "+0x" + off.toString(16).toUpperCase() + ":i32",
+kind: "wasm", bufIdx: wid, memRef: wref, abRef: null, off: off, dt: "i32", len: 4, prev: iv, scale: 0,
+_relation: hitInfo.label, _flowRel: hitInfo.label, _flowScale: hitInfo.sf
+});
+wHits++;
+}
+}
+}
+}
+
+// Single-pass bounded JS object BFS (seeded with game/framework roots, skipping wrappers/DOM)
+var q = [];
+var visited = new WeakSet();
+seedEngineAndFrameworkRoots(window, q, visited);
+q.push({ obj: window, path: "", depth: 0 });
+var visitedCnt = 0;
+var jsHits = 0;
+while (q.length > 0 && visitedCnt < 2200 && jsHits < 48 && out.length < cap) {
+if ((visitedCnt & 255) === 0 && deadlineMs && Date.now() >= deadlineMs) { if (stateFlags) stateFlags.timedOut = true; break; }
+var cur = q.shift(); visitedCnt++;
+var obj = cur.obj;
+if (!obj || typeof obj !== "object") continue;
+var ks = [];
+try { ks = Object.keys(obj); } catch (_) { continue; }
+var kLim = Math.min(ks.length, 64);
+for (var ki = 0; ki < kLim && jsHits < 48 && out.length < cap; ki++) {
+var k = ks[ki];
+if (cur.depth === 0 && (SKIP_KEYS.has(k) || WRAPPER_PATH_RE.test(k))) continue;
+if (SKIP_SUBTREE_KEYS.has(k)) continue;
+var v = undefined;
+try { v = obj[k]; } catch (_) { continue; }
+var np = cur.depth === 0 ? k : (Array.isArray(obj) ? (cur.path + "[" + k + "]") : (cur.path + "." + k));
+if (typeof v === "number" && Number.isFinite(v)) {
+var rounded = Math.abs(v - Math.round(v)) <= 1e-6 ? Math.round(v) : v;
+var mInfo = exactMap.get(rounded);
+if (mInfo) {
+out.push({
+id: "js:" + np, kind: "js", objRef: mkRef(obj), key: k,
+dt: Number.isInteger(v) ? "i32" : "f64", prev: v,
+_relation: mInfo.label, _flowRel: mInfo.label, _flowScale: mInfo.sf
+});
+jsHits++;
+}
+} else if (v && typeof v === "object" && cur.depth < 7 && !visited.has(v) && !isSkippedBuiltinObject(v)) {
+visited.add(v);
+q.push({ obj: v, path: np, depth: cur.depth + 1 });
+}
+}
+}
+}
+
 function handleTraceValueFlow(cmd) {
 if (!isForThisFrame(cmd.id)) return { ok: false, skippedFrame: true };
 var locT = stripOwnFramePrefix(cmd.id);
@@ -6659,6 +6730,9 @@ var seenBufsF = new WeakSet();
 var mWasmF = liveWasmEntries();
 for (var wi = 0; wi < mWasmF.length && rawCands.length < 120; wi++) {
 var wb = mWasmF[wi].mem.buffer; seenBufsF.add(wb);
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_13 = """
 scanBuffer(wb, 0, wb.byteLength, "wasm", mWasmF[wi].id, "wasm#" + mWasmF[wi].id, "auto", "exact", baseVal, 0, "", { bytes: [], mask: [] }, rawCands, 120, mWasmF[wi].ref, deadF, flagsF);
 }
 scanStorage("auto", "exact", baseVal, 0, String(baseVal), rawCands, 160);
@@ -6668,27 +6742,9 @@ scanIdbCacheForHits("auto", "exact", baseVal, 0, String(baseVal), rawCands, 260)
 scanWorkerMsgEntries("auto", "exact", baseVal, 0, String(baseVal), rawCands, 280);
 collectJsAndTypedArrays("auto", "exact", baseVal, 0, String(baseVal), { bytes: [], mask: [] }, rawCands, 340, seenBufsF, deadF, flagsF);
 
-// Scaled candidates (e.g. raw x100 fixed-point <-> HUD display)
-var scaleSpecs = [[10, "x10"], [100, "x100"], [1000, "x1000"], [0.1, "/10"], [0.01, "/100"], [0.001, "/1000"]];
+// Fast O(1) single-pass scaled candidates (x10, x100, x1000, /10, /100, /1000)
 if (baseVal !== 0 && !flagsF.timedOut) {
-for (var si = 0; si < scaleSpecs.length && rawCands.length < 400 && !flagsF.timedOut; si++) {
-var sf = scaleSpecs[si][0], sl = scaleSpecs[si][1];
-var stg = baseVal * sf;
-if (!Number.isFinite(stg) || Math.abs(stg) < 1 || Math.abs(stg) > 9007199254740991) continue;
-if (sf < 1 && Math.abs(stg - Math.round(stg)) > 0.001) continue;
-var scOut = [];
-var scSeen = new WeakSet();
-for (var sw = 0; sw < mWasmF.length && scOut.length < 16; sw++) {
-var swb2 = mWasmF[sw].mem.buffer; scSeen.add(swb2);
-scanBuffer(swb2, 0, swb2.byteLength, "wasm", mWasmF[sw].id, "wasm#" + mWasmF[sw].id, "auto", "exact", stg, 0, "", { bytes: [], mask: [] }, scOut, 16, mWasmF[sw].ref, deadF, flagsF);
-}
-collectJsAndTypedArrays("auto", "exact", stg, 0, "", { bytes: [], mask: [] }, scOut, 24, scSeen, deadF, flagsF);
-for (var sj = 0; sj < scOut.length; sj++) {
-scOut[sj]._flowScale = sf;
-scOut[sj]._flowRel = sl;
-rawCands.push(scOut[sj]);
-}
-}
+collectScaledTargetsSinglePass(baseVal, mWasmF, rawCands, 400, deadF, flagsF);
 }
 
 // Build deduplicated node cluster (always include target first)
@@ -6712,9 +6768,6 @@ if (bestW) wCat = bestW.category;
 }
 nodeMap.set(recN.id, {
 localId: recN.id,
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_13 = """
 addr: qualifyId(recN.id),
 rec: recN,
 kind: recN.kind,

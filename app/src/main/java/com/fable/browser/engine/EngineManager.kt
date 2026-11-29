@@ -93,6 +93,17 @@ class EngineManager @Inject constructor(
             .largeKeepaliveFactor(4)
 
         writeEngineConfig()?.let { builder.configFilePath(it) }
+        // Seed initial pref signature from the flags just written into gecko-config.yaml to avoid 60+ redundant startup setGeckoPref IPC calls
+        runCatching {
+            val flags = engineFlags.all
+            if (flags.isNotEmpty()) {
+                val initPrivacy = privacyPrefs(null).map { (k, def) -> k to (flags[k] as? Boolean ?: def) }
+                val initFeatures = featurePrefs(null).map { (k, def) -> k to (flags[k] as? Boolean ?: def) }
+                val initInts = intPrefs(null).map { (k, def) -> k to (flags[k] as? Int ?: def) }
+                val initStrings = stringPrefs(null).map { (k, def) -> k to (flags[k] as? String ?: def) }
+                appliedPrefs = listOf(initPrivacy, initFeatures, initInts, initStrings)
+            }
+        }
 
         val runtime = GeckoRuntime.create(context, builder.build())
         runCatching { runtime.setAutocompleteStorageDelegate(passwordManager) }

@@ -142,13 +142,13 @@ object FableWebGpuManager {
     }
 
     @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface", "RequiresFeature")
-    fun installDocumentStartBootstrap(webView: WebView, script: String) {
-        runCatching {
+    fun installDocumentStartBootstrap(webView: WebView, script: String): Boolean {
+        return runCatching {
             if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                 val prevScript = webView.getTag(DOC_START_SCRIPT_TAG) as? String
                 val existing = webView.getTag(DOC_START_HANDLE_TAG) as? androidx.webkit.ScriptHandler
                 if (prevScript == script && (existing != null || script.isBlank())) {
-                    return
+                    return@runCatching true
                 }
                 existing?.remove()
                 if (script.isBlank()) {
@@ -159,8 +159,11 @@ object FableWebGpuManager {
                     webView.setTag(DOC_START_HANDLE_TAG, handle)
                     webView.setTag(DOC_START_SCRIPT_TAG, script)
                 }
+                true
+            } else {
+                false
             }
-        }
+        }.getOrDefault(false)
     }
 
     private const val DOC_START_HANDLE_TAG = 0x7F0B4601

@@ -695,6 +695,7 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
             }
             webViewClient = object : WebViewClient() {
                 @Volatile private var cachedDocHost: String? = null
+                @Volatile private var docStartBootstrapInstalled: Boolean = false
 
                 override fun shouldInterceptRequest(
                     view: WebView,
@@ -826,15 +827,23 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
                         tab.resetBlocked()
                         tab.hybridCookieSyncHandler?.invoke(url)
                     }
-                    NativeFastEngine.setGameBoost(true)
+                    val isPureGameStart = HybridEngineBridge.isPure3dGameUrl(url.orEmpty())
+                    NativeFastEngine.setGameBoost(isPureGameStart)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        runCatching { view.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false) }
+                    }
                     HighRefreshRateEnforcer.applyToViewTree(view)
                     tab.updateLoading(true)
                     tab.updateCanGoBack(view.canGoBack())
                     tab.updateCanGoForward(view.canGoForward())
                     val boot = tab.hybridBootstrapProvider?.invoke(url.orEmpty()).orEmpty()
                     if (boot.isNotEmpty()) {
-                        com.fable.browser.engine.FableWebGpuManager.installDocumentStartBootstrap(view, boot)
-                        runCatching { view.evaluateJavascript(boot, null) }
+                        val installed = com.fable.browser.engine.FableWebGpuManager.installDocumentStartBootstrap(view, boot)
+                        docStartBootstrapInstalled = installed
+                        // Only evaluate directly if DOCUMENT_START_SCRIPT is unavailable or this is the very first navigation before doc_start ran
+                        if (!installed) {
+                            runCatching { view.evaluateJavascript(boot, null) }
+                        }
                     }
                 }
 
@@ -861,11 +870,23 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
                     tab.updateProgress(100)
                     tab.updateCanGoBack(view.canGoBack())
                     tab.updateCanGoForward(view.canGoForward())
-                    NativeFastEngine.setGameBoost(true)
+                    val isPureGameFin = HybridEngineBridge.isPure3dGameUrl(url.orEmpty())
+                    NativeFastEngine.setGameBoost(isPureGameFin)
                     HighRefreshRateEnforcer.applyToViewTree(view)
-                    val boot = tab.hybridBootstrapProvider?.invoke(url.orEmpty()).orEmpty()
-                    if (boot.isNotEmpty()) {
-                        runCatching { view.evaluateJavascript(boot, null) }
+                    if (!docStartBootstrapInstalled) {
+                        val boot = tab.hybridBootstrapProvider?.invoke(url.orEmpty()).orEmpty()
+                        if (boot.isNotEmpty()) {
+                            runCatching { view.evaluateJavascript(boot, null) }
+                        }
+                    } else {
+                        // Tiny 90-byte safety fallback only if page loaded before document_start was registered on the initial blank WebView
+                        val curUrlStr = url.orEmpty()
+                        view.evaluateJavascript("(function(){return window.__fableHybridBootstrapped?1:0;})()") { res ->
+                            if (res != "1") {
+                                val boot = tab.hybridBootstrapProvider?.invoke(curUrlStr).orEmpty()
+                                if (boot.isNotEmpty()) runCatching { view.evaluateJavascript(boot, null) }
+                            }
+                        }
                     }
                     val zPct = tab.currentTextZoomPercent.coerceIn(50, 200)
                     if (zPct != 100) {
@@ -1438,8 +1459,10 @@ fun GeckoViewHost(
                 HighRefreshRateEnforcer.applyToViewTree(container, desiredRate)
             }
             val target = session
-            val boostOn = hybridBlink && !tab.ecoBoostDisabled && !HybridEngineBridge.isBenchmarkUrl(currentUrl)
-            FableUnifiedEngine.setFrameMonitorActive(boostOn)
+            val isPureGameNow = HybridEngineBridge.isPure3dGameUrl(currentUrl)
+            val boostOn = hybridBlink && !tab.ecoBoostDisabled && isPureGameNow
+            val monitorNeeded = com.fable.browser.engine.PerformanceTelemetry.hudEnabled || boostOn
+            FableUnifiedEngine.setFrameMonitorActive(monitorNeeded)
             if (container.lastAppliedBoost != boostOn) {
                 container.lastAppliedBoost = boostOn
                 NativeFastEngine.setGameBoost(boostOn)

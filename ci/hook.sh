@@ -544,6 +544,124 @@ CE_TITAN_HTML = """<!doctype html><html><head><meta charset="utf-8"><title>Fable
 
 
 
+
+FABLE_BENCH_HTML = """<!doctype html><html><head><meta charset="utf-8"><title>Fable Full-Stack Browser Benchmark</title>
+<style>
+body{font-family:sans-serif;margin:8px}
+.row{display:flex;justify-content:space-between;padding:2px 4px;border-bottom:1px solid #eee}
+.done{text-decoration:line-through;opacity:.6}
+</style></head>
+<body>
+<div id="app"></div>
+<canvas id="c2d" width="320" height="180"></canvas>
+<canvas id="glc" width="256" height="256"></canvas>
+<pre id="out">running...</pre>
+<script>
+(function() {
+  const qs = new URLSearchParams(location.search);
+  const eng = qs.get("eng") || "unknown";
+  function benchDom() {
+    const app = document.getElementById("app");
+    const t0 = performance.now();
+    for (let round = 0; round < 6; round++) {
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < 120; i++) {
+        const d = document.createElement("div");
+        d.className = "row";
+        d.innerHTML = "<span>Item " + round + "-" + i + "</span><b>" + (i * 3) + "</b>";
+        frag.appendChild(d);
+      }
+      app.appendChild(frag);
+      const rows = app.children;
+      let hSum = 0;
+      for (let i = 0; i < rows.length; i += 2) rows[i].classList.add("done");
+      hSum += app.offsetHeight;
+      for (let i = rows.length - 1; i >= 0; i--) if (i % 3 === 0) app.removeChild(rows[i]);
+      hSum += app.offsetHeight;
+      app.textContent = "";
+    }
+    return +(performance.now() - t0).toFixed(2);
+  }
+  function benchJs() {
+    const t0 = performance.now();
+    let acc = 0;
+    for (let r = 0; r < 12; r++) {
+      const arr = [];
+      for (let i = 0; i < 600; i++) arr.push({ id: i, score: ((i * 2654435761) >>> 0) % 10000, tag: "t" + (i & 15) });
+      arr.sort((a, b) => a.score - b.score);
+      const raw = JSON.stringify(arr);
+      const parsed = JSON.parse(raw);
+      for (let i = 0; i < parsed.length; i++) acc += parsed[i].score;
+    }
+    return +(performance.now() - t0).toFixed(2);
+  }
+  function benchCanvas2d() {
+    const cv = document.getElementById("c2d");
+    const ctx = cv.getContext("2d");
+    const t0 = performance.now();
+    for (let f = 0; f < 10; f++) {
+      ctx.clearRect(0, 0, 320, 180);
+      for (let i = 0; i < 200; i++) {
+        ctx.fillStyle = "hsl(" + ((i * 7 + f * 13) % 360) + ",70%,50%)";
+        ctx.fillRect((i * 19 + f * 5) % 300, (i * 11 + f * 3) % 160, 18, 14);
+      }
+      ctx.fillStyle = "#000";
+      ctx.fillText("Frame " + f, 10, 20);
+    }
+    return +(performance.now() - t0).toFixed(2);
+  }
+  function benchWebGl() {
+    const cv = document.getElementById("glc");
+    const t0 = performance.now();
+    const gl = cv.getContext("webgl2") || cv.getContext("webgl");
+    if (!gl) return -1;
+    const vs = gl.createShader(gl.VERTEX_SHADER);
+    gl.shaderSource(vs, "attribute vec2 p; void main(){ gl_Position=vec4(p,0.0,1.0); }");
+    gl.compileShader(vs);
+    const fs = gl.createShader(gl.FRAGMENT_SHADER);
+    gl.shaderSource(fs, "precision mediump float; uniform vec4 c; void main(){ gl_FragColor=c; }");
+    gl.compileShader(fs);
+    const pr = gl.createProgram();
+    gl.attachShader(pr, vs); gl.attachShader(pr, fs); gl.linkProgram(pr); gl.useProgram(pr);
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-0.8,-0.8, 0.8,-0.8, 0.0,0.8]), gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(pr, "p");
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    const cLoc = gl.getUniformLocation(pr, "c");
+    for (let i = 0; i < 120; i++) {
+      gl.uniform4f(cLoc, (i % 10) / 10, 0.4, 0.8, 1.0);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+    gl.finish();
+    return +(performance.now() - t0).toFixed(2);
+  }
+  function benchWasm() {
+    const t0 = performance.now();
+    // Minimal valid WASM module: export func f(n: i32) -> i32 summing 0..n
+    const bytes = new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,3,2,1,0,7,5,1,1,102,0,0,10,38,1,36,1,2,127,65,0,33,1,65,0,33,2,3,64,32,2,32,1,106,33,2,32,1,65,1,106,34,1,32,0,73,13,0,11,32,2,11]);
+    const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes));
+    let s = 0;
+    for (let r = 0; r < 10; r++) s += inst.exports.f(100000);
+    return +(performance.now() - t0).toFixed(2);
+  }
+  setTimeout(function() {
+    const domMs = benchDom();
+    const jsMs = benchJs();
+    const c2dMs = benchCanvas2d();
+    const glMs = benchWebGl();
+    const wasmMs = benchWasm();
+    const totalMs = +(domMs + jsMs + c2dMs + Math.max(0, glMs) + wasmMs).toFixed(2);
+    const score = +(10000 / Math.max(1, totalMs)).toFixed(2);
+    const q = "eng=" + encodeURIComponent(eng) + "&domMs=" + domMs + "&jsMs=" + jsMs +
+      "&c2dMs=" + c2dMs + "&glMs=" + glMs + "&wasmMs=" + wasmMs + "&totalMs=" + totalMs + "&score=" + score;
+    document.getElementById("out").textContent = q;
+    fetch("/fable-bench-done?" + q).catch(() => {});
+  }, 300);
+})();
+</script></body></html>"""
+
 CE_VALKYRIE_HTML = """<!doctype html><html><head><meta charset="utf-8"><title>Fable CE v72 VALKYRIE Lab</title></head>
 <body>
 <span id="valk-hud">54321</span>
@@ -879,6 +997,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif p == "/ce-valkyrie-probe":
             print(f"CE_VALKYRIE_PROBE q={parsed.query}", flush=True)
             self._send(200, "application/json", b'{"ok":true}')
+        elif p == "/fable-bench.html":
+            self._send(200, "text/html; charset=utf-8", FABLE_BENCH_HTML.encode())
+        elif p == "/fable-bench-done":
+            print(f"FABLE_BENCH_DONE q={parsed.query}", flush=True)
+            self._send(200, "application/json", b'{"ok":true}')
         elif p == "/mem-probe":
             print(f"MEM_PROBE q={parsed.query}", flush=True)
             self._send(200, "application/json", b'{"ok":true}')
@@ -1031,6 +1154,24 @@ sleep 14; step "load local multi-asset page (Blink Combined)"; shot 3-blink-page
 adb shell am start -n "$ACT" --ez fable_perf_dump true >/dev/null 2>&1 || true
 sleep 2
 adb shell dumpsys gfxinfo "$PKG" > "$ART/gfxinfo.txt" 2>/dev/null || true
+
+log "Phase 2b: Full-Stack Browser Benchmark (DOM/JS/Canvas2D/WebGL/WASM on GeckoView & Blink) + Memory Trim + Speedometer 3.1"
+timeout 90 adb shell "am start -W -a android.intent.action.VIEW -d 'http://127.0.0.1:18080/fable-bench.html?eng=gecko' --ez fable_reuse_tab true -n '$ACT'" >> "$ART/nav.txt" 2>&1
+sleep 7; step "FableBench full-stack benchmark (GeckoView)"
+timeout 90 adb shell "am start -W -a android.intent.action.VIEW -d 'http://127.0.0.1:18080/fable-bench.html?eng=blink' --ez fable_reuse_tab true --ez fable_hybrid true -n '$ACT'" >> "$ART/nav.txt" 2>&1
+sleep 7; step "FableBench full-stack benchmark (Blink x Gecko)"
+
+# Open 2 extra Blink tabs, then trigger TRIM_MEMORY_RUNNING_CRITICAL and verify background Blink eviction!
+timeout 90 adb shell "am start -W -a android.intent.action.VIEW -d 'http://127.0.0.1:18080/index.html?bg=1' --ez fable_hybrid true -n '$ACT'" >> "$ART/nav.txt" 2>&1
+sleep 3
+timeout 90 adb shell "am start -W -a android.intent.action.VIEW -d 'http://127.0.0.1:18080/index.html?bg=2' --ez fable_hybrid true -n '$ACT'" >> "$ART/nav.txt" 2>&1
+sleep 3
+adb shell am start -n "$ACT" --ez fable_test_mem_trim true >/dev/null 2>&1 || true
+sleep 2; step "background Blink WebView trim & eviction self-check"
+
+# Live Speedometer 3.1 public benchmark probe on Blink x Gecko (75s window)
+adb shell am start -n "$ACT" --ez fable_test_speedometer true --es fable_test_speedometer_url "https://browserbench.org/Speedometer3.1/" >/dev/null 2>&1 || true
+sleep 78; step "Speedometer 3.1 live benchmark probe (Blink x Gecko)"
 
 log "Phase 3: Privacy ON vs OFF Verification"
 timeout 90 adb shell "am start -W -a android.intent.action.VIEW -d 'http://127.0.0.1:18080/privacy.html?utm_source=ci_on&fbclid=abc123&keep=1' -n '$ACT'" >> "$ART/nav.txt" 2>&1
@@ -1447,6 +1588,13 @@ echo "$MEM_VALK_GECKO" | grep -q 'engine=GeckoView valkyrieOk=true' || { OVERALL
 echo "$MEM_VALK_BLINK" | grep -q 'engine=Blink x Gecko valkyrieOk=true' || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} mem-valkyrie-blink(${MEM_VALK_BLINK:-missing})"; }
 grep -q 'CE_VALKYRIE_PROBE q=tag=valkyrie_gecko&stealth=true&b64=999888&keep=valk_ok&uri=777555' "$ART/server.log" || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} mem-valkyrie-gecko-probe"; }
 grep -q 'CE_VALKYRIE_PROBE q=tag=valkyrie_blink&stealth=true&b64=999888&keep=valk_ok&uri=777555' "$ART/server.log" || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} mem-valkyrie-blink-probe"; }
+BENCH_GECKO="$(grep 'FABLE_BENCH_DONE q=eng=gecko' "$ART/server.log" | tail -n 1 || true)"
+BENCH_BLINK="$(grep 'FABLE_BENCH_DONE q=eng=blink' "$ART/server.log" | tail -n 1 || true)"
+MEM_TRIM_LINE="$(grep 'FABLE-MEM-TRIM' "$ART/logcat.txt" | tail -n 1 || true)"
+SPEEDO_LINES="$(grep 'FABLE-SPEEDOMETER' "$ART/logcat.txt" | tail -n 6 || true)"
+[ -n "$BENCH_GECKO" ] || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} fable-bench-gecko"; }
+[ -n "$BENCH_BLINK" ] || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} fable-bench-blink"; }
+echo "$MEM_TRIM_LINE" | grep -q 'trimOk=true' || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} mem-trim(${MEM_TRIM_LINE:-missing})"; }
 [ "${GAME_AUDIT_COUNT:-0}" -ge 160 ] || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} crazygames-matrix-short(${GAME_AUDIT_COUNT:-0}/200)"; }
 GAME_AUDIT_SUMMARY="$(python3 - "$ART/logcat.txt" <<'PYGA'
 import re, sys, statistics
@@ -1527,6 +1675,14 @@ VERDICT="PASS"
   echo "### Cold Start (am start -W)"
   echo '```'
   grep -E "Status|LaunchState|TotalTime|WaitTime" "$ART/cold-start-1.txt" || true
+  echo '```'
+  echo "### Browser Benchmarks (FableBench + Speedometer 3.1 + Memory Trim)"
+  echo '```'
+  echo "FableBench Gecko: ${BENCH_GECKO:-(none)}"
+  echo "FableBench Blink: ${BENCH_BLINK:-(none)}"
+  echo "Memory Trim:      ${MEM_TRIM_LINE:-(none)}"
+  echo "--- Speedometer 3.1 Live ---"
+  echo "${SPEEDO_LINES:-(none)}"
   echo '```'
   echo "### Performance Telemetry (FABLE-PERF + gfxinfo)"
   echo '```'

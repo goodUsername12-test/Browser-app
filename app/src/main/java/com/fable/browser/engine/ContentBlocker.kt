@@ -106,6 +106,7 @@ class ContentBlocker @Inject constructor(@ApplicationContext private val context
     data class FilterList(val file: String, val title: String, val url: String)
 
     @Volatile private var filters: FilterSet? = null
+    @Volatile private var cachedRulesJson: JSONObject? = null
     private val loadLock = Mutex()
     private val updateLock = Mutex()
 
@@ -117,6 +118,7 @@ class ContentBlocker @Inject constructor(@ApplicationContext private val context
                 val builder = Builder()
                 LISTS.forEach { list -> readList(list.file)?.let { builder.add(it) } }
                 filters = builder.build()
+                cachedRulesJson = null
             }
         }
     }
@@ -149,6 +151,7 @@ class ContentBlocker @Inject constructor(@ApplicationContext private val context
                     LISTS.forEach { list -> readList(list.file)?.let { builder.add(it) } }
                     val fresh = builder.build()
                     filters = fresh
+                    cachedRulesJson = null
                     fresh.ruleCount
                 }
             }
@@ -205,8 +208,9 @@ class ContentBlocker @Inject constructor(@ApplicationContext private val context
     fun cosmeticCount(): Int = filters?.cosmeticCount ?: 0
 
     fun rulesJson(): JSONObject {
+        cachedRulesJson?.let { return it }
         val f = filters
-        return JSONObject().apply {
+        val built = JSONObject().apply {
             put("type", "rules")
             put("blockedDomains", JSONArray(f?.blockedDomains?.toList() ?: emptyList<String>()))
             put("blockedSubstrings", JSONArray(f?.blockedSubstrings ?: emptyList<String>()))
@@ -221,6 +225,8 @@ class ContentBlocker @Inject constructor(@ApplicationContext private val context
             put("cosmeticExceptions", exceptions)
             put("genericHideDomains", JSONArray(f?.genericHideDomains?.toList() ?: emptyList<String>()))
         }
+        if (f != null) cachedRulesJson = built
+        return built
     }
 
     private class Builder {

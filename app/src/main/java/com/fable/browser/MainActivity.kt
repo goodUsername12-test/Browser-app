@@ -349,6 +349,53 @@ class MainActivity : FragmentActivity() {
                     intent.getBooleanExtra("fable_perf_dump", false) -> {
                         com.fable.browser.engine.PerformanceTelemetry.dumpSummary("debug_intent")
                     }
+                    intent.getBooleanExtra("fable_test_mem_trim", false) -> {
+                        lifecycleScope.launch {
+                            val heapBefore = ((Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1024L * 1024L)).toInt()
+                            val retBefore = tabManager.retainedBlinkCount()
+                            val totalTabsBefore = tabManager.tabs.value.size
+                            tabManager.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+                            kotlinx.coroutines.delay(350)
+                            val retAfter = tabManager.retainedBlinkCount()
+                            val heapAfter = ((Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1024L * 1024L)).toInt()
+                            val okTrim = (retAfter <= 1) && (retBefore == 0 || retAfter < retBefore || totalTabsBefore <= 1)
+                            android.util.Log.i(
+                                "FABLE-MEM-TRIM",
+                                "trimOk=$okTrim tabs=$totalTabsBefore retBefore=$retBefore retAfter=$retAfter heapBeforeMb=$heapBefore heapAfterMb=$heapAfter"
+                            )
+                        }
+                    }
+                    intent.getBooleanExtra("fable_test_speedometer", false) -> {
+                        lifecycleScope.launch {
+                            val urlSp = intent.getStringExtra("fable_test_speedometer_url") ?: "https://browserbench.org/Speedometer3.1/"
+                            val tab = tabManager.activeTab
+                            if (tab != null) {
+                                tab.manualHybridOverride = true
+                                tab.updateHybridBlink(true)
+                                tabManager.loadUrl(urlSp)
+                                kotlinx.coroutines.delay(5500)
+                                val wv = tab.retainedBlinkView
+                                if (wv != null) {
+                                    wv.evaluateJavascript(
+                                        "(function(){try{var b=document.querySelector('button.start-tests-button')||document.querySelector('button');if(b){b.click();return 'clicked:'+(b.textContent||'').trim();}return 'no-btn:'+document.title;}catch(e){return 'err:'+e;}})()"
+                                    ) { res ->
+                                        android.util.Log.i("FABLE-SPEEDOMETER", "start=$res url=$urlSp")
+                                    }
+                                    for (tick in 1..14) {
+                                        kotlinx.coroutines.delay(5000)
+                                        val heapMb = ((Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1024L * 1024L)).toInt()
+                                        wv.evaluateJavascript(
+                                            "(function(){try{var r=document.getElementById('result-number');var p=document.getElementById('progress-completed')||document.getElementById('info-label')||document.querySelector('.progress');var s=r?(r.textContent||'').trim():'';var pt=p?(p.textContent||'').trim():'';var st=(window.benchmarkClient&&window.benchmarkClient._metrics&&window.benchmarkClient._metrics.Score)?window.benchmarkClient._metrics.Score.mean:'';return JSON.stringify({title:document.title,score:s||String(st||''),progress:pt.slice(0,60),url:location.href});}catch(e){return 'err:'+e;}})()"
+                                        ) { res ->
+                                            android.util.Log.i("FABLE-SPEEDOMETER", "tick=$tick heapMb=$heapMb state=$res")
+                                        }
+                                    }
+                                } else {
+                                    android.util.Log.i("FABLE-SPEEDOMETER", "status=no-blink-webview")
+                                }
+                            }
+                        }
+                    }
                     intent.hasExtra("fable_test_adblock") -> {
                         val on = intent.getBooleanExtra("fable_test_adblock", true)
                         lifecycleScope.launch {
@@ -1265,11 +1312,12 @@ class MainActivity : FragmentActivity() {
                                     memoryEngineManager.addToWatch(uriHit, "ValkUri")
                                     val wUriF = memoryEngineManager.state.value.watchList.lastOrNull()
                                     if (wB64F != null && wUriF != null) {
-                                        memoryEngineManager.setWatchValue(wB64F.id, "999888")
-                                        memoryEngineManager.setWatchValue(wUriF.id, "777555")
-                                        kotlinx.coroutines.delay(300)
+                                        // Engage freeze trap FIRST so the 220ms page tick cannot race between write and lock, then update frozen target atomically!
                                         memoryEngineManager.toggleWatchFreeze(wB64F.id)
                                         memoryEngineManager.toggleWatchFreeze(wUriF.id)
+                                        kotlinx.coroutines.delay(180)
+                                        memoryEngineManager.setWatchValue(wB64F.id, "999888")
+                                        memoryEngineManager.setWatchValue(wUriF.id, "777555")
                                         kotlinx.coroutines.delay(1400)
                                         val wlF = memoryEngineManager.state.value.watchList
                                         val fB = wlF.firstOrNull { it.id == wB64F.id }

@@ -4054,7 +4054,13 @@ if (dN && (("value" in dN && !dN.writable) || (!("value" in dN) && typeof dN.set
 out.push({ id: "js:" + (cur.depth === 0 ? k : (cur.path + "." + k)), kind: "js", objRef: mkRef(obj), key: k, dt: Number.isInteger(val) ? "i32" : "f64", prev: val });
 } else if (tv === "object" && val !== null) {
 if (cur.depth >= 12 || SKIP_SUBTREE_KEYS.has(k)) continue;
-if (needCheckDesc && (INTERNAL_KEY_RE.test(k) || SENSITIVE_KEY_RE.test(k))) continue;
+if (needCheckDesc) {
+if (INTERNAL_KEY_RE.test(k) || SENSITIVE_KEY_RE.test(k)) continue;
+try {
+var dObj = Object.getOwnPropertyDescriptor(obj, k);
+if (dObj && !("value" in dObj) && typeof dObj.set !== "function") continue;
+} catch (_) { continue; }
+}
 try {
 if (!visited.has(val)) {
 if (cur.depth === 0 && WRAPPER_PATH_RE.test(k)) {
@@ -4441,6 +4447,9 @@ out.push({
 id: labelPrefix + "+0x" + off2.toString(16).toUpperCase() + ":i32^@0x" + koff.toString(16).toUpperCase(),
 kind: kind, bufIdx: bufIdx, memRef: memRef, abRef: abRef,
 off: off2, dt: "i32", len: 4, prev: targetI32 | 0, scale: 0,
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_8 = """
 xorMode: 2, xorKey: needK, xorKeyOff: koff
 });
 break;
@@ -4448,9 +4457,6 @@ break;
 }
 }
 }
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_8 = """
 function scanJsSpecial(mode, gq, targetI32, hasExplicitKey, explicitKey, out, cap, scannedBufs, deadlineMs, stateFlags) {
 var visited = new WeakSet();
 var queue = [{ obj: window, path: "window", depth: 0 }];

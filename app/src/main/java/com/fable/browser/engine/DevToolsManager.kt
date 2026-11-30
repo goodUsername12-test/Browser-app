@@ -1177,17 +1177,28 @@ class DevToolsManager @Inject constructor(
         val secOk = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "security_inspect"))).optBoolean("ok", false) }.getOrDefault(false)
         val audOk = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "audit_run"))).optBoolean("ok", false) }.getOrDefault(false)
 
+        // Network URL block rule + clear verification
+        val blkAdd = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "network_block").put("pattern", "blocked-tracker-test"))) }.getOrNull()
+        val blkClr = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "network_block").put("clear", true))) }.getOrNull()
+        val netBlockOk = (blkAdd?.optJSONArray("blockedPatterns")?.length() ?: 0) == 1 &&
+            (blkClr?.optJSONArray("blockedPatterns")?.length() ?: -1) == 0
+
+        // Recorder replay verification
+        val recSteps = JSONArray().put(JSONObject().put("action", "click").put("selector", "#dt-badge").put("value", ""))
+        val recRep = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "recorder_replay").put("steps", recSteps))) }.getOrNull()
+        val recOk = recRep?.optBoolean("ok", false) == true && recRep.optInt("ran", 0) == 1
+
         // Clean teardown (destroy) — verifies DevTools detaches cleanly with zero leftover listeners/hooks!
         val destObj = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "destroy"))) }.getOrNull()
         val destroyOk = destObj?.optBoolean("destroyed", false) == true
 
         val allOk = attachOk && fpClean && riskOk && obsBlockOk && previewOk && commitOk && rollbackOk &&
-            domOk && heapOk && netOk && srcOk && stoOk && perfOk && gfxOk && secOk && audOk && destroyOk
+            domOk && heapOk && netOk && netBlockOk && srcOk && stoOk && perfOk && gfxOk && secOk && audOk && recOk && destroyOk
 
         return "scope=$scopeName engine=$engLabel dtOk=$allOk attach=$attachOk fpClean=$fpClean " +
             "risk=$riskOk obsBlk=$obsBlockOk preview=$previewOk(diffs=$prevDiffs) commit=$commitOk rollback=$rollbackOk " +
             "dom=$domOk heapCpp=$heapOk(dObj=${diff?.optLong("deltaObjects") ?: 0},det=${idxS2?.optLong("detachedDom") ?: 0}) " +
-            "panels=${netOk && srcOk && stoOk && perfOk && gfxOk && secOk && audOk} destroy=$destroyOk"
+            "netBlk=$netBlockOk rec=$recOk panels=${netOk && srcOk && stoOk && perfOk && gfxOk && secOk && audOk} destroy=$destroyOk"
     }
 
     private fun parseDiffs(arr: JSONArray?): List<DevToolsDiffRow> {

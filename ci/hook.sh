@@ -1534,8 +1534,15 @@ grep -q 'FABLE-PRIVACY-PROBE.*"gpc":false.*"hasHybridMarker":true.*"hasBattery":
 SPEED_CHECK="$(python3 - "$ART/server.log" <<'PYSPEED'
 import re, sys
 txt = open(sys.argv[1]).read()
-starts = {m.group(1): float(m.group(2)) for m in re.finditer(r'SPEED_START tag=(\S+) ts=([0-9.]+)', txt)}
+starts_list = {}
+for m in re.finditer(r'SPEED_START tag=(\S+) ts=([0-9.]+)', txt):
+    starts_list.setdefault(m.group(1), []).append(float(m.group(2)))
 dones = {m.group(1): (float(m.group(2)), m.group(3)) for m in re.finditer(r'SPEED_DONE tag=(\S+) ts=([0-9.]+) q=(\S+)', txt)}
+starts = {}
+for tag, (dts, _q) in dones.items():
+    cands = [s for s in starts_list.get(tag, []) if s <= dts + 0.05]
+    if cands:
+        starts[tag] = cands[-1]
 errs = []
 def check(tag, min_dt, max_dt, anim_sub=None, require_stealth=True):
     if tag not in dones or tag not in starts:

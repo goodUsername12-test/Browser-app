@@ -49,7 +49,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -370,6 +372,7 @@ private fun DevToolsMainContent(
 @Composable
 private fun ConsolePanel(state: DevToolsUiState, manager: DevToolsManager) {
     var input by rememberSaveable { mutableStateOf("") }
+    val clipboard = LocalClipboardManager.current
 
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
         // Execution Mode selector + Level Filter + Clear
@@ -481,6 +484,7 @@ private fun ConsolePanel(state: DevToolsUiState, manager: DevToolsManager) {
                         Modifier
                             .fillMaxWidth()
                             .border(0.5.dp, DtBorder.copy(alpha = 0.4f), RoundedCornerShape(4.dp))
+                            .clickable { clipboard.setText(AnnotatedString(log.text)) }
                             .padding(4.dp)
                     ) {
                         Text(log.text, color = col, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
@@ -763,6 +767,7 @@ private fun NetworkPanel(state: DevToolsUiState, manager: DevToolsManager) {
 
 @Composable
 private fun SourcesPanel(state: DevToolsUiState, manager: DevToolsManager) {
+    val clipboard = LocalClipboardManager.current
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         state.selectedSource?.let { src ->
             Column(
@@ -776,6 +781,8 @@ private fun SourcesPanel(state: DevToolsUiState, manager: DevToolsManager) {
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("${src.kind} · ${src.url}", color = DtBlue, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    DtChip("Copy", DtGreen, false) { clipboard.setText(AnnotatedString(src.preview.ifBlank { src.url })) }
+                    Spacer(Modifier.width(4.dp))
                     DtChip("Close", DtSub, false) { manager.selectSource(null) }
                 }
                 Text(

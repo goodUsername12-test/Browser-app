@@ -127,6 +127,27 @@ class ProxyConfig @Inject constructor(
         }
     }
 
+    suspend fun executeDevToolsCommand(cmd: JSONObject): String {
+        val p = port ?: return "{\"ok\":false,\"error\":\"GeckoView extension port not connected\"}"
+        val reqId = java.util.UUID.randomUUID().toString()
+        val deferred = CompletableDeferred<String>()
+        pendingMemCalls[reqId] = deferred
+        scope.launch {
+            runCatching {
+                p.postMessage(JSONObject().apply {
+                    put("type", "devtools-cmd")
+                    put("reqId", reqId)
+                    put("cmd", cmd)
+                })
+            }.onFailure {
+                pendingMemCalls.remove(reqId)?.complete("{\"ok\":false,\"error\":\"Failed to send GeckoView DevTools command\"}")
+            }
+        }
+        val res = withTimeoutOrNull(8_000L) { deferred.await() }
+        pendingMemCalls.remove(reqId)
+        return res ?: "{\"ok\":false,\"error\":\"GeckoView DevTools command timed out\"}"
+    }
+
     suspend fun executeMemoryCommand(cmd: JSONObject): String {
         val p = port ?: return "{\"ok\":false,\"error\":\"GeckoView extension port not connected\"}"
         val reqId = java.util.UUID.randomUUID().toString()

@@ -480,6 +480,59 @@ async function handleMemCommand(msg) {
   }
 }
 
+const DT_CHANNEL = "_fdt_ch_9a7e4c";
+
+async function handleDevToolsCommand(msg) {
+  const reqId = String(msg.reqId || "");
+  const cmd = msg.cmd || { op: "ping" };
+  try {
+    const activeTabs = await browser.tabs.query({ active: true });
+    let tab = activeTabs && activeTabs.length ? activeTabs[0] : null;
+    if (!tab) {
+      const all = await browser.tabs.query({});
+      tab = all && all.length ? all[all.length - 1] : null;
+    }
+    if (!tab || tab.id === undefined) {
+      postNative({ type: "mem-res", reqId, payload: JSON.stringify({ ok: false, error: "No active GeckoView tab" }) });
+      return;
+    }
+    const ch = JSON.stringify(DT_CHANNEL);
+    const chRet = JSON.stringify(DT_CHANNEL + "_ret");
+    const payloadStr = JSON.stringify(JSON.stringify(cmd));
+    const dispatchCode = `(function(){
+      var out = null;
+      var fn = function(ev){ out = ev.detail; };
+      window.addEventListener(${chRet}, fn);
+      try { window.dispatchEvent(new CustomEvent(${ch}, { detail: ${payloadStr} })); } catch(e) { out = JSON.stringify({ ok:false, error:String(e) }); }
+      window.removeEventListener(${chRet}, fn);
+      return out || JSON.stringify({ ok:false, error:"not_attached" });
+    })();`;
+    let results = null;
+    try {
+      results = await browser.tabs.executeScript(tab.id, { code: dispatchCode });
+    } catch (_) {}
+    let first = Array.isArray(results) && results.length ? results[0] : null;
+    const notAttached = !first || (typeof first === "string" && first.indexOf('"not_attached"') !== -1);
+    if (notAttached && cmd.op !== "destroy") {
+      try {
+        const cfgStr = JSON.stringify({ enabled: true, ch: DT_CHANNEL });
+        await browser.tabs.executeScript(tab.id, { code: "var __DT_CFG = " + cfgStr + ";" });
+        await browser.tabs.executeScript(tab.id, { file: "devtools_agent.js" });
+        results = await browser.tabs.executeScript(tab.id, { code: dispatchCode });
+        first = Array.isArray(results) && results.length ? results[0] : null;
+      } catch (e) {
+        first = JSON.stringify({ ok: false, error: "DevTools attach failed: " + String(e) });
+      }
+    }
+    if (cmd.op === "destroy") {
+      try { await browser.tabs.executeScript(tab.id, { code: "try{ delete window.__fableDtExtAttached; }catch(_){}" }); } catch (_) {}
+    }
+    postNative({ type: "mem-res", reqId, payload: typeof first === "string" ? first : JSON.stringify({ ok: false, error: "Empty DevTools response" }) });
+  } catch (e) {
+    postNative({ type: "mem-res", reqId, payload: JSON.stringify({ ok: false, error: String(e) }) });
+  }
+}
+
 function rebuildSupers() {
   const map = new Map();
   for (const s of Array.isArray(config.supers) ? config.supers : []) {
@@ -877,6 +930,10 @@ function onNativeMessage(msg) {
     }
     if (msg.type === "mem-cmd") {
       handleMemCommand(msg);
+      return;
+    }
+    if (msg.type === "devtools-cmd") {
+      handleDevToolsCommand(msg);
       return;
     }
     if (msg.type === "time-scale-update") {

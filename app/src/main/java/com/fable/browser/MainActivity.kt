@@ -54,6 +54,7 @@ class MainActivity : FragmentActivity() {
     @Inject lateinit var settingsStore: SettingsStore
     @Inject lateinit var cacheCleaner: CacheCleaner
     @Inject lateinit var memoryEngineManager: com.fable.browser.engine.MemoryEngineManager
+    @Inject lateinit var devToolsManager: com.fable.browser.engine.DevToolsManager
     @Inject lateinit var backupManager: com.fable.browser.data.backup.BackupManager
 
     private var displayListener: DisplayManager.DisplayListener? = null
@@ -453,6 +454,14 @@ class MainActivity : FragmentActivity() {
                             settingsStore.setTimeScaleMultiplierTenths(tenths)
                             settingsStore.setTimeScaleEnabled(on)
                             android.util.Log.i("FABLE-SPEED-TEST", "set enabled=$on tenths=$tenths")
+                        }
+                    }
+                    intent.getStringExtra("fable_test_devtools") != null -> {
+                        val scopeName = intent.getStringExtra("fable_test_devtools").orEmpty()
+                        lifecycleScope.launch {
+                            kotlinx.coroutines.delay(900)
+                            val line = devToolsManager.runAutomatedSelfCheck(scopeName)
+                            android.util.Log.i("FABLE-DEVTOOLS-CHECK", line)
                         }
                     }
                     intent.getBooleanExtra("fable_test_backup_selfcheck", false) -> {

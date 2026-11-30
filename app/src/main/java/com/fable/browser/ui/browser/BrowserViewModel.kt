@@ -45,9 +45,11 @@ class BrowserViewModel @Inject constructor(
     private val engineManager: EngineManager,
     private val activityBridge: ActivityBridge,
     private val biometricGate: BiometricGate,
-    val memoryEngineManager: com.fable.browser.engine.MemoryEngineManager
+    val memoryEngineManager: com.fable.browser.engine.MemoryEngineManager,
+    val devToolsManager: com.fable.browser.engine.DevToolsManager
 ) : ViewModel() {
     val memoryEngineState = memoryEngineManager.state
+    val devToolsState = devToolsManager.state
     val tabs: StateFlow<List<BrowserTab>> = tabManager.tabs
     val activeTabId: StateFlow<String?> = tabManager.activeTabId
     val isIncognito: StateFlow<Boolean> = tabManager.isIncognitoMode
@@ -352,6 +354,10 @@ class BrowserViewModel @Inject constructor(
 
     fun setMemoryEnginePanelExpanded(expanded: Boolean) {
         viewModelScope.launch { settingsStore.setMemoryEnginePanelExpanded(expanded) }
+    }
+
+    fun setDevToolsFloatingPos(x: Float, y: Float) {
+        viewModelScope.launch { settingsStore.setDevToolsFloatingPos(x, y) }
     }
 
     fun setMemoryEngineTimeoutSec(sec: Int) {

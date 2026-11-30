@@ -588,6 +588,30 @@ fun BrowserScreen(
         LaunchedEffect(url, loading, settings.memoryEngineEnabled) {
             viewModel.memoryEngineManager.onActiveTabPageStateChanged(url, loading)
         }
+        val devToolsState by viewModel.devToolsState.collectAsStateWithLifecycle()
+        LaunchedEffect(tab?.id, url, loading, devToolsState.isOpen) {
+            if (devToolsState.isOpen && !loading) {
+                viewModel.devToolsManager.onActiveTabChanged()
+            }
+        }
+        if (devToolsState.isOpen) {
+            com.fable.browser.ui.components.DevToolsHostOverlay(
+                state = devToolsState,
+                manager = viewModel.devToolsManager,
+                floatingPosX = settings.devToolsFloatingX,
+                floatingPosY = settings.devToolsFloatingY,
+                onFloatingPosChanged = viewModel::setDevToolsFloatingPos,
+                onOpenMemoryEngine = {
+                    viewModel.devToolsManager.close()
+                    if (!settings.memoryEngineEnabled) viewModel.setMemoryEngineEnabled(true)
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .imePadding()
+            )
+        }
         if (settings.memoryEngineEnabled && settings.memoryEngineShowPanel) {
             val memState by viewModel.memoryEngineState.collectAsStateWithLifecycle()
             com.fable.browser.ui.components.DraggableMemoryEnginePanel(
@@ -748,7 +772,9 @@ fun BrowserScreen(
             timeScaleRateLabel = com.fable.browser.engine.WebsiteSpeedEngine.formatTenths(settings.timeScaleMultiplierTenths),
             onToggleTimeScale = { viewModel.setTimeScaleEnabled(!settings.timeScaleEnabled) },
             memoryEngineEnabled = settings.memoryEngineEnabled,
-            onToggleMemoryEngine = { viewModel.setMemoryEngineEnabled(!settings.memoryEngineEnabled) }
+            onToggleMemoryEngine = { viewModel.setMemoryEngineEnabled(!settings.memoryEngineEnabled) },
+            devToolsOpen = devToolsState.isOpen,
+            onToggleDevTools = { viewModel.devToolsManager.toggle() }
         )
     }
 

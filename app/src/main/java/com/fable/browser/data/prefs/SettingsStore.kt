@@ -213,6 +213,9 @@ data class Settings(
     val isolateNativeBridge: Boolean = true,
     val proxyStripLeakHeaders: Boolean = true,
     val perfHudEnabled: Boolean = false,
+    val devToolsOpenMode: String = "bottom",
+    val devToolsFloatingX: Float = 0.04f,
+    val devToolsFloatingY: Float = 0.14f,
     val archiveIncludeCookies: Boolean = false,
     val archiveContinuousCapture: Boolean = true,
     val timeScaleEnabled: Boolean = false,
@@ -446,6 +449,9 @@ class SettingsStore @Inject constructor(@ApplicationContext private val context:
         val ISOLATE_NATIVE_BRIDGE = booleanPreferencesKey("isolate_native_bridge")
         val PROXY_STRIP_LEAK_HEADERS = booleanPreferencesKey("proxy_strip_leak_headers")
         val PERF_HUD_ENABLED = booleanPreferencesKey("perf_hud_enabled")
+        val DEVTOOLS_OPEN_MODE = stringPreferencesKey("devtools_open_mode")
+        val DEVTOOLS_FLOAT_X = floatPreferencesKey("devtools_float_x")
+        val DEVTOOLS_FLOAT_Y = floatPreferencesKey("devtools_float_y")
         val ARCHIVE_INCLUDE_COOKIES = booleanPreferencesKey("archive_include_cookies")
         val ARCHIVE_CONTINUOUS_CAPTURE = booleanPreferencesKey("archive_continuous_capture")
         val TIME_SCALE_ENABLED = booleanPreferencesKey("time_scale_enabled")
@@ -651,6 +657,9 @@ class SettingsStore @Inject constructor(@ApplicationContext private val context:
             isolateNativeBridge = p[Keys.ISOLATE_NATIVE_BRIDGE] ?: true,
             proxyStripLeakHeaders = p[Keys.PROXY_STRIP_LEAK_HEADERS] ?: true,
             perfHudEnabled = p[Keys.PERF_HUD_ENABLED] ?: false,
+            devToolsOpenMode = p[Keys.DEVTOOLS_OPEN_MODE] ?: "bottom",
+            devToolsFloatingX = (p[Keys.DEVTOOLS_FLOAT_X] ?: 0.04f).coerceIn(0f, 1f),
+            devToolsFloatingY = (p[Keys.DEVTOOLS_FLOAT_Y] ?: 0.14f).coerceIn(0f, 1f),
             archiveIncludeCookies = p[Keys.ARCHIVE_INCLUDE_COOKIES] ?: false,
             archiveContinuousCapture = p[Keys.ARCHIVE_CONTINUOUS_CAPTURE] ?: true,
             timeScaleEnabled = p[Keys.TIME_SCALE_ENABLED] ?: false,
@@ -935,6 +944,13 @@ class SettingsStore @Inject constructor(@ApplicationContext private val context:
     suspend fun setIsolateNativeBridge(v: Boolean) = set(Keys.ISOLATE_NATIVE_BRIDGE, v)
     suspend fun setProxyStripLeakHeaders(v: Boolean) = set(Keys.PROXY_STRIP_LEAK_HEADERS, v)
     suspend fun setPerfHudEnabled(v: Boolean) = set(Keys.PERF_HUD_ENABLED, v)
+    suspend fun setDevToolsOpenMode(code: String) = set(Keys.DEVTOOLS_OPEN_MODE, code)
+    suspend fun setDevToolsFloatingPos(x: Float, y: Float) {
+        context.dataStore.edit {
+            it[Keys.DEVTOOLS_FLOAT_X] = x.coerceIn(0f, 1f)
+            it[Keys.DEVTOOLS_FLOAT_Y] = y.coerceIn(0f, 1f)
+        }
+    }
     suspend fun setArchiveIncludeCookies(v: Boolean) = set(Keys.ARCHIVE_INCLUDE_COOKIES, v)
     suspend fun setArchiveContinuousCapture(v: Boolean) = set(Keys.ARCHIVE_CONTINUOUS_CAPTURE, v)
     suspend fun setTimeScaleEnabled(v: Boolean) = set(Keys.TIME_SCALE_ENABLED, v)

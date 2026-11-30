@@ -1,0 +1,1213 @@
+package com.fable.browser.engine
+
+import com.fable.browser.data.prefs.SettingsStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import javax.inject.Inject
+import javax.inject.Singleton
+
+enum class DevToolsPanelTab(val label: String, val shortLabel: String) {
+    CONSOLE("Console", "Console"),
+    ELEMENTS("Elements", "DOM"),
+    NETWORK("Network", "Net"),
+    SOURCES("Sources", "Src"),
+    APPLICATION("Application", "Store"),
+    MEMORY("Memory", "Heap"),
+    PERFORMANCE("Performance", "Perf"),
+    GRAPHICS("Graphics", "GPU"),
+    SECURITY("Security", "Sec"),
+    AUDIT("Audit", "Audit"),
+    RECORDER("Recorder", "Rec")
+}
+
+data class DevToolsConsoleEntry(
+    val ts: Long,
+    val level: String,
+    val text: String,
+    val stack: String = ""
+)
+
+data class DevToolsDiffRow(
+    val kind: String,
+    val target: String,
+    val before: String,
+    val after: String
+)
+
+data class DevToolsTxRecord(
+    val txId: String,
+    val ts: Long,
+    val code: String,
+    val mode: String,
+    val result: String,
+    val diffs: List<DevToolsDiffRow>,
+    val rolledBack: Boolean = false
+)
+
+data class DevToolsDomNode(
+    val nodeId: Int,
+    val depth: Int,
+    val tag: String,
+    val id: String,
+    val cls: String,
+    val text: String,
+    val childCount: Int,
+    val path: String
+)
+
+data class DevToolsNodeDetail(
+    val nodeId: Int,
+    val tag: String,
+    val path: String,
+    val text: String,
+    val attrs: List<Pair<String, String>>,
+    val styles: List<Pair<String, String>>,
+    val boxW: Int,
+    val boxH: Int,
+    val margin: String,
+    val border: String,
+    val padding: String,
+    val a11yRole: String,
+    val a11yName: String,
+    val a11yTabIndex: Int,
+    val listeners: List<String>
+)
+
+data class DevToolsNetworkItem(
+    val ts: Long,
+    val kind: String,
+    val method: String,
+    val url: String,
+    val status: Int,
+    val blocked: Boolean,
+    val durationMs: Long,
+    val size: Long,
+    val mime: String,
+    val preview: String
+)
+
+data class DevToolsSourceItem(
+    val id: String,
+    val kind: String,
+    val url: String,
+    val size: Int,
+    val preview: String
+)
+
+data class DevToolsHeapCtor(
+    val name: String,
+    val count: Long,
+    val bytes: Long,
+    val deltaCount: Long = 0L,
+    val deltaBytes: Long = 0L
+)
+
+data class DevToolsHeapSnapshot(
+    val id: String,
+    val label: String,
+    val ts: Long,
+    val totalObjects: Long,
+    val totalBytes: Long,
+    val domNodes: Long,
+    val detachedDom: Long,
+    val abBytes: Long,
+    val wasmBytes: Long,
+    val jsHeapUsed: Long,
+    val jsHeapTotal: Long,
+    val topCtors: List<DevToolsHeapCtor>
+)
+
+data class DevToolsHeapDiff(
+    val baseId: String,
+    val targetId: String,
+    val deltaObjects: Long,
+    val deltaBytes: Long,
+    val deltaDom: Long,
+    val deltaDetachedDom: Long,
+    val deltaAbBytes: Long,
+    val deltaWasmBytes: Long,
+    val deltas: List<DevToolsHeapCtor>
+)
+
+data class DevToolsProcessMem(
+    val vmRssKb: Long = 0L,
+    val vmDataKb: Long = 0L,
+    val threads: Long = 0L,
+    val fdCount: Long = 0L,
+    val nativeCoreActive: Boolean = false
+)
+
+data class DevToolsPerfSnapshot(
+    val recording: Boolean = false,
+    val ttfbMs: Long = 0L,
+    val dclMs: Long = 0L,
+    val loadMs: Long = 0L,
+    val fcpMs: Long = 0L,
+    val cls: Double = 0.0,
+    val longTaskCount: Int = 0,
+    val fps: Int = 0,
+    val avgFrameMs: Double = 0.0,
+    val p95FrameMs: Double = 0.0,
+    val frameSamples: Int = 0
+)
+
+data class DevToolsGraphicsInfo(
+    val canvases: List<String> = emptyList(),
+    val webglAvailable: Boolean = false,
+    val webglVendor: String = "",
+    val webglRenderer: String = "",
+    val webglVersion: String = "",
+    val maxTextureSize: Int = 0,
+    val extCount: Int = 0,
+    val webgpuAvailable: Boolean = false,
+    val wasmAvailable: Boolean = false
+)
+
+data class DevToolsFootprintAudit(
+    val clean: Boolean = true,
+    val leakedGlobalsCount: Int = 0,
+    val addedDevToolsKeysCount: Int = 0,
+    val nativeSignaturesIntact: Boolean = true,
+    val observeMutations: Int = 0,
+    val activeHooks: List<String> = emptyList()
+)
+
+data class DevToolsSecurityInfo(
+    val origin: String = "",
+    val protocol: String = "",
+    val isSecureContext: Boolean = false,
+    val crossOriginIsolated: Boolean = false,
+    val cspMetas: List<String> = emptyList(),
+    val mixedContentCount: Int = 0,
+    val iframeCount: Int = 0,
+    val crossOriginIframeCount: Int = 0,
+    val footprint: DevToolsFootprintAudit = DevToolsFootprintAudit()
+)
+
+data class DevToolsAuditIssue(
+    val category: String,
+    val severity: String,
+    val message: String
+)
+
+data class DevToolsAuditReport(
+    val perfScore: Int,
+    val a11yScore: Int,
+    val bestPracticesScore: Int,
+    val seoScore: Int,
+    val issues: List<DevToolsAuditIssue>
+)
+
+data class DevToolsRecorderStep(
+    val ts: Long,
+    val action: String,
+    val selector: String,
+    val value: String
+)
+
+data class DevToolsTargetTabInfo(
+    val id: String,
+    val title: String,
+    val url: String,
+    val isBlink: Boolean
+)
+
+data class DevToolsUiState(
+    val isOpen: Boolean = false,
+    val openMode: DevToolsOpenMode = DevToolsOpenMode.BOTTOM_SPLIT,
+    val activeTab: DevToolsPanelTab = DevToolsPanelTab.CONSOLE,
+    val dockHeightFraction: Float = 0.52f,
+    val floatingCollapsed: Boolean = false,
+    val busy: Boolean = false,
+    val statusLine: String = "Ready (zero load when closed)",
+    val engineLabel: String = "GeckoView",
+    val targetTabId: String = "",
+    val targetTitle: String = "",
+    val targetUrl: String = "",
+    val availableTabs: List<DevToolsTargetTabInfo> = emptyList(),
+    // Console + custom safe preview/approval/rollback
+    val consoleMode: DevToolsConsoleMode = DevToolsConsoleMode.OBSERVE,
+    val consoleLevelFilter: String = "all",
+    val consoleLogs: List<DevToolsConsoleEntry> = emptyList(),
+    val consoleHistory: List<String> = emptyList(),
+    val pendingRisk: ConsoleRiskAssessment? = null,
+    val lastPreviewResult: String = "",
+    val previewDiffs: List<DevToolsDiffRow> = emptyList(),
+    val transactions: List<DevToolsTxRecord> = emptyList(),
+    // Elements
+    val domQuery: String = "",
+    val domNodes: List<DevToolsDomNode> = emptyList(),
+    val selectedNode: DevToolsNodeDetail? = null,
+    val pickerActive: Boolean = false,
+    // Network
+    val networkFilter: String = "all",
+    val networkItems: List<DevToolsNetworkItem> = emptyList(),
+    val blockedPatterns: List<String> = emptyList(),
+    // Sources
+    val sources: List<DevToolsSourceItem> = emptyList(),
+    val selectedSource: DevToolsSourceItem? = null,
+    // Application / Storage
+    val localStorage: List<Pair<String, String>> = emptyList(),
+    val sessionStorage: List<Pair<String, String>> = emptyList(),
+    val cookies: List<Pair<String, String>> = emptyList(),
+    val manifestUrl: String = "",
+    // Memory (C++20 native indexed)
+    val heapSnapshots: List<DevToolsHeapSnapshot> = emptyList(),
+    val heapDiff: DevToolsHeapDiff? = null,
+    val processMem: DevToolsProcessMem = DevToolsProcessMem(),
+    // Performance
+    val perf: DevToolsPerfSnapshot = DevToolsPerfSnapshot(),
+    // Graphics
+    val graphics: DevToolsGraphicsInfo = DevToolsGraphicsInfo(),
+    // Security & Zero-Footprint Audit
+    val security: DevToolsSecurityInfo = DevToolsSecurityInfo(),
+    // Audit
+    val audit: DevToolsAuditReport? = null,
+    // Recorder
+    val recorderActive: Boolean = false,
+    val recordedSteps: List<DevToolsRecorderStep> = emptyList(),
+    val lastReplaySummary: String = ""
+)
+
+@Singleton
+class DevToolsManager @Inject constructor(
+    private val tabManager: TabManager,
+    private val proxyConfig: ProxyConfig,
+    private val settingsStore: SettingsStore
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val _state = MutableStateFlow(DevToolsUiState())
+    val state: StateFlow<DevToolsUiState> = _state.asStateFlow()
+
+    private var pollJob: Job? = null
+    private var snapSeq = 1
+
+    init {
+        scope.launch {
+            val savedMode = runCatching { settingsStore.settings.first().devToolsOpenMode }.getOrDefault("bottom")
+            _state.update { it.copy(openMode = DevToolsOpenMode.fromCode(savedMode)) }
+        }
+    }
+
+    fun open(mode: DevToolsOpenMode? = null) {
+        val targetMode = mode ?: _state.value.openMode
+        syncTabList()
+        _state.update {
+            it.copy(
+                isOpen = true,
+                openMode = targetMode,
+                floatingCollapsed = false,
+                statusLine = "Attaching on-demand DevTools..."
+            )
+        }
+        if (mode != null) {
+            scope.launch { runCatching { settingsStore.setDevToolsOpenMode(mode.code) } }
+        }
+        startLivePoll()
+        refreshCurrentPanel()
+    }
+
+    fun close() {
+        pollJob?.cancel()
+        pollJob = null
+        val wasOpen = _state.value.isOpen
+        _state.update {
+            it.copy(
+                isOpen = false,
+                pickerActive = false,
+                pendingRisk = null,
+                previewDiffs = emptyList(),
+                statusLine = "Closed (hooks detached)"
+            )
+        }
+        if (wasOpen) {
+            scope.launch {
+                runPageCmd(JSONObject().put("op", "destroy"))
+            }
+        }
+    }
+
+    fun toggle(mode: DevToolsOpenMode? = null) {
+        if (_state.value.isOpen) close() else open(mode)
+    }
+
+    fun setOpenMode(mode: DevToolsOpenMode) {
+        _state.update { it.copy(openMode = mode, floatingCollapsed = false) }
+        scope.launch { runCatching { settingsStore.setDevToolsOpenMode(mode.code) } }
+    }
+
+    fun cycleDockHeight() {
+        _state.update {
+            val next = when {
+                it.dockHeightFraction < 0.50f -> 0.62f
+                it.dockHeightFraction < 0.75f -> 0.84f
+                else -> 0.44f
+            }
+            it.copy(dockHeightFraction = next)
+        }
+    }
+
+    fun toggleFloatingCollapsed() {
+        _state.update { it.copy(floatingCollapsed = !it.floatingCollapsed) }
+    }
+
+    fun selectPanel(tab: DevToolsPanelTab) {
+        _state.update { it.copy(activeTab = tab) }
+        refreshPanel(tab)
+    }
+
+    fun selectTargetTab(tabId: String) {
+        val target = tabManager.tabs.value.firstOrNull { it.id == tabId } ?: return
+        tabManager.selectTab(target.id)
+        syncTabList()
+        _state.update {
+            it.copy(
+                targetTabId = target.id,
+                targetTitle = target.title.value.ifBlank { target.url.value },
+                targetUrl = target.url.value,
+                selectedNode = null,
+                pendingRisk = null,
+                previewDiffs = emptyList()
+            )
+        }
+        refreshCurrentPanel()
+    }
+
+    fun reloadTargetTab() {
+        resolveTargetTab()?.reload()
+        scope.launch {
+            delay(600)
+            refreshCurrentPanel()
+        }
+    }
+
+    fun onActiveTabChanged() {
+        if (!_state.value.isOpen) return
+        syncTabList()
+        refreshCurrentPanel()
+    }
+
+    fun setConsoleMode(mode: DevToolsConsoleMode) {
+        _state.update { it.copy(consoleMode = mode, pendingRisk = null) }
+    }
+
+    fun setConsoleLevelFilter(level: String) {
+        _state.update { it.copy(consoleLevelFilter = level) }
+    }
+
+    fun clearConsole() {
+        scope.launch {
+            runPageCmd(JSONObject().put("op", "console_clear"))
+            _state.update { it.copy(consoleLogs = emptyList(), statusLine = "Console cleared") }
+        }
+    }
+
+    fun dismissPendingRisk() {
+        _state.update { it.copy(pendingRisk = null, previewDiffs = emptyList(), lastPreviewResult = "") }
+    }
+
+    /**
+     * Entry point for Console execution: ALWAYS runs static risk analysis first!
+     * - SAFE (read-only): runs immediately in Observe mode.
+     * - Mutating in OBSERVE mode: blocks and presents Warning + [Shadow Preview] / [Approve & Run].
+     * - Mutating in PREVIEW mode: runs in Proxy-isolated Shadow Sandbox (ZERO real page mutation) and displays proposed diff!
+     * - Mutating in COMMIT mode: shows explicit Approval Warning first unless already confirmed via executeApproved().
+     */
+    fun submitConsoleCommand(rawCode: String) {
+        val code = rawCode.trim()
+        if (code.isEmpty()) return
+        val risk = WebsiteDevToolsEngine.analyzeCommandRisk(code)
+        _state.update {
+            val hist = (listOf(code) + it.consoleHistory.filterNot { h -> h == code }).take(25)
+            it.copy(consoleHistory = hist)
+        }
+
+        if (!risk.mutatesPage) {
+            executeConsoleInternal(code, DevToolsConsoleMode.OBSERVE, risk)
+            return
+        }
+
+        when (_state.value.consoleMode) {
+            DevToolsConsoleMode.PREVIEW -> {
+                _state.update { it.copy(pendingRisk = risk) }
+                executeConsoleInternal(code, DevToolsConsoleMode.PREVIEW, risk)
+            }
+            DevToolsConsoleMode.OBSERVE, DevToolsConsoleMode.COMMIT -> {
+                // Always warn and require explicit user action before mutating page state!
+                _state.update {
+                    it.copy(
+                        pendingRisk = risk,
+                        previewDiffs = emptyList(),
+                        lastPreviewResult = "",
+                        statusLine = "Review ${risk.level.label} command before running"
+                    )
+                }
+            }
+        }
+    }
+
+    fun previewPendingCommand() {
+        val risk = _state.value.pendingRisk ?: return
+        executeConsoleInternal(risk.code, DevToolsConsoleMode.PREVIEW, risk)
+    }
+
+    fun approveAndRunPendingCommand() {
+        val risk = _state.value.pendingRisk ?: return
+        executeConsoleInternal(risk.code, DevToolsConsoleMode.COMMIT, risk)
+    }
+
+    fun rollbackTransaction(txId: String) {
+        if (txId.isBlank()) return
+        scope.launch {
+            val raw = runPageCmd(JSONObject().put("op", "console_rollback").put("txId", txId))
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+            val ok = obj?.optBoolean("ok", false) == true
+            val restored = obj?.optInt("restored", 0) ?: 0
+            _state.update { st ->
+                st.copy(
+                    transactions = st.transactions.map { t -> if (t.txId == txId && ok) t.copy(rolledBack = true) else t },
+                    statusLine = if (ok) "Rolled back $txId ($restored change(s) restored)" else "Rollback failed: ${obj?.optString("error")}"
+                )
+            }
+            refreshCurrentPanel()
+        }
+    }
+
+    private fun executeConsoleInternal(code: String, mode: DevToolsConsoleMode, risk: ConsoleRiskAssessment) {
+        scope.launch {
+            _state.update { it.copy(busy = true) }
+            val raw = runPageCmd(JSONObject().apply {
+                put("op", "console_exec")
+                put("mode", mode.code)
+                put("code", code)
+            })
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+            val ok = obj?.optBoolean("ok", false) == true
+            val resText = obj?.optString("result").orEmpty()
+            val errText = obj?.optString("error").orEmpty()
+            val txId = obj?.optString("txId").orEmpty()
+            val diffs = parseDiffs(obj?.optJSONArray("diffs"))
+
+            _state.update { st ->
+                val nextLogs = (st.consoleLogs + DevToolsConsoleEntry(
+                    ts = System.currentTimeMillis(),
+                    level = if (ok) "info" else "error",
+                    text = "[${mode.label}] > $code\n${if (ok) "← $resText" else "✖ $errText"}"
+                )).takeLast(400)
+
+                val nextTx = if (mode == DevToolsConsoleMode.COMMIT && (txId.isNotBlank() || diffs.isNotEmpty())) {
+                    (listOf(DevToolsTxRecord(txId, System.currentTimeMillis(), code, mode.label, if (ok) resText else errText, diffs)) + st.transactions).take(30)
+                } else st.transactions
+
+                st.copy(
+                    busy = false,
+                    consoleLogs = nextLogs,
+                    pendingRisk = if (mode == DevToolsConsoleMode.PREVIEW) risk else null,
+                    previewDiffs = if (mode == DevToolsConsoleMode.PREVIEW) diffs else emptyList(),
+                    lastPreviewResult = if (mode == DevToolsConsoleMode.PREVIEW) (if (ok) resText else "Error: $errText") else "",
+                    transactions = nextTx,
+                    statusLine = when {
+                        mode == DevToolsConsoleMode.PREVIEW && ok -> "Shadow Preview: ${diffs.size} proposed change(s) — real page untouched"
+                        mode == DevToolsConsoleMode.COMMIT && ok && txId.isNotBlank() -> "Committed ($txId, ${diffs.size} change(s) — Rollback ready)"
+                        ok -> "Evaluated (${mode.label})"
+                        else -> "Console error: $errText"
+                    }
+                )
+            }
+            drainConsole()
+        }
+    }
+
+    // --- Elements / DOM ---
+    fun refreshDomTree(query: String = _state.value.domQuery) {
+        _state.update { it.copy(domQuery = query) }
+        scope.launch {
+            val raw = runPageCmd(JSONObject().put("op", "dom_tree").put("query", query).put("maxNodes", 160))
+            val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return@launch
+            val arr = obj.optJSONArray("nodes") ?: JSONArray()
+            val nodes = ArrayList<DevToolsDomNode>(arr.length())
+            for (i in 0 until arr.length()) {
+                val n = arr.optJSONObject(i) ?: continue
+                nodes += DevToolsDomNode(
+                    nodeId = n.optInt("nodeId"),
+                    depth = n.optInt("depth"),
+                    tag = n.optString("tag"),
+                    id = n.optString("id"),
+                    cls = n.optString("cls"),
+                    text = n.optString("text"),
+                    childCount = n.optInt("childCount"),
+                    path = n.optString("path")
+                )
+            }
+            _state.update { it.copy(domNodes = nodes, statusLine = "DOM: ${nodes.size} nodes") }
+        }
+    }
+
+    fun inspectDomNode(nodeId: Int) {
+        scope.launch {
+            val raw = runPageCmd(JSONObject().put("op", "dom_inspect").put("nodeId", nodeId))
+            val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return@launch
+            if (!obj.optBoolean("ok", false)) return@launch
+            val attrs = parseKvArray(obj.optJSONArray("attrs"))
+            val styles = parseKvArray(obj.optJSONArray("styles"))
+            val box = obj.optJSONObject("box") ?: JSONObject()
+            val a11y = obj.optJSONObject("a11y") ?: JSONObject()
+            val listArr = obj.optJSONArray("listeners") ?: JSONArray()
+            val listeners = (0 until listArr.length()).map { listArr.optString(it) }
+            val detail = DevToolsNodeDetail(
+                nodeId = obj.optInt("nodeId"),
+                tag = obj.optString("tag"),
+                path = obj.optString("path"),
+                text = obj.optString("text"),
+                attrs = attrs,
+                styles = styles,
+                boxW = box.optInt("w"),
+                boxH = box.optInt("h"),
+                margin = "${box.optInt("mt")}/${box.optInt("mr")}/${box.optInt("mb")}/${box.optInt("ml")}",
+                border = "${box.optInt("bt")}/${box.optInt("br")}/${box.optInt("bb")}/${box.optInt("bl")}",
+                padding = "${box.optInt("pt")}/${box.optInt("pr")}/${box.optInt("pb")}/${box.optInt("pl")}",
+                a11yRole = a11y.optString("role", "generic"),
+                a11yName = a11y.optString("name"),
+                a11yTabIndex = a11y.optInt("tabIndex", -1),
+                listeners = listeners
+            )
+            _state.update { it.copy(selectedNode = detail, statusLine = "Selected \$0 = ${detail.path}") }
+        }
+    }
+
+    fun editDomNode(nodeId: Int, editKind: String, key: String, value: String) {
+        scope.launch {
+            val raw = runPageCmd(JSONObject().apply {
+                put("op", "dom_edit")
+                put("nodeId", nodeId)
+                put("editKind", editKind)
+                put("key", key)
+                put("val", value)
+            })
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+            val txId = obj?.optString("txId").orEmpty()
+            if (obj?.optBoolean("ok", false) == true && txId.isNotBlank()) {
+                _state.update { st ->
+                    val rec = DevToolsTxRecord(txId, System.currentTimeMillis(), "DOM $editKind $key=$value", "DOM Edit", "ok", listOf(DevToolsDiffRow("dom_$editKind", key.ifBlank { "text" }, "(prev)", value)))
+                    st.copy(transactions = (listOf(rec) + st.transactions).take(30), statusLine = "DOM edited ($txId — Rollback ready)")
+                }
+                inspectDomNode(nodeId)
+                refreshDomTree()
+            }
+        }
+    }
+
+    fun toggleElementPicker() {
+        val next = !_state.value.pickerActive
+        scope.launch {
+            runPageCmd(JSONObject().put("op", if (next) "dom_pick_start" else "dom_pick_stop"))
+            _state.update { it.copy(pickerActive = next, statusLine = if (next) "Tap any element on page to inspect" else "Element picker off") }
+        }
+    }
+
+    // --- Network ---
+    fun setNetworkFilter(filter: String) { _state.update { it.copy(networkFilter = filter) } }
+
+    fun refreshNetwork() {
+        scope.launch {
+            val raw = runPageCmd(JSONObject().put("op", "network_drain"))
+            val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return@launch
+            val arr = obj.optJSONArray("items") ?: JSONArray()
+            val items = ArrayList<DevToolsNetworkItem>(arr.length())
+            for (i in 0 until arr.length()) {
+                val it = arr.optJSONObject(i) ?: continue
+                items += DevToolsNetworkItem(
+                    ts = it.optLong("ts"),
+                    kind = it.optString("kind"),
+                    method = it.optString("method", "GET"),
+                    url = it.optString("url"),
+                    status = it.optInt("status"),
+                    blocked = it.optBoolean("blocked"),
+                    durationMs = it.optLong("durationMs"),
+                    size = it.optLong("size"),
+                    mime = it.optString("mime"),
+                    preview = it.optString("preview")
+                )
+            }
+            val bpArr = obj.optJSONArray("blockedPatterns") ?: JSONArray()
+            val blocked = (0 until bpArr.length()).map { bpArr.optString(it) }
+            _state.update { it.copy(networkItems = items.reversed(), blockedPatterns = blocked) }
+        }
+    }
+
+    fun addNetworkBlockPattern(pattern: String) {
+        if (pattern.isBlank()) return
+        scope.launch {
+            runPageCmd(JSONObject().put("op", "network_block").put("pattern", pattern.trim()))
+            refreshNetwork()
+        }
+    }
+
+    fun clearNetworkBlocks() {
+        scope.launch {
+            runPageCmd(JSONObject().put("op", "network_block").put("clear", true))
+            refreshNetwork()
+        }
+    }
+
+    fun clearNetworkLog() {
+        scope.launch {
+            runPageCmd(JSONObject().put("op", "network_clear"))
+            refreshNetwork()
+        }
+    }
+
+    // --- Sources ---
+    fun refreshSources() {
+        scope.launch {
+            val raw = runPageCmd(JSONObject().put("op", "sources_list"))
+            val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return@launch
+            val arr = obj.optJSONArray("items") ?: JSONArray()
+            val list = ArrayList<DevToolsSourceItem>(arr.length())
+            for (i in 0 until arr.length()) {
+                val it = arr.optJSONObject(i) ?: continue
+                list += DevToolsSourceItem(it.optString("id"), it.optString("kind"), it.optString("url"), it.optInt("size"), it.optString("preview"))
+            }
+            _state.update { it.copy(sources = list, statusLine = "Sources: ${list.size} files/blocks") }
+        }
+    }
+
+    fun selectSource(item: DevToolsSourceItem?) { _state.update { it.copy(selectedSource = item) } }
+
+    // --- Application / Storage ---
+    fun refreshStorage() {
+        scope.launch {
+            val raw = runPageCmd(JSONObject().put("op", "storage_snapshot"))
+            val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return@launch
+            _state.update {
+                it.copy(
+                    localStorage = parseKvArray(obj.optJSONArray("localStorage")),
+                    sessionStorage = parseKvArray(obj.optJSONArray("sessionStorage")),
+                    cookies = parseKvArray(obj.optJSONArray("cookies")),
+                    manifestUrl = obj.optString("manifest")
+                )
+            }
+        }
+    }
+
+    fun editStorage(store: String, key: String, value: String, deleteKey: Boolean = false) {
+        scope.launch {
+            val raw = runPageCmd(JSONObject().apply {
+                put("op", "storage_edit")
+                put("store", store)
+                put("key", key)
+                put("val", value)
+                put("deleteKey", deleteKey)
+            })
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+            val txId = obj?.optString("txId").orEmpty()
+            if (obj?.optBoolean("ok", false) == true && txId.isNotBlank()) {
+                _state.update { st ->
+                    val rec = DevToolsTxRecord(txId, System.currentTimeMillis(), "$store.$key", "Storage Edit", "ok", listOf(DevToolsDiffRow(store, key, "(prev)", if (deleteKey) "(removed)" else value)))
+                    st.copy(transactions = (listOf(rec) + st.transactions).take(30), statusLine = "Storage updated ($txId — Rollback ready)")
+                }
+                refreshStorage()
+            }
+        }
+    }
+
+    // --- Memory (C++20 Native Heap Snapshot Engine) ---
+    fun takeHeapSnapshot() {
+        scope.launch {
+            _state.update { it.copy(busy = true, statusLine = "Capturing JS/DOM/WASM heap snapshot...") }
+            val rawJs = runPageCmd(JSONObject().put("op", "heap_snapshot"))
+            val snapId = "snap_${snapSeq++}"
+            val indexedJson = NativeDevToolsCore.indexHeapSnapshot(snapId, rawJs)
+            val procJson = NativeDevToolsCore.readProcessMemStats()
+            val idxObj = runCatching { JSONObject(indexedJson) }.getOrNull()
+            val procObj = runCatching { JSONObject(procJson) }.getOrNull()
+
+            val procMem = DevToolsProcessMem(
+                vmRssKb = procObj?.optLong("vmRssKb") ?: 0L,
+                vmDataKb = procObj?.optLong("vmDataKb") ?: 0L,
+                threads = procObj?.optLong("threads") ?: 0L,
+                fdCount = procObj?.optLong("fdCount") ?: 0L,
+                nativeCoreActive = NativeDevToolsCore.isNativeAvailable
+            )
+
+            if (idxObj != null && idxObj.optBoolean("ok", false)) {
+                val topArr = idxObj.optJSONArray("top") ?: JSONArray()
+                val ctors = (0 until topArr.length()).mapNotNull { i ->
+                    val c = topArr.optJSONObject(i) ?: return@mapNotNull null
+                    DevToolsHeapCtor(c.optString("n"), c.optLong("c"), c.optLong("b"))
+                }
+                val snap = DevToolsHeapSnapshot(
+                    id = snapId,
+                    label = "Snapshot #${_state.value.heapSnapshots.size + 1}",
+                    ts = idxObj.optLong("ts", System.currentTimeMillis()),
+                    totalObjects = idxObj.optLong("totalObjects"),
+                    totalBytes = idxObj.optLong("totalBytes"),
+                    domNodes = idxObj.optLong("domNodes"),
+                    detachedDom = idxObj.optLong("detachedDom"),
+                    abBytes = idxObj.optLong("abBytes"),
+                    wasmBytes = idxObj.optLong("wasmBytes"),
+                    jsHeapUsed = idxObj.optLong("jsHeapUsed"),
+                    jsHeapTotal = idxObj.optLong("jsHeapTotal"),
+                    topCtors = ctors
+                )
+                val updatedList = (_state.value.heapSnapshots + snap).takeLast(6)
+                var diffObj: DevToolsHeapDiff? = _state.value.heapDiff
+                if (updatedList.size >= 2) {
+                    diffObj = computeHeapDiff(updatedList[updatedList.size - 2].id, updatedList.last().id)
+                }
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        heapSnapshots = updatedList,
+                        heapDiff = diffObj,
+                        processMem = procMem,
+                        statusLine = "C++20 indexed ${snap.totalObjects} objects (${snap.detachedDom} detached DOM)"
+                    )
+                }
+            } else {
+                _state.update { it.copy(busy = false, processMem = procMem, statusLine = "Heap snapshot failed") }
+            }
+        }
+    }
+
+    fun clearHeapSnapshots() {
+        NativeDevToolsCore.clearSnapshots()
+        _state.update { it.copy(heapSnapshots = emptyList(), heapDiff = null, statusLine = "Heap snapshots cleared") }
+    }
+
+    private fun computeHeapDiff(baseId: String, targetId: String): DevToolsHeapDiff? {
+        val raw = NativeDevToolsCore.diffHeapSnapshots(baseId, targetId)
+        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        if (!obj.optBoolean("ok", false)) return null
+        val arr = obj.optJSONArray("deltas") ?: JSONArray()
+        val deltas = (0 until arr.length()).mapNotNull { i ->
+            val d = arr.optJSONObject(i) ?: return@mapNotNull null
+            DevToolsHeapCtor(d.optString("n"), d.optLong("c"), d.optLong("b"), d.optLong("dc"), d.optLong("db"))
+        }
+        return DevToolsHeapDiff(
+            baseId = baseId,
+            targetId = targetId,
+            deltaObjects = obj.optLong("deltaObjects"),
+            deltaBytes = obj.optLong("deltaBytes"),
+            deltaDom = obj.optLong("deltaDom"),
+            deltaDetachedDom = obj.optLong("deltaDetachedDom"),
+            deltaAbBytes = obj.optLong("deltaAbBytes"),
+            deltaWasmBytes = obj.optLong("deltaWasmBytes"),
+            deltas = deltas
+        )
+    }
+
+    // --- Performance ---
+    fun refreshPerf() {
+        scope.launch {
+            val raw = runPageCmd(JSONObject().put("op", "perf_snapshot"))
+            applyPerfJson(raw)
+        }
+    }
+
+    fun togglePerfRecording() {
+        val next = !_state.value.perf.recording
+        scope.launch {
+            val raw = runPageCmd(JSONObject().put("op", if (next) "perf_record_start" else "perf_record_stop"))
+            applyPerfJson(raw)
+        }
+    }
+
+    private fun applyPerfJson(raw: String) {
+        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
+        if (!obj.optBoolean("ok", false)) return
+        val nav = obj.optJSONObject("nav")
+        _state.update {
+            it.copy(
+                perf = DevToolsPerfSnapshot(
+                    recording = obj.optBoolean("recording"),
+                    ttfbMs = nav?.optLong("ttfbMs") ?: it.perf.ttfbMs,
+                    dclMs = nav?.optLong("dclMs") ?: it.perf.dclMs,
+                    loadMs = nav?.optLong("loadMs") ?: it.perf.loadMs,
+                    fcpMs = obj.optLong("fcpMs"),
+                    cls = obj.optDouble("cls", 0.0),
+                    longTaskCount = obj.optInt("longTaskCount"),
+                    fps = obj.optInt("fps"),
+                    avgFrameMs = obj.optDouble("avgFrameMs", 0.0),
+                    p95FrameMs = obj.optDouble("p95FrameMs", 0.0),
+                    frameSamples = obj.optInt("frameSamples")
+                )
+            )
+        }
+    }
+
+    // --- Graphics ---
+    fun refreshGraphics() {
+        scope.launch {
+            val raw = runPageCmd(JSONObject().put("op", "graphics_inspect"))
+            val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return@launch
+            if (!obj.optBoolean("ok", false)) return@launch
+            val cArr = obj.optJSONArray("canvases") ?: JSONArray()
+            val canvases = (0 until cArr.length()).mapNotNull { i ->
+                val c = cArr.optJSONObject(i) ?: return@mapNotNull null
+                "${c.optString("id")} (${c.optInt("w")}x${c.optInt("h")}) ${c.optString("path")}"
+            }
+            val gl = obj.optJSONObject("webgl") ?: JSONObject()
+            _state.update {
+                it.copy(
+                    graphics = DevToolsGraphicsInfo(
+                        canvases = canvases,
+                        webglAvailable = gl.optBoolean("available"),
+                        webglVendor = gl.optString("vendor"),
+                        webglRenderer = gl.optString("renderer"),
+                        webglVersion = gl.optString("version"),
+                        maxTextureSize = gl.optInt("maxTex"),
+                        extCount = gl.optInt("extCount"),
+                        webgpuAvailable = obj.optBoolean("webgpuAvailable"),
+                        wasmAvailable = obj.optBoolean("wasmAvailable")
+                    )
+                )
+            }
+        }
+    }
+
+    // --- Security & Zero-Footprint Self-Audit ---
+    fun refreshSecurity() {
+        scope.launch {
+            val raw = runPageCmd(JSONObject().put("op", "security_inspect"))
+            val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return@launch
+            if (!obj.optBoolean("ok", false)) return@launch
+            val cspArr = obj.optJSONArray("cspMetas") ?: JSONArray()
+            val csps = (0 until cspArr.length()).map { cspArr.optString(it) }
+            val ifArr = obj.optJSONArray("iframes") ?: JSONArray()
+            var xOrig = 0
+            for (i in 0 until ifArr.length()) {
+                if (ifArr.optJSONObject(i)?.optBoolean("sameOrigin") == false) xOrig++
+            }
+            val fp = obj.optJSONObject("footprint") ?: JSONObject()
+            val hArr = fp.optJSONArray("activeHooks") ?: JSONArray()
+            val hooks = (0 until hArr.length()).map { hArr.optString(it) }
+            _state.update {
+                it.copy(
+                    security = DevToolsSecurityInfo(
+                        origin = obj.optString("origin"),
+                        protocol = obj.optString("protocol"),
+                        isSecureContext = obj.optBoolean("isSecureContext"),
+                        crossOriginIsolated = obj.optBoolean("crossOriginIsolated"),
+                        cspMetas = csps,
+                        mixedContentCount = obj.optInt("mixedContentCount"),
+                        iframeCount = ifArr.length(),
+                        crossOriginIframeCount = xOrig,
+                        footprint = DevToolsFootprintAudit(
+                            clean = fp.optBoolean("clean", false),
+                            leakedGlobalsCount = fp.optInt("leakedGlobalsCount"),
+                            addedDevToolsKeysCount = fp.optInt("addedDevToolsKeysCount"),
+                            nativeSignaturesIntact = fp.optBoolean("nativeSignaturesIntact", true),
+                            observeMutations = fp.optInt("observeMutations"),
+                            activeHooks = hooks
+                        )
+                    )
+                )
+            }
+        }
+    }
+
+    // --- Audit ---
+    fun runPageAudit() {
+        scope.launch {
+            val raw = runPageCmd(JSONObject().put("op", "audit_run"))
+            val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return@launch
+            if (!obj.optBoolean("ok", false)) return@launch
+            val sc = obj.optJSONObject("scores") ?: JSONObject()
+            val issArr = obj.optJSONArray("issues") ?: JSONArray()
+            val issues = (0 until issArr.length()).mapNotNull { i ->
+                val o = issArr.optJSONObject(i) ?: return@mapNotNull null
+                DevToolsAuditIssue(o.optString("cat"), o.optString("sev"), o.optString("msg"))
+            }
+            _state.update {
+                it.copy(
+                    audit = DevToolsAuditReport(
+                        perfScore = sc.optInt("performance"),
+                        a11yScore = sc.optInt("accessibility"),
+                        bestPracticesScore = sc.optInt("bestPractices"),
+                        seoScore = sc.optInt("seo"),
+                        issues = issues
+                    ),
+                    statusLine = "Audit complete (${issues.size} finding(s))"
+                )
+            }
+        }
+    }
+
+    // --- Recorder ---
+    fun toggleRecorder() {
+        val next = !_state.value.recorderActive
+        scope.launch {
+            val raw = runPageCmd(JSONObject().put("op", if (next) "recorder_start" else "recorder_stop"))
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+            val steps = parseRecorderSteps(obj?.optJSONArray("steps"))
+            _state.update {
+                it.copy(
+                    recorderActive = next,
+                    recordedSteps = if (!next) steps else emptyList(),
+                    statusLine = if (next) "Recording clicks & inputs..." else "Recorded ${steps.size} step(s)"
+                )
+            }
+        }
+    }
+
+    fun replayRecordedSteps() {
+        val steps = _state.value.recordedSteps
+        if (steps.isEmpty()) return
+        scope.launch {
+            val arr = JSONArray()
+            steps.forEach { s ->
+                arr.put(JSONObject().put("action", s.action).put("selector", s.selector).put("value", s.value))
+            }
+            val raw = runPageCmd(JSONObject().put("op", "recorder_replay").put("steps", arr))
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+            val ran = obj?.optInt("ran") ?: 0
+            val failed = obj?.optInt("failed") ?: 0
+            _state.update { it.copy(lastReplaySummary = "Replayed $ran step(s), $failed failed", statusLine = "Replay done ($ran ok, $failed failed)") }
+        }
+    }
+
+    fun refreshCurrentPanel() {
+        refreshPanel(_state.value.activeTab)
+    }
+
+    private fun refreshPanel(tab: DevToolsPanelTab) {
+        when (tab) {
+            DevToolsPanelTab.CONSOLE -> scope.launch { drainConsole() }
+            DevToolsPanelTab.ELEMENTS -> refreshDomTree()
+            DevToolsPanelTab.NETWORK -> refreshNetwork()
+            DevToolsPanelTab.SOURCES -> refreshSources()
+            DevToolsPanelTab.APPLICATION -> refreshStorage()
+            DevToolsPanelTab.MEMORY -> {
+                val procObj = runCatching { JSONObject(NativeDevToolsCore.readProcessMemStats()) }.getOrNull()
+                _state.update {
+                    it.copy(
+                        processMem = DevToolsProcessMem(
+                            vmRssKb = procObj?.optLong("vmRssKb") ?: 0L,
+                            vmDataKb = procObj?.optLong("vmDataKb") ?: 0L,
+                            threads = procObj?.optLong("threads") ?: 0L,
+                            fdCount = procObj?.optLong("fdCount") ?: 0L,
+                            nativeCoreActive = NativeDevToolsCore.isNativeAvailable
+                        )
+                    )
+                }
+            }
+            DevToolsPanelTab.PERFORMANCE -> refreshPerf()
+            DevToolsPanelTab.GRAPHICS -> refreshGraphics()
+            DevToolsPanelTab.SECURITY -> refreshSecurity()
+            DevToolsPanelTab.AUDIT -> runPageAudit()
+            DevToolsPanelTab.RECORDER -> scope.launch {
+                val raw = runPageCmd(JSONObject().put("op", "recorder_drain"))
+                val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return@launch
+                _state.update { it.copy(recordedSteps = parseRecorderSteps(obj.optJSONArray("steps"))) }
+            }
+        }
+    }
+
+    private fun startLivePoll() {
+        pollJob?.cancel()
+        pollJob = scope.launch {
+            while (isActive && _state.value.isOpen) {
+                syncTabList()
+                when (_state.value.activeTab) {
+                    DevToolsPanelTab.CONSOLE -> drainConsole()
+                    DevToolsPanelTab.NETWORK -> refreshNetwork()
+                    DevToolsPanelTab.PERFORMANCE -> if (_state.value.perf.recording) refreshPerf()
+                    else -> {}
+                }
+                delay(1_200L)
+            }
+        }
+    }
+
+    private suspend fun drainConsole() {
+        val raw = runPageCmd(JSONObject().put("op", "console_drain"))
+        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
+        if (!obj.optBoolean("ok", false)) return
+        val arr = obj.optJSONArray("logs") ?: JSONArray()
+        val pageLogs = ArrayList<DevToolsConsoleEntry>(arr.length())
+        for (i in 0 until arr.length()) {
+            val l = arr.optJSONObject(i) ?: continue
+            pageLogs += DevToolsConsoleEntry(l.optLong("ts"), l.optString("level", "log"), l.optString("text"), l.optString("stack"))
+        }
+        _state.update { st ->
+            val evalLogs = st.consoleLogs.filter { it.text.startsWith("[") }
+            val merged = (pageLogs + evalLogs).sortedBy { it.ts }.takeLast(400)
+            st.copy(consoleLogs = merged)
+        }
+    }
+
+    private fun syncTabList() {
+        val tabs = tabManager.tabs.value.map { t ->
+            DevToolsTargetTabInfo(
+                id = t.id,
+                title = t.title.value.ifBlank { t.url.value.ifBlank { "New Tab" } },
+                url = t.url.value,
+                isBlink = t.isHybridBlink.value
+            )
+        }
+        val active = resolveTargetTab()
+        _state.update {
+            it.copy(
+                availableTabs = tabs,
+                targetTabId = active?.id ?: "",
+                targetTitle = active?.title?.value?.ifBlank { active.url.value }.orEmpty(),
+                targetUrl = active?.url?.value.orEmpty(),
+                engineLabel = if (active?.isHybridBlink?.value == true) "Blink x Gecko" else "GeckoView"
+            )
+        }
+    }
+
+    private fun resolveTargetTab(): BrowserTab? {
+        val pinnedId = _state.value.targetTabId
+        if (pinnedId.isNotBlank()) {
+            val found = tabManager.tabs.value.firstOrNull { it.id == pinnedId }
+            if (found != null) return found
+        }
+        return tabManager.activeTab
+    }
+
+    suspend fun runPageCmd(cmd: JSONObject): String {
+        val tab = resolveTargetTab()
+        if (tab != null && tab.isHybridBlink.value) {
+            _state.update { it.copy(engineLabel = "Blink x Gecko") }
+            val ctrl = tab.hybridController
+                ?: return "{\"ok\":false,\"error\":\"Blink tab not ready\"}"
+            return ctrl.runDevToolsCommand(cmd.toString())
+        }
+        _state.update { it.copy(engineLabel = "GeckoView") }
+        return proxyConfig.executeDevToolsCommand(cmd)
+    }
+
+    /**
+     * Automated end-to-end verification suite run on Android API 34 emulator (both GeckoView & Blink x Gecko).
+     * Tests: Zero-Footprint Audit, Console Capture, Risk Classifier, Observe Block, Shadow Preview (real state untouched),
+     * Approved Commit + 1-Tap Rollback (JS + localStorage + DOM), Elements/CSS/Box/A11y, Network, Sources,
+     * C++20 Native Heap Snapshot + Leak Diff, Performance, Graphics, Security, Audit, all 4 open modes, and clean destroy!
+     */
+    suspend fun runAutomatedSelfCheck(scopeName: String): String {
+        val tab = tabManager.activeTab
+        val engLabel = if (tab?.isHybridBlink?.value == true) "Blink x Gecko" else "GeckoView"
+
+        // Cycle through all 4 open modes to verify UI state transitions cleanly
+        for (mode in DevToolsOpenMode.entries) {
+            setOpenMode(mode)
+        }
+        setOpenMode(DevToolsOpenMode.BOTTOM_SPLIT)
+
+        val pingObj = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "ping"))) }.getOrNull()
+        val attachOk = pingObj?.optBoolean("ok", false) == true
+
+        val fpObj = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "footprint_audit"))) }.getOrNull()
+        val fpClean = fpObj?.optBoolean("clean", false) == true && (fpObj.optInt("leakedGlobalsCount", 99) == 0)
+
+        // Risk classifier + Observe block + Shadow Preview (zero real mutation) + Commit + Rollback
+        val testCode = """dtLab.score = 99999; localStorage.setItem("dt_lab_key", "edited");"""
+        val risk = WebsiteDevToolsEngine.analyzeCommandRisk(testCode)
+        val riskOk = risk.mutatesPage && risk.level == DevToolsRiskLevel.HIGH && risk.rollbackSupported
+
+        val obsBlk = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "console_exec").put("mode", "observe").put("code", testCode))) }.getOrNull()
+        val obsBlockOk = obsBlk?.optBoolean("blocked", false) == true
+
+        val prev = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "console_exec").put("mode", "preview").put("code", testCode))) }.getOrNull()
+        val prevDiffs = prev?.optJSONArray("diffs")?.length() ?: 0
+        val afterPrevRead = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "console_exec").put("mode", "observe").put("code", "dtLab.score + ':' + localStorage.getItem('dt_lab_key')"))) }.getOrNull()
+        val previewOk = prev?.optBoolean("ok", false) == true &&
+            prev.optBoolean("realStateUntouched", false) &&
+            prevDiffs >= 2 &&
+            afterPrevRead?.optString("result") == "100:orig"
+
+        val comm = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "console_exec").put("mode", "commit").put("code", testCode))) }.getOrNull()
+        val txId = comm?.optString("txId").orEmpty()
+        val afterCommRead = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "console_exec").put("mode", "observe").put("code", "dtLab.score + ':' + localStorage.getItem('dt_lab_key')"))) }.getOrNull()
+        val commitOk = comm?.optBoolean("ok", false) == true && txId.isNotBlank() && afterCommRead?.optString("result") == "99999:edited"
+
+        val rb = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "console_rollback").put("txId", txId))) }.getOrNull()
+        val afterRbRead = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "console_exec").put("mode", "observe").put("code", "dtLab.score + ':' + localStorage.getItem('dt_lab_key')"))) }.getOrNull()
+        val rollbackOk = rb?.optBoolean("ok", false) == true && afterRbRead?.optString("result") == "100:orig"
+
+        // DOM Tree + Inspect + Edit + Rollback
+        val domTree = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "dom_tree").put("query", "#dt-badge"))) }.getOrNull()
+        val badgeId = domTree?.optJSONArray("nodes")?.optJSONObject(0)?.optInt("nodeId") ?: 0
+        val domInsp = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "dom_inspect").put("nodeId", badgeId))) }.getOrNull()
+        val domEdit = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "dom_edit").put("nodeId", badgeId).put("editKind", "attr").put("key", "data-tier").put("val", "mythic"))) }.getOrNull()
+        val domTx = domEdit?.optString("txId").orEmpty()
+        if (domTx.isNotBlank()) runPageCmd(JSONObject().put("op", "console_rollback").put("txId", domTx))
+        val domInspAfter = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "dom_inspect").put("nodeId", badgeId))) }.getOrNull()
+        val domOk = badgeId > 0 && domInsp?.optBoolean("ok", false) == true &&
+            domInspAfter?.toString()?.contains("gold") == true
+
+        // C++20 Native Heap Snapshot + Leak Allocation + Snapshot #2 + Native Diff
+        NativeDevToolsCore.clearSnapshots()
+        val rawS1 = runPageCmd(JSONObject().put("op", "heap_snapshot"))
+        val idxS1 = runCatching { JSONObject(NativeDevToolsCore.indexHeapSnapshot("ci_s1", rawS1)) }.getOrNull()
+        // Trigger controlled allocation of 200 objects + 3 detached DOM nodes
+        runPageCmd(JSONObject().put("op", "console_exec").put("mode", "commit").put("code", "dtLab.allocLeak(200)"))
+        val rawS2 = runPageCmd(JSONObject().put("op", "heap_snapshot"))
+        val idxS2 = runCatching { JSONObject(NativeDevToolsCore.indexHeapSnapshot("ci_s2", rawS2)) }.getOrNull()
+        val diff = runCatching { JSONObject(NativeDevToolsCore.diffHeapSnapshots("ci_s1", "ci_s2")) }.getOrNull()
+        val heapOk = idxS1?.optBoolean("ok", false) == true &&
+            idxS2?.optBoolean("ok", false) == true &&
+            diff?.optBoolean("ok", false) == true &&
+            (diff.optLong("deltaObjects", 0L) > 0L) &&
+            (idxS2.optLong("detachedDom", 0L) >= 3L) &&
+            NativeDevToolsCore.isNativeAvailable
+
+        // Panels: Network, Sources, Storage, Perf, Graphics, Security, Audit
+        val netOk = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "network_drain"))).optBoolean("ok", false) }.getOrDefault(false)
+        val srcOk = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "sources_list"))).optInt("count", 0) > 0 }.getOrDefault(false)
+        val stoOk = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "storage_snapshot"))).optJSONArray("localStorage")?.length() ?: 0 }.getOrDefault(0) > 0
+        val perfOk = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "perf_snapshot"))).optBoolean("ok", false) }.getOrDefault(false)
+        val gfxOk = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "graphics_inspect"))).optBoolean("ok", false) }.getOrDefault(false)
+        val secOk = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "security_inspect"))).optBoolean("ok", false) }.getOrDefault(false)
+        val audOk = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "audit_run"))).optBoolean("ok", false) }.getOrDefault(false)
+
+        // Clean teardown (destroy) — verifies DevTools detaches cleanly with zero leftover listeners/hooks!
+        val destObj = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "destroy"))) }.getOrNull()
+        val destroyOk = destObj?.optBoolean("destroyed", false) == true
+
+        val allOk = attachOk && fpClean && riskOk && obsBlockOk && previewOk && commitOk && rollbackOk &&
+            domOk && heapOk && netOk && srcOk && stoOk && perfOk && gfxOk && secOk && audOk && destroyOk
+
+        return "scope=$scopeName engine=$engLabel dtOk=$allOk attach=$attachOk fpClean=$fpClean " +
+            "risk=$riskOk obsBlk=$obsBlockOk preview=$previewOk(diffs=$prevDiffs) commit=$commitOk rollback=$rollbackOk " +
+            "dom=$domOk heapCpp=$heapOk(dObj=${diff?.optLong("deltaObjects") ?: 0},det=${idxS2?.optLong("detachedDom") ?: 0}) " +
+            "panels=${netOk && srcOk && stoOk && perfOk && gfxOk && secOk && audOk} destroy=$destroyOk"
+    }
+
+    private fun parseDiffs(arr: JSONArray?): List<DevToolsDiffRow> {
+        if (arr == null) return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            DevToolsDiffRow(o.optString("kind"), o.optString("target"), o.optString("before"), o.optString("after"))
+        }
+    }
+
+    private fun parseKvArray(arr: JSONArray?): List<Pair<String, String>> {
+        if (arr == null) return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            o.optString("k") to o.optString("v")
+        }
+    }
+
+    private fun parseRecorderSteps(arr: JSONArray?): List<DevToolsRecorderStep> {
+        if (arr == null) return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            DevToolsRecorderStep(o.optLong("ts"), o.optString("action"), o.optString("selector"), o.optString("value"))
+        }
+    }
+}

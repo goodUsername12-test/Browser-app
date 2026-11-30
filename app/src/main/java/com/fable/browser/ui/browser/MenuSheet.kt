@@ -86,7 +86,9 @@ fun MenuSheet(
     timeScaleRateLabel: String = "1x",
     onToggleTimeScale: () -> Unit = {},
     memoryEngineEnabled: Boolean = false,
-    onToggleMemoryEngine: () -> Unit = {}
+    onToggleMemoryEngine: () -> Unit = {},
+    devToolsOpen: Boolean = false,
+    onToggleDevTools: () -> Unit = {}
 ) {
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state) {
@@ -125,6 +127,12 @@ fun MenuSheet(
                 label = if (memoryEngineEnabled) "Memory Engine CE (ON)" else "Memory Engine CE (OFF)",
                 checked = memoryEngineEnabled,
                 onCheckedChange = { onToggleMemoryEngine() }
+            )
+            MenuToggle(
+                icon = Icons.Outlined.Code,
+                label = if (devToolsOpen) "Mobile DevTools Pro (OPEN)" else "Mobile DevTools Pro (OFF)",
+                checked = devToolsOpen,
+                onCheckedChange = { onToggleDevTools(); onDismiss() }
             )
             MenuItem(
                 icon = if (isScreenRecording) Icons.Outlined.Stop else Icons.Outlined.FiberManualRecord,

@@ -662,6 +662,38 @@ body{font-family:sans-serif;margin:8px}
 })();
 </script></body></html>"""
 
+DEVTOOLS_LAB_HTML = """<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fable DevTools Pro Lab</title>
+<style>body{background:#0d1117;color:#e6edf3;font-family:sans-serif} #dt-badge{padding:8px;margin:4px;border:1px solid #30363d}</style>
+</head><body>
+<h1>Fable DevTools Pro Verification Lab</h1>
+<div id="dt-badge" data-tier="gold">Score: 100</div>
+<canvas id="dt-cv" width="160" height="60"></canvas>
+<script>
+  try { localStorage.setItem("dt_lab_key", "orig"); } catch(_) {}
+  try { document.cookie = "dt_cookie=ok_v77; path=/"; } catch(_) {}
+  function LeakRecord(i){ this.idx = i; this.buf = new Uint8Array(64); }
+  window.dtLab = {
+    score: 100,
+    leaks: [],
+    detached: [],
+    allocLeak: function(n) {
+      for (var i = 0; i < (n || 200); i++) this.leaks.push(new LeakRecord(i));
+      for (var d = 0; d < 4; d++) {
+        var sp = document.createElement("span");
+        sp.textContent = "detached_" + d;
+        this.detached.push(sp);
+      }
+      return this.leaks.length;
+    }
+  };
+  console.log("dt_lab_ready", window.dtLab.score);
+  try { fetch("/api/ping?dt=1").catch(function(){}); } catch(_) {}
+</script>
+</body></html>"""
+
 CE_VALKYRIE_HTML = """<!doctype html><html><head><meta charset="utf-8"><title>Fable CE v72 VALKYRIE Lab</title></head>
 <body>
 <span id="valk-hud">54321</span>
@@ -997,6 +1029,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif p == "/ce-valkyrie-probe":
             print(f"CE_VALKYRIE_PROBE q={parsed.query}", flush=True)
             self._send(200, "application/json", b'{"ok":true}')
+        elif p == "/devtools-lab.html":
+            self._send(200, "text/html; charset=utf-8", DEVTOOLS_LAB_HTML.encode())
         elif p == "/fable-bench.html":
             self._send(200, "text/html; charset=utf-8", FABLE_BENCH_HTML.encode())
         elif p == "/fable-bench-done":
@@ -1300,9 +1334,19 @@ timeout 90 adb shell "am start -W -a android.intent.action.VIEW -d 'http://127.0
 sleep 5; step "speed back OFF unloaded (GeckoView)"
 
 
-log "Phase 6a: .fable Encrypted Backup & Restore E2E Verification"
+log "Phase 6a: .fable Encrypted Backup & Restore E2E + Mobile DevTools Pro Verification"
 adb shell am start -n "$ACT" --ez fable_test_backup_selfcheck true >/dev/null 2>&1 || true
 sleep 6; step ".fable encrypted backup & restore E2E self-check"
+
+timeout 90 adb shell "am start -W -a android.intent.action.VIEW -d 'http://127.0.0.1:18080/devtools-lab.html?eng=gecko' --ez fable_reuse_tab true -n '$ACT'" >> "$ART/nav.txt" 2>&1
+sleep 2
+adb shell am start -n "$ACT" --es fable_test_devtools dt_gecko >/dev/null 2>&1 || true
+sleep 6; step "Mobile DevTools Pro (ZeroFootprint+ShadowPreview+Rollback+DOM+Cpp20Heap+11Panels, GeckoView)"
+
+timeout 90 adb shell "am start -W -a android.intent.action.VIEW -d 'http://127.0.0.1:18080/devtools-lab.html?eng=blink' --ez fable_reuse_tab true --ez fable_hybrid true -n '$ACT'" >> "$ART/nav.txt" 2>&1
+sleep 2
+adb shell am start -n "$ACT" --es fable_test_devtools dt_blink >/dev/null 2>&1 || true
+sleep 6; step "Mobile DevTools Pro (ZeroFootprint+ShadowPreview+Rollback+DOM+Cpp20Heap+11Panels, Blink x Gecko)"
 
 log "Phase 6b: Memory Engine CE (Native C++ + GeckoView + Blink x Gecko + Ultra + APEX + v69 TITAN + Stealth)"
 adb shell am start -n "$ACT" --ez fable_test_mem_toggle true >/dev/null 2>&1 || true
@@ -1593,6 +1637,10 @@ echo "$MEM_VALK_GECKO" | grep -q 'engine=GeckoView valkyrieOk=true' || { OVERALL
 echo "$MEM_VALK_BLINK" | grep -q 'engine=Blink x Gecko valkyrieOk=true' || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} mem-valkyrie-blink(${MEM_VALK_BLINK:-missing})"; }
 grep -q 'CE_VALKYRIE_PROBE q=tag=valkyrie_gecko&stealth=true&b64=999888&keep=valk_ok&uri=777555' "$ART/server.log" || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} mem-valkyrie-gecko-probe"; }
 grep -q 'CE_VALKYRIE_PROBE q=tag=valkyrie_blink&stealth=true&b64=999888&keep=valk_ok&uri=777555' "$ART/server.log" || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} mem-valkyrie-blink-probe"; }
+DT_GECKO_LINE="$(grep 'FABLE-DEVTOOLS-CHECK.*scope=dt_gecko' "$ART/logcat.txt" | tail -n 1 || true)"
+DT_BLINK_LINE="$(grep 'FABLE-DEVTOOLS-CHECK.*scope=dt_blink' "$ART/logcat.txt" | tail -n 1 || true)"
+echo "$DT_GECKO_LINE" | grep -q 'engine=GeckoView dtOk=true' || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} devtools-gecko(${DT_GECKO_LINE:-missing})"; }
+echo "$DT_BLINK_LINE" | grep -q 'engine=Blink x Gecko dtOk=true' || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} devtools-blink(${DT_BLINK_LINE:-missing})"; }
 BENCH_GECKO="$(grep 'FABLE_BENCH_DONE q=eng=gecko' "$ART/server.log" | tail -n 1 || true)"
 BENCH_BLINK="$(grep 'FABLE_BENCH_DONE q=eng=blink' "$ART/server.log" | tail -n 1 || true)"
 TAB_SWITCH_LINE="$(grep 'FABLE-TAB-SWITCH' "$ART/logcat.txt" | tail -n 1 || true)"
@@ -1718,6 +1766,11 @@ VERDICT="PASS"
   echo "NovaB:  ${MEM_NOVA_BLINK:-(none)}"
   echo "ValkG:  ${MEM_VALK_GECKO:-(none)}"
   echo "ValkB:  ${MEM_VALK_BLINK:-(none)}"
+  echo '```'
+  echo "### Mobile DevTools Pro Verification (Zero-Footprint + Safe Console + C++20 Heap)"
+  echo '```'
+  echo "Gecko:  ${DT_GECKO_LINE:-(none)}"
+  echo "Blink:  ${DT_BLINK_LINE:-(none)}"
   echo '```'
   echo "### .fable Encrypted Backup & Restore E2E Verification"
   echo '```'

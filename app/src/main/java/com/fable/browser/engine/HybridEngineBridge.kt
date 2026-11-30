@@ -18,6 +18,7 @@ interface HybridBlinkController {
     fun savePageCode(mode: String, reqId: String, continuous: Boolean = false): Boolean
     fun applyTimeScale(enabled: Boolean, rate: Float, css: Boolean, media: Boolean, workers: Boolean)
     suspend fun runMemoryCommand(cmdJson: String): String
+    suspend fun runDevToolsCommand(cmdJson: String): String = "{\"ok\":false,\"error\":\"unsupported\"}"
     fun resetMemoryEngine()
     suspend fun exportSiteStorage(): String
     fun applyRestoredSiteStorage(jsonPayload: String)

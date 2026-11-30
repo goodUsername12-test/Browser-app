@@ -1177,6 +1177,39 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
                 }
             }
 
+            override suspend fun runDevToolsCommand(cmdJson: String): String {
+                val op = runCatching { org.json.JSONObject(cmdJson).optString("op") }.getOrDefault("")
+                suspend fun evalStr(js: String): String {
+                    return kotlinx.coroutines.withTimeoutOrNull(6_000L) {
+                        kotlinx.coroutines.suspendCancellableCoroutine<String> { cont ->
+                            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                runCatching {
+                                    wv.evaluateJavascript(js) { raw ->
+                                        val unquoted = if (raw == null || raw == "null") {
+                                            "{\"ok\":false,\"error\":\"null_eval\"}"
+                                        } else {
+                                            runCatching { org.json.JSONTokener(raw).nextValue()?.toString() ?: raw }.getOrDefault(raw)
+                                        }
+                                        if (cont.isActive) cont.resumeWith(Result.success(unquoted))
+                                    }
+                                }.onFailure {
+                                    if (cont.isActive) cont.resumeWith(Result.success("{\"ok\":false,\"error\":\"eval_failed\"}"))
+                                }
+                            }
+                        }
+                    } ?: "{\"ok\":false,\"error\":\"timeout\"}"
+                }
+
+                val cmdJs = com.fable.browser.engine.WebsiteDevToolsEngine.buildCommandScript(cmdJson)
+                var res = evalStr(cmdJs)
+                if (op != "destroy" && res.contains("\"not_attached\"")) {
+                    val bootJs = com.fable.browser.engine.WebsiteDevToolsEngine.buildBootstrapScript()
+                    evalStr(bootJs + ";\"attached\";")
+                    res = evalStr(cmdJs)
+                }
+                return res
+            }
+
             override suspend fun runMemoryCommand(cmdJson: String): String {
                 val startMs = System.currentTimeMillis()
                 val cmdObj = runCatching { org.json.JSONObject(cmdJson) }.getOrNull()

@@ -92,7 +92,7 @@ fun BrowserScreen(
     val prompt by viewModel.prompt.collectAsStateWithLifecycle()
     val contextTarget by viewModel.contextMenu.collectAsStateWithLifecycle()
     val showDisclosure by viewModel.showDisclosure.collectAsStateWithLifecycle()
-    val topSites by viewModel.topSites.collectAsStateWithLifecycle()
+    // topSites is collected inside IsolatedNewTabPage only when url == "about:blank"
     val captureHandle = remember { GeckoCaptureHandle() }
     captureHandle.thumbnailWidth = if (settings.memoryMode == com.fable.browser.data.model.MemoryMode.LOW) 240 else 360
 
@@ -380,8 +380,8 @@ fun BrowserScreen(
                         modifier = Modifier.fillMaxSize()
                     )
                     if (url == "about:blank" && !incognito && !loading && !fullScreen && interstitial == null) {
-                        NewTabPage(
-                            topSites = topSites,
+                        IsolatedNewTabPage(
+                            topSitesFlow = viewModel.topSites,
                             onSearch = { viewModel.startEditing() },
                             onOpen = { viewModel.load(it) },
                             modifier = Modifier.fillMaxSize()
@@ -1075,6 +1075,22 @@ private fun IsolatedOmnibox(
         onSubmit = onSubmit,
         onStartEditing = onStartEditing,
         onShieldClick = onShieldClick,
+        modifier = modifier
+    )
+}
+
+@Composable
+private fun IsolatedNewTabPage(
+    topSitesFlow: kotlinx.coroutines.flow.StateFlow<List<com.fable.browser.data.model.TopSite>>,
+    onSearch: () -> Unit,
+    onOpen: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val topSites by topSitesFlow.collectAsStateWithLifecycle()
+    NewTabPage(
+        topSites = topSites,
+        onSearch = onSearch,
+        onOpen = onOpen,
         modifier = modifier
     )
 }

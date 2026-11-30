@@ -9,6 +9,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import androidx.compose.ui.Modifier
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -69,11 +72,14 @@ object Routes {
 @Composable
 fun FableApp() {
     val viewModel: BrowserViewModel = hiltViewModel()
-    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val themeModeFlow = remember(viewModel) {
+        viewModel.settings.map { it.themeMode }.distinctUntilChanged()
+    }
+    val themeMode by themeModeFlow.collectAsStateWithLifecycle(initialValue = com.fable.browser.data.model.ThemeMode.SYSTEM)
     val incognito by viewModel.isIncognito.collectAsStateWithLifecycle()
     val navController = rememberNavController()
 
-    FableTheme(themeMode = settings.themeMode, incognito = incognito) {
+    FableTheme(themeMode = themeMode, incognito = incognito) {
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = MaterialTheme.colorScheme.background

@@ -59,8 +59,8 @@ object HybridEngineBridge {
     }
 
     private val bootstrapCache: MutableMap<String, String> = java.util.Collections.synchronizedMap(
-        object : java.util.LinkedHashMap<String, String>(8, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 6
+        object : java.util.LinkedHashMap<String, String>(4, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 2
         }
     )
 

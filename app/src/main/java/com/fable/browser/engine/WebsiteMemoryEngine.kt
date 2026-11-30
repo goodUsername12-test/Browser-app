@@ -3955,8 +3955,12 @@ keys = cur.depth <= 2 ? Object.getOwnPropertyNames(obj) : Object.keys(obj);
 try { keys = Object.keys(obj); } catch (_2) { skippedXOriginCount++; continue; }
 }
 var isFastPlainPre = false;
+var isFrozenPlain = false;
 if (cur.depth > 0) {
-try { isFastPlainPre = (obj.constructor === _PlainObjCtor); } catch (_) {}
+try {
+isFastPlainPre = (obj.constructor === _PlainObjCtor);
+if (isFastPlainPre && Object.isFrozen(obj)) isFrozenPlain = true;
+} catch (_) {}
 }
 if (!isFastPlainPre && cur.depth > 0 && cur.depth <= 4) {
 try {
@@ -4020,7 +4024,7 @@ try {
 desc = Object.getOwnPropertyDescriptor(obj, k);
 if (!desc && cur.depth > 0) {
 var pCh = findPropertyDescriptorChain(obj, k);
-if (pCh && pCh.desc && typeof pCh.desc.get === "function" && typeof pCh.desc.set === "function") desc = pCh.desc;
+if (pCh && pCh.desc) desc = pCh.desc;
 }
 } catch (_) { skippedXOriginCount++; continue; }
 isWritable = false;
@@ -4045,7 +4049,7 @@ if (!wantNum) continue;
 if (wantExact) { if (Math.abs(val - v1) > epsN) continue; }
 else if (!matchNum(val, 0, false, effDt, sc, v1, v2)) continue;
 if (needCheckDesc) {
-if (INTERNAL_KEY_RE.test(k) || SENSITIVE_KEY_RE.test(k)) continue;
+if (isFrozenPlain || INTERNAL_KEY_RE.test(k) || SENSITIVE_KEY_RE.test(k)) continue;
 try {
 var dN = Object.getOwnPropertyDescriptor(obj, k);
 if (dN && (("value" in dN && !dN.writable) || (!("value" in dN) && typeof dN.set !== "function"))) continue;
@@ -4095,10 +4099,16 @@ if (dB && (("value" in dB && !dB.writable) || (!("value" in dB) && typeof dB.set
 } else if (!isWritable) continue;
 out.push({ id: "js:" + (cur.depth === 0 ? k : (cur.path + "." + k)), kind: "js", objRef: mkRef(obj), key: k, dt: "i64", prev: bNum });
 } else if (tv === "function" && cur.depth <= 1) {
-if (SKIP_SUBTREE_KEYS.has(k)) continue;
+if (SKIP_SUBTREE_KEYS.has(k) || INTERNAL_KEY_RE.test(k)) continue;
 try {
+var fnStr = origToStr.call(val);
+if (fnStr && fnStr.indexOf("[native code]") !== -1) continue;
 if (!visited.has(val)) {
+if (cur.depth === 0 && WRAPPER_PATH_RE.test(k)) {
+if (deferredWrapperQueue.length < 64) deferredWrapperQueue.push({ obj: val, path: k, depth: 1 });
+} else {
 queue.push({ obj: val, path: cur.depth === 0 ? k : (cur.path + "." + k), depth: cur.depth + 1 });
+}
 }
 } catch (_) {}
 }
@@ -4439,6 +4449,9 @@ var needK = (w ^ tU) >>> 0;
 if (needK === 0 || needK === 0xFFFFFFFF || needK === w) continue;
 for (var di = 0; di < deltas.length; di++) {
 var nj = j + deltas[di];
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_8 = """
 if (nj < 0 || nj >= u32.length) continue;
 if (u32[nj] === needK) {
 var off2 = j << 2;
@@ -4447,9 +4460,6 @@ out.push({
 id: labelPrefix + "+0x" + off2.toString(16).toUpperCase() + ":i32^@0x" + koff.toString(16).toUpperCase(),
 kind: kind, bufIdx: bufIdx, memRef: memRef, abRef: abRef,
 off: off2, dt: "i32", len: 4, prev: targetI32 | 0, scale: 0,
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_8 = """
 xorMode: 2, xorKey: needK, xorKeyOff: koff
 });
 break;
@@ -4919,6 +4929,9 @@ var ident = cmd.identity || {};
 var targetFull = String(ident.addr || cmd.id || "");
 if (targetFull && !isForThisFrame(targetFull)) return { ok: false, skippedFrame: true };
 var locRe = stripOwnFramePrefix(targetFull || String(ident.localId || ""));
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_9 = """
 // Stage 1: Existing watchRef live (for binary hits with a saved AOB signature, verify signature still matches at old offset!)
 var exRe = watchRefs.get(locRe);
 if (exRe) {
@@ -4927,9 +4940,6 @@ if (ident.sig && typeof ident.sig === "string" && (exRe.kind === "wasm" || exRe.
 var biChk = getBufferForHit(exRe);
 var patChk = parseAob(ident.sig);
 var sOffChk = Number(ident.sigOff) || 12;
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_9 = """
 if (biChk && patChk.bytes.length >= 8 && exRe.off >= sOffChk && exRe.off - sOffChk + patChk.bytes.length <= biChk.byteLen) {
 var u8c = new Uint8Array(biChk.buf, biChk.byteOff + exRe.off - sOffChk, patChk.bytes.length);
 for (var ciS = 0; ciS < patChk.bytes.length; ciS++) {
@@ -5369,6 +5379,9 @@ return { ok: true, frameId: FRAME_ID };
 }
 if (cmd.op === "unfreezeAll") {
 clearAllFreezes();
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_10 = """
 return { ok: true, frameId: FRAME_ID };
 }
 if (cmd.op === "setTrace") {
@@ -5382,9 +5395,6 @@ return { ok: true, frameId: FRAME_ID, traces: collectTraceLogsMap() };
 }
 if (cmd.op === "clearTrace") {
 if (cmd.id) {
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_10 = """
 if (!isForThisFrame(cmd.id)) return { ok: false, skippedFrame: true };
 var tOnly = traceMap.get(stripOwnFramePrefix(cmd.id));
 if (tOnly) { tOnly.events = []; tOnly.writeCount = 0; }
@@ -5816,6 +5826,9 @@ for (var pi = 0; pi < u32p.length && pItems.length < 120; pi++) {
 var pval = u32p[pi];
 if (pval >= loOff && pval <= targetOff && (pval & 3) === 0 && (pi << 2) !== targetOff) {
 var pOff = pi << 2;
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_11 = """
 var pLocalId = prefP + "+0x" + pOff.toString(16).toUpperCase() + ":u32";
 if (!watchRefs.has(pLocalId)) {
 watchRefs.set(pLocalId, { id: pLocalId, kind: recPtr.kind, bufIdx: recPtr.bufIdx, memRef: recPtr.memRef, abRef: recPtr.abRef, off: pOff, dt: "u32", len: 4, prev: pval, scale: 0 });
@@ -5825,9 +5838,6 @@ ptrAddr: qualifyId(pLocalId),
 pointsTo: "0x" + pval.toString(16).toUpperCase(),
 offset: "+0x" + (targetOff - pval).toString(16).toUpperCase(),
 region: prefP
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_11 = """
 });
 }
 }
@@ -6146,8 +6156,15 @@ var items = [];
 var vectors = [];
 var seenIds = new _NSet();
 var visited = new WeakSet();
+var PHYS_SKIP_RE = /(?:^|[:.\[\]_\-])(__next_data__|adsbygoogle|googlesyndication|prebid|pbjs|onetrust|cookiebot|sentry|datadog|intercom|hotjar|datalayer|fbq|_hjsettings|__react_devtools)(?:${'$'}|[.\[\]_\-\d])/i;
 var queue = [{ obj: window, path: "window", depth: 0 }];
 try { seedEngineAndFrameworkRoots(window, queue, visited); } catch (_) {}
+for (var pci = 0; pci < closureObjRefs.length && pci < 80; pci++) {
+try {
+var pco = closureObjRefs[pci].deref();
+if (pco && !visited.has(pco) && !isSkippedBuiltinObject(pco)) queue.push({ obj: pco, path: "closure#" + pci, depth: 1 });
+} catch (_) {}
+}
 var qHead = 0, visitedCnt = 0;
 while (qHead < queue.length && visitedCnt < 16000 && items.length < maxRet * 2) {
 if ((visitedCnt & 511) === 0 && Date.now() >= deadline) break;
@@ -6202,7 +6219,7 @@ var maxPhKeys = cur.depth === 0 ? keys.length : Math.min(keys.length, 220);
 for (var ki = 0; ki < maxPhKeys && items.length < maxRet * 2; ki++) {
 var k = keys[ki];
 if (SKIP_KEYS.has(k) || INTERNAL_KEY_RE.test(k) || SENSITIVE_KEY_RE.test(k)) continue;
-if (cur.depth === 0 && WRAPPER_PATH_RE.test(k)) continue;
+if (cur.depth === 0 && PHYS_SKIP_RE.test(k)) continue;
 if (k.length > 2 && k[0] === "o" && k[1] === "n" && k[2] >= "a" && k[2] <= "z") continue;
 var v;
 try { v = obj[k]; } catch (_) { continue; }
@@ -6225,8 +6242,8 @@ evidence: "Matched physics field " + k + " = " + formatVal(v, dtp)
 if (cls.uiLike < 65) items.push(pEntry);
 }
 }
-} else if (v && typeof v === "object" && cur.depth < 7 && !SKIP_SUBTREE_KEYS.has(k)) {
-if (WRAPPER_PATH_RE.test(fullP) || isSkippedBuiltinObject(v)) continue;
+} else if (v && typeof v === "object" && cur.depth < 8 && !SKIP_SUBTREE_KEYS.has(k)) {
+if (PHYS_SKIP_RE.test(fullP) || isSkippedBuiltinObject(v)) continue;
 try { if (!visited.has(v)) queue.push({ obj: v, path: fullP, depth: cur.depth + 1 }); } catch (_) {}
 }
 }
@@ -6258,6 +6275,9 @@ items.push({
 addr: qualifyId(wid), val: formatVal(fv, "f32"), type: "f32", kind: "wasm",
 category: "gravity", role: "WASM Gravity Constant", vecGroup: "",
 confidenceScore: 86, uiOnlyLikelihood: 4,
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_12 = """
 evidence: "WASM f32 physics gravity signature (" + formatVal(fv, "f32") + ")"
 });
 }
@@ -6283,9 +6303,6 @@ var origVal = rd0.val;
 var cl = classifyHitAuthority(rec);
 var leafKey = rec.kind === "js" ? String(rec.key || "") : loc;
 var pCls = classifyPhysicsKey(leafKey, loc);
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_12 = """
 var uiLike = (rec.kind === "dom" || cl.role === "ui") ? 92 : (pCls ? pCls.uiLike : 25);
 var posCorr = 0, accelCorr = 0;
 var siblingSnaps = [];
@@ -6563,28 +6580,38 @@ else if (kk === "idb") { storageHits++; idbHits++; }
 else storageHits++;
 }
 var html5Hits = domHits + storageHits + canvasHits + (canvasHits === 0 && canvasHudNums.length > 0 ? 1 : 0);
-var topItem = null;
-for (var ti0 = 0; ti0 < items.length; ti0++) {
-if (items[ti0].role !== "ui" && items[ti0].role !== "wrapper" && items[ti0].kind !== "canvas2d") { topItem = items[ti0]; break; }
+var candItems = [];
+for (var ti0 = 0; ti0 < items.length && candItems.length < 4; ti0++) {
+if (items[ti0].role !== "ui" && items[ti0].role !== "wrapper" && items[ti0].kind !== "canvas2d" && items[ti0].kind !== "worker_msg") {
+candItems.push(items[ti0]);
 }
-if (!topItem && items.length > 0) topItem = items[0];
+}
+if (candItems.length === 0 && items.length > 0) candItems.push(items[0]);
+var topItem = candItems[0] || null;
 var typeInspectOk = false;
 var mirrorsCount = 0;
 var authVerdict = "";
 var authWritable = false;
 var authAccepted = false;
 var deepFreezeOk = false;
+for (var aci = 0; aci < candItems.length; aci++) {
+var cIt = candItems[aci];
+var au = handleCmd({ op: "testAuthority", id: cIt.addr });
+if (au && au.ok) {
+if (aci === 0 || (au.writable && au.accepted && !(authWritable && authAccepted))) {
+topItem = cIt;
+authVerdict = String(au.verdict || "");
+authWritable = !!au.writable;
+authAccepted = !!au.accepted;
+}
+if (authWritable && authAccepted) break;
+}
+}
 if (topItem && topItem.addr) {
 var ti = handleCmd({ op: "inspectTypes", id: topItem.addr });
 typeInspectOk = !!(ti && ti.ok);
 var mir = handleCmd({ op: "findMirrors", id: topItem.addr });
 if (mir && mir.ok) mirrorsCount = (mir.count || 0) + (mir.uiCount || 0);
-var au = handleCmd({ op: "testAuthority", id: topItem.addr });
-if (au && au.ok) {
-authVerdict = String(au.verdict || "");
-authWritable = !!au.writable;
-authAccepted = !!au.accepted;
-}
 if (cmd.deepFreeze && authWritable && authAccepted) {
 var locDF = stripOwnFramePrefix(topItem.addr);
 var recDF = watchRefs.get(locDF);
@@ -6712,6 +6739,9 @@ if (rec.kind === "js" || rec.kind === "map") {
 if (role === "ui" || role === "wrapper") return 3;
 return 1; // JS game model
 }
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_13 = """
 if (rec.kind === "worker_msg") return 2; // worker boundary
 if (rec.kind === "dom" && role === "ui_state") return 2;
 return 3; // display HUD (dom ui / canvas2d)
@@ -6734,9 +6764,6 @@ var stg = baseVal * sf;
 if (!Number.isFinite(stg) || Math.abs(stg) < 1 || Math.abs(stg) > 9007199254740991) continue;
 if (sf < 1 && Math.abs(stg - Math.round(stg)) > 0.001) continue;
 var normT = Math.abs(stg - Math.round(stg)) <= 1e-6 ? Math.round(stg) : stg;
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_13 = """
 var info = { sf: sf, label: sLbl, target: normT };
 exactMap.set(normT, info);
 if (Number.isInteger(normT) && normT >= -2147483648 && normT <= 2147483647) {
@@ -7210,6 +7237,9 @@ var obj = (entry.ref ? entry.ref.deref() : null) || entry.strongObj;
 if (!obj && entry.strVal) {
 var sTrim = entry.strVal.trim();
 if (sTrim[0] === "{" || sTrim[0] === "[") {
+""".trimStart('\n').trimEnd('\n')
+
+    private val JS_PART_14 = """
 try { obj = origJsonParse(sTrim); } catch (_) {}
 } else if (/^[A-Za-z0-9+/=_-]+${'$'}/.test(sTrim)) {
 var bDec = decodeB64JsonSafe(sTrim);
@@ -7236,9 +7266,6 @@ jq.push({ node: v, jp: np });
 }
 }
 } else if (typeof entry.prim === "number" && dt !== "str" && matchNum(entry.prim, 0, false, dt === "auto" ? "f64" : dt, sc, v1, v2)) {
-""".trimStart('\n').trimEnd('\n')
-
-    private val JS_PART_14 = """
 out.push({ id: idBase, kind: "idb", objRef: null, idbDb: entry.dbName, idbStore: entry.store, idbKey: entry.rawKey, jpath: [], dt: Number.isInteger(entry.prim) ? "i32" : "f64", prev: entry.prim });
 }
 }

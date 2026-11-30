@@ -123,6 +123,7 @@ fun BrowserScreen(
     val context = LocalContext.current
     var menuOpen by rememberSaveable { mutableStateOf(false) }
     val isScreenRecording by ScreenRecorderManager.isRecording.collectAsStateWithLifecycle()
+    val devToolsState by viewModel.devToolsState.collectAsStateWithLifecycle()
     LaunchedEffect(settings.memoryEngineEnabled) {
         viewModel.memoryEngineManager.setEngineActive(settings.memoryEngineEnabled)
     }
@@ -588,7 +589,6 @@ fun BrowserScreen(
         LaunchedEffect(url, loading, settings.memoryEngineEnabled) {
             viewModel.memoryEngineManager.onActiveTabPageStateChanged(url, loading)
         }
-        val devToolsState by viewModel.devToolsState.collectAsStateWithLifecycle()
         LaunchedEffect(tab?.id, url, loading, devToolsState.isOpen) {
             if (devToolsState.isOpen && !loading) {
                 viewModel.devToolsManager.onActiveTabChanged()

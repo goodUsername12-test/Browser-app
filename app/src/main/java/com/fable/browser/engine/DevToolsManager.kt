@@ -386,7 +386,10 @@ class DevToolsManager @Inject constructor(
     }
 
     fun reloadTargetTab() {
-        resolveTargetTab()?.reload()
+        val t = resolveTargetTab()
+        if (t != null) {
+            if (t.isHybridBlink.value) t.hybridController?.reload() else t.session.reload()
+        }
         scope.launch {
             delay(600)
             refreshCurrentPanel()

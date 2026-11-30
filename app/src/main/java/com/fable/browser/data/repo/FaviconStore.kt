@@ -49,6 +49,19 @@ class FaviconStore @Inject constructor(
 
     fun cached(url: String): SiteIconImage? = key(url)?.let { memory.get(it) }
 
+    fun trimMemory(level: Int) {
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+        ) {
+            memory.evictAll()
+            missing.clear()
+        } else if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+        ) {
+            memory.trimToSize(32)
+        }
+    }
+
     suspend fun load(url: String): SiteIconImage? {
         val k = key(url) ?: return null
         memory.get(k)?.let { return it }

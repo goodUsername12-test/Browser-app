@@ -306,6 +306,7 @@ internal fun CeWatchTabContent(
     onTraceWatchValueFlow: (String) -> Unit = {},
     onClearValueFlowReport: () -> Unit = {},
     onWatchValueFlowNode: (MemValueFlowNode) -> Unit = {},
+    onLockValueFlowNode: (MemValueFlowNode) -> Unit = {},
     onToggleWatchFavorite: (String) -> Unit,
     onCycleWatchColorTag: (String) -> Unit,
     onSaveCheatRecipe: (String) -> Unit,
@@ -851,7 +852,16 @@ internal fun CeWatchTabContent(
                                     color = Color(0xFF0284C7),
                                     modifier = Modifier.clickable(enabled = !previewMode) { onWatchValueFlowNode(rootNode) }
                                 ) {
-                                    Text(text = "+ Watch Root", color = Color.White, fontSize = fsTiny, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = (6f * s).dp, vertical = (2.5f * s).dp))
+                                    Text(text = "+ Watch", color = Color.White, fontSize = fsTiny, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = (5.5f * s).dp, vertical = (2.5f * s).dp))
+                                }
+                                if (rootNode.writable) {
+                                    Surface(
+                                        shape = RoundedCornerShape((5f * s).dp),
+                                        color = Color(0xFF059669),
+                                        modifier = Modifier.clickable(enabled = !previewMode) { onLockValueFlowNode(rootNode) }
+                                    ) {
+                                        Text(text = "Lock Root", color = Color.White, fontSize = fsTiny, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = (5.5f * s).dp, vertical = (2.5f * s).dp))
+                                    }
                                 }
                             }
                         }

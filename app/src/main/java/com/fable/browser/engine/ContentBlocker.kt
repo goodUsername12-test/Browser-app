@@ -96,6 +96,11 @@ class ContentBlocker @Inject constructor(@ApplicationContext private val context
     ) {
         internal val blockedSubstringIndex = SubstringIndex(blockedSubstrings)
         internal val exceptionSubstringIndex = SubstringIndex(exceptionSubstrings)
+        internal val fastHostCache = java.util.Collections.synchronizedMap(
+            object : java.util.LinkedHashMap<String, Boolean>(128, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean = size > 512
+            }
+        )
 
         val ruleCount: Int
             get() = blockedDomains.size + blockedSubstrings.size
@@ -116,19 +121,32 @@ class ContentBlocker @Inject constructor(@ApplicationContext private val context
             if (filters != null) return
             withContext(Dispatchers.IO) {
                 val builder = Builder()
-                LISTS.forEach { list -> readList(list.file)?.let { builder.add(it) } }
+                LISTS.forEach { list -> streamListInto(list.file, builder) }
                 filters = builder.build()
                 cachedRulesJson = null
             }
         }
     }
 
-    private fun readList(name: String): String? {
+    fun clearRulesJsonCache() {
+        cachedRulesJson = null
+        filters?.fastHostCache?.clear()
+    }
+
+    private fun streamListInto(name: String, builder: Builder) {
         val updated = File(context.filesDir, "filters/$name")
-        if (updated.isFile && updated.length() > 0) return runCatching { updated.readText() }.getOrNull()
-        val bundled = runCatching { context.assets.open("filters/$name").bufferedReader().use { it.readText() } }.getOrNull()
-        if (!bundled.isNullOrEmpty()) return bundled
-        return runCatching { context.assets.open(name).bufferedReader().use { it.readText() } }.getOrNull()
+        if (updated.isFile && updated.length() > 0) {
+            runCatching { updated.bufferedReader().useLines { lines -> lines.forEach { builder.addLine(it) } } }
+            return
+        }
+        val bundledOk = runCatching {
+            context.assets.open("filters/$name").bufferedReader().useLines { lines -> lines.forEach { builder.addLine(it) } }
+            true
+        }.getOrDefault(false)
+        if (bundledOk) return
+        runCatching {
+            context.assets.open(name).bufferedReader().useLines { lines -> lines.forEach { builder.addLine(it) } }
+        }
     }
 
     suspend fun updateFromUrl(easylistUrl: String, easyprivacyUrl: String): Result<Int> = updateAll(
@@ -148,7 +166,7 @@ class ContentBlocker @Inject constructor(@ApplicationContext private val context
                     if (ok == 0) throw IllegalStateException("No filter list could be downloaded")
                     File(dir, STAMP).writeText(System.currentTimeMillis().toString())
                     val builder = Builder()
-                    LISTS.forEach { list -> readList(list.file)?.let { builder.add(it) } }
+                    LISTS.forEach { list -> streamListInto(list.file, builder) }
                     val fresh = builder.build()
                     filters = fresh
                     cachedRulesJson = null
@@ -230,23 +248,25 @@ class ContentBlocker @Inject constructor(@ApplicationContext private val context
     }
 
     private class Builder {
-        val blockedDomains = HashSet<String>(131_072)
-        val blockedSubstrings = LinkedHashSet<String>(8_192)
-        val exceptionDomains = HashSet<String>(4_096)
-        val exceptionSubstrings = LinkedHashSet<String>(2_048)
-        val cosmeticGeneric = LinkedHashSet<String>(16_384)
-        val cosmeticDomains = HashMap<String, LinkedHashSet<String>>(8_192)
-        val cosmeticExceptions = HashMap<String, HashSet<String>>(1_024)
-        val genericHideDomains = HashSet<String>(256)
+        val blockedDomains = HashSet<String>(1_024)
+        val blockedSubstrings = LinkedHashSet<String>(256)
+        val exceptionDomains = HashSet<String>(128)
+        val exceptionSubstrings = LinkedHashSet<String>(64)
+        val cosmeticGeneric = LinkedHashSet<String>(256)
+        val cosmeticDomains = HashMap<String, LinkedHashSet<String>>(128)
+        val cosmeticExceptions = HashMap<String, HashSet<String>>(64)
+        val genericHideDomains = HashSet<String>(32)
+
+        fun addLine(raw: String) {
+            val line = raw.trim()
+            if (line.isEmpty() || line[0] == '!' || line[0] == '[' || line[0] == '#' && !line.startsWith("##")) return
+            if (parseCosmetic(line)) return
+            if (parseHosts(line)) return
+            parseNetwork(line)
+        }
 
         fun add(text: String) {
-            for (raw in text.lineSequence()) {
-                val line = raw.trim()
-                if (line.isEmpty() || line[0] == '!' || line[0] == '[' || line[0] == '#' && !line.startsWith("##")) continue
-                if (parseCosmetic(line)) continue
-                if (parseHosts(line)) continue
-                parseNetwork(line)
-            }
+            for (raw in text.lineSequence()) addLine(raw)
         }
 
         private fun parseHosts(line: String): Boolean {
@@ -392,7 +412,10 @@ class ContentBlocker @Inject constructor(@ApplicationContext private val context
         fun shouldBlock(f: FilterSet, url: String, documentHost: String? = null): Boolean {
             val host = UrlUtils.host(url) ?: return false
             if (UrlUtils.isSameSite(host, documentHost)) return false
-            val blockedCandidate = matchesDomain(host, f.blockedDomains) || f.blockedSubstringIndex.matches(url)
+            val domainBlocked = f.fastHostCache[host] ?: matchesDomain(host, f.blockedDomains).also {
+                f.fastHostCache[host] = it
+            }
+            val blockedCandidate = domainBlocked || f.blockedSubstringIndex.matches(url)
             if (!blockedCandidate) return false
             if (matchesDomain(host, f.exceptionDomains)) return false
             if (f.exceptionSubstringIndex.matches(url)) return false

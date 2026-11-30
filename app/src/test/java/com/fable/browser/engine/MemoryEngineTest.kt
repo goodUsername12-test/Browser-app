@@ -323,4 +323,14 @@ class MemoryEngineTest {
         assertTrue(HybridEngineBridge.isHeavy3dGameUrl("https://browserbench.org/Speedometer3.1/"))
         assertFalse(HybridEngineBridge.isPure3dGameUrl("https://browserbench.org/Speedometer3.1/"))
     }
+
+    @Test
+    fun contentBlockerHostCacheAndBootstrapCacheClear() {
+        val fs = ContentBlocker.parse("||ads.example.com^\n||tracker.net^\n@@||safe.ads.example.com^")
+        assertTrue(ContentBlocker.shouldBlock(fs, "https://ads.example.com/banner.js", "news.org"))
+        assertTrue(ContentBlocker.shouldBlock(fs, "https://ads.example.com/pixel.gif", "news.org"))
+        assertFalse(ContentBlocker.shouldBlock(fs, "https://safe.ads.example.com/ok.js", "news.org"))
+        assertFalse(ContentBlocker.shouldBlock(fs, "https://ads.example.com/self.js", "ads.example.com"))
+        HybridEngineBridge.clearBootstrapCache()
+    }
 }

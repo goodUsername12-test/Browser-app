@@ -64,6 +64,10 @@ object HybridEngineBridge {
         }
     )
 
+    fun clearBootstrapCache() {
+        bootstrapCache.clear()
+    }
+
     fun isBenchmarkUrl(url: String): Boolean {
         if (isLocalHtmlAppUrl(url)) return true
         if (url.contains("/fable-bench.html", ignoreCase = true)) return true

@@ -190,7 +190,11 @@ fun BrowserScreen(
     val interstitial = tab?.interstitial?.collectAsStateWithLifecycle()?.value
     val findMatch = tab?.findMatch?.collectAsStateWithLifecycle()?.value
     val keepLoaded = tab?.isPinned?.collectAsStateWithLifecycle()?.value ?: false
-    val bookmarkFlow = remember(url) { viewModel.isBookmarked(url) }
+    val bookmarkUrlKey = remember(url) { url.substringBefore('#') }
+    val bookmarkFlow = remember(bookmarkUrlKey) {
+        if (bookmarkUrlKey.isBlank() || bookmarkUrlKey == "about:blank") kotlinx.coroutines.flow.flowOf(false)
+        else viewModel.isBookmarked(bookmarkUrlKey)
+    }
     val bookmarked by bookmarkFlow.collectAsStateWithLifecycle(initialValue = false)
 
     BackHandler(enabled = fullScreen || omniboxFocused || findQuery != null || canGoBack || interstitial != null) {
@@ -671,6 +675,7 @@ fun BrowserScreen(
                 onTraceWatchValueFlow = viewModel.memoryEngineManager::traceWatchValueFlow,
                 onClearValueFlowReport = viewModel.memoryEngineManager::clearValueFlowReport,
                 onWatchValueFlowNode = viewModel.memoryEngineManager::watchValueFlowNode,
+                onLockValueFlowNode = viewModel.memoryEngineManager::watchAndLockValueFlowNode,
                 onToggleWatchFavorite = viewModel.memoryEngineManager::toggleWatchFavorite,
                 onCycleWatchColorTag = viewModel.memoryEngineManager::cycleWatchColorTag,
                 onSaveCheatRecipe = { id -> viewModel.memoryEngineManager.saveCheatRecipeFromWatch(id) },

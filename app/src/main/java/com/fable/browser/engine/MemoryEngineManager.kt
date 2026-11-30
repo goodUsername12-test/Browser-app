@@ -1075,6 +1075,19 @@ class MemoryEngineManager @Inject constructor(
         )
     }
 
+    fun watchAndLockValueFlowNode(node: MemValueFlowNode) {
+        if (node.addr.isBlank() || !node.writable) {
+            watchValueFlowNode(node)
+            return
+        }
+        watchValueFlowNode(node)
+        val wid = "${MemScope.PAGE_WASM.name}|${node.addr}"
+        val entry = _state.value.watchList.firstOrNull { it.id == wid } ?: return
+        if (!entry.frozen) {
+            toggleWatchFreeze(entry.id)
+        }
+    }
+
     fun clearPhysicsScan() {
         _state.update { it.copy(physicsItems = emptyList(), physicsVectors = emptyList()) }
     }

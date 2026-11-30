@@ -18,6 +18,8 @@ import javax.inject.Inject
 class FableApplication : Application() {
     @Inject lateinit var engineManager: Lazy<EngineManager>
     @Inject lateinit var tabManager: Lazy<TabManager>
+    @Inject lateinit var contentBlocker: Lazy<com.fable.browser.engine.ContentBlocker>
+    @Inject lateinit var faviconStore: Lazy<com.fable.browser.data.repo.FaviconStore>
 
     val isMainProcess: Boolean by lazy { currentProcessName().let { it == null || it == packageName } }
 
@@ -38,6 +40,11 @@ class FableApplication : Application() {
         if (isMainProcess) {
             if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
                 FableUnifiedEngine.scheduleCookieFlush(immediate = true)
+            }
+            if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+                contentBlocker.get().clearRulesJsonCache()
+                faviconStore.get().trimMemory(level)
+                com.fable.browser.engine.HybridEngineBridge.clearBootstrapCache()
             }
             tabManager.get().onTrimMemory(level)
         }

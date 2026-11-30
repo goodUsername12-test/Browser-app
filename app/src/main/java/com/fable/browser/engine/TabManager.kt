@@ -1398,6 +1398,9 @@ class TabManager @Inject constructor(
             return
         }
         val policy = memoryPolicy()
+        if (level >= TRIM_RUNNING_LOW) {
+            HybridEngineBridge.clearBootstrapCache()
+        }
         when {
             level >= TRIM_COMPLETE -> evictBackgroundTabs(includeRetainedBlink = true)
             level >= TRIM_BACKGROUND -> if (policy.unloadOnBackgroundTrim) evictBackgroundTabs(includeRetainedBlink = false)

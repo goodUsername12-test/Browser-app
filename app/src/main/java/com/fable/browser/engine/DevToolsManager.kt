@@ -1642,7 +1642,7 @@ class DevToolsManager @Inject constructor(
         val dbgSt = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "debug_state"))) }.getOrNull()
         val l3DbgOk = bpAddObj?.optBoolean("ok", false) == true && (dbgSt?.optJSONArray("hits")?.length() ?: 0) >= 1 && acOk
         val l4DiagObj = runCatching { JSONObject(NativeDevToolsCore.readEngineDiagnostics()) }.getOrNull()
-        val l4FlameObj = runCatching { JSONObject(NativeDevToolsCore.aggregateFlameProfile("[{"n":"render","k":"js","ms":40}]")) }.getOrNull()
+        val l4FlameObj = runCatching { JSONObject(NativeDevToolsCore.aggregateFlameProfile("""[{"n":"render","k":"js","ms":40}]""")) }.getOrNull()
         val l4Ok = l4DiagObj?.optBoolean("ok", false) == true && (l4DiagObj.optLong("threads", 0L) > 0L) &&
             l4FlameObj?.optBoolean("ok", false) == true && l4FlameObj.optLong("totalMs", 0L) == 40L
 

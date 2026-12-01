@@ -51,7 +51,8 @@
   if (IS_LOCAL_TOOL) return;
 
   const IS_CHALLENGE_HOST =
-    /(?:^|\.)(challenges\.cloudflare\.com|recaptcha\.net|hcaptcha\.com|arkoselabs\.com|funcaptcha\.com)$/i.test(HOST) ||
+    /(?:^|\.)(challenges\.cloudflare\.com|turnstile\.cloudflare\.com|cloudflare\.com|recaptcha\.net|hcaptcha\.com|arkoselabs\.com|funcaptcha\.com|geetest\.com|mtcaptcha\.com|datadome\.co|captcha-delivery\.com|perimeterx\.net)$/i.test(HOST) ||
+    /^\/cdn-cgi\/(challenge-platform|turnstile|bm\/cv)/i.test(location.pathname || "") ||
     (HOST.endsWith(".google.com") && /^\/recaptcha\//i.test(location.pathname || "")) ||
     (HOST.endsWith(".gstatic.com") && /^\/recaptcha\//i.test(location.pathname || ""));
   if (IS_CHALLENGE_HOST) return;
@@ -906,6 +907,20 @@
       }
     }
 
+    function isChallengeIframeEl(el, w) {
+      try {
+        const src = String((el && el.getAttribute && el.getAttribute("src")) || (el && el.src) || "");
+        if (/(?:challenges\.cloudflare\.com|turnstile\.cloudflare\.com|recaptcha\.net|hcaptcha\.com|arkoselabs\.com|funcaptcha\.com|\/cdn-cgi\/challenge-platform|\/recaptcha\/)/i.test(src)) {
+          return true;
+        }
+        const href = String((w && w.location && w.location.href) || "");
+        if (/(?:challenges\.cloudflare\.com|turnstile\.cloudflare\.com|recaptcha\.net|hcaptcha\.com|arkoselabs\.com|funcaptcha\.com|\/cdn-cgi\/challenge-platform|\/recaptcha\/)/i.test(href)) {
+          return true;
+        }
+      } catch (e) {}
+      return false;
+    }
+
     function shieldFrames() {
       const IF = proto("HTMLIFrameElement");
       const cw = desc(IF, "contentWindow");
@@ -915,7 +930,7 @@
         defGet(IF, "contentWindow", function () {
           const w = g.call(this);
           try {
-            if (w) install(w);
+            if (w && !isChallengeIframeEl(this, w)) install(w);
           } catch (e) {
           }
           return w;
@@ -926,7 +941,7 @@
         defGet(IF, "contentDocument", function () {
           const d = g.call(this);
           try {
-            if (d && d.defaultView) install(d.defaultView);
+            if (d && d.defaultView && !isChallengeIframeEl(this, d.defaultView)) install(d.defaultView);
           } catch (e) {
           }
           return d;

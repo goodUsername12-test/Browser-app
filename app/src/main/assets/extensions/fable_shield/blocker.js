@@ -1264,6 +1264,9 @@ function captureStreamIfEnabled(details) {
     if (!/^https?:/i.test(url)) return;
     const reqHost = hostOf(url) || "";
     const docHostCap = hostOf(details.documentUrl || details.originUrl || "") || reqHost;
+    if (isChallengeOrTurnstileHost(reqHost) || isChallengeOrTurnstileHost(docHostCap) || isChallengeOrTurnstileUrl(url) || hasChallengeAncestor(details)) {
+      return;
+    }
     if (!liveCapture.active && /(?:^|\.)(browserbench\.org|web\.basemark\.com|html5test\.com)$/i.test(docHostCap)) {
       return;
     }
@@ -1482,13 +1485,29 @@ function isSameSite(a, b) {
 }
 
 function isChallengeOrTurnstileHost(h) {
-  return !!h && /(?:^|\.)(challenges\.cloudflare\.com|cloudflare\.com|recaptcha\.net|hcaptcha\.com|arkoselabs\.com|funcaptcha\.com|workos\.com|auth0\.com)$/i.test(h);
+  return !!h && /(?:^|\.)(challenges\.cloudflare\.com|turnstile\.cloudflare\.com|cloudflare\.com|cloudflareinsights\.com|recaptcha\.net|hcaptcha\.com|arkoselabs\.com|funcaptcha\.com|workos\.com|auth0\.com|geetest\.com|mtcaptcha\.com|datadome\.co|captcha-delivery\.com|perimeterx\.net)$/i.test(h);
+}
+
+function isChallengeOrTurnstileUrl(u) {
+  if (!u || typeof u !== "string") return false;
+  return /\/cdn-cgi\/(challenge-platform|turnstile|bm\/cv|trace)/i.test(u) ||
+    /(?:google\.com|gstatic\.com)\/recaptcha\//i.test(u) ||
+    /\/turnstile\/v0\//i.test(u);
+}
+
+function hasChallengeAncestor(details) {
+  if (!details || !Array.isArray(details.frameAncestors)) return false;
+  for (let i = 0; i < details.frameAncestors.length; i++) {
+    const u = details.frameAncestors[i] && details.frameAncestors[i].url;
+    if (u && (isChallengeOrTurnstileHost(hostOf(u)) || isChallengeOrTurnstileUrl(u))) return true;
+  }
+  return false;
 }
 
 function shouldBlock(url, documentUrl) {
   const host = hostOf(url);
   if (!host) return false;
-  if (isChallengeOrTurnstileHost(host)) return false;
+  if (isChallengeOrTurnstileHost(host) || isChallengeOrTurnstileUrl(url)) return false;
   const docHost = documentUrl ? hostOf(documentUrl) : null;
   if (docHost && isSameSite(host, docHost)) return false;
 
@@ -1565,7 +1584,7 @@ function onBeforeSendHeaders(details) {
   const headers = [];
   const docHost = hostOf(details.documentUrl || details.originUrl || details.url);
   const target = hostOf(details.url);
-  if (isChallengeOrTurnstileHost(target) || isChallengeOrTurnstileHost(docHost)) return {};
+  if (isChallengeOrTurnstileHost(target) || isChallengeOrTurnstileHost(docHost) || isChallengeOrTurnstileUrl(details.url) || hasChallengeAncestor(details)) return {};
   let sawDnt = false;
   let sawSaver = false;
 

@@ -30,6 +30,7 @@ struct IndexedSnapshot {
     int64_t wasmBytes = 0;
     int64_t jsHeapUsed = 0;
     int64_t jsHeapTotal = 0;
+    int64_t jsHeapLimit = 0;
     std::unordered_map<std::string, CtorEntry> ctors;
 };
 
@@ -126,6 +127,7 @@ static IndexedSnapshot parse_and_index(const std::string& id, const std::string&
     extract_int64_field(json, "wasmBytes", snap.wasmBytes);
     extract_int64_field(json, "jsHeapUsed", snap.jsHeapUsed);
     extract_int64_field(json, "jsHeapTotal", snap.jsHeapTotal);
+    extract_int64_field(json, "jsHeapLimit", snap.jsHeapLimit);
 
     // Parse "ctors":[ {"n":"Object","c":120,"b":14400}, ... ]
     size_t arrPos = json.find("\"ctors\"");
@@ -192,7 +194,7 @@ static std::string index_snapshot_impl(const std::string& id, const std::string&
         hdr, sizeof(hdr),
         "{\"ok\":true,\"id\":\"%s\",\"ts\":%lld,\"totalObjects\":%lld,\"totalBytes\":%lld,"
         "\"domNodes\":%lld,\"detachedDom\":%lld,\"abBytes\":%lld,\"wasmBytes\":%lld,"
-        "\"jsHeapUsed\":%lld,\"jsHeapTotal\":%lld,\"ctorKinds\":%zu,\"top\":[",
+        "\"jsHeapUsed\":%lld,\"jsHeapTotal\":%lld,\"jsHeapLimit\":%lld,\"ctorKinds\":%zu,\"top\":[",
         json_escape(snap.id).c_str(),
         static_cast<long long>(snap.timestampMs),
         static_cast<long long>(snap.totalObjects),
@@ -203,6 +205,7 @@ static std::string index_snapshot_impl(const std::string& id, const std::string&
         static_cast<long long>(snap.wasmBytes),
         static_cast<long long>(snap.jsHeapUsed),
         static_cast<long long>(snap.jsHeapTotal),
+        static_cast<long long>(snap.jsHeapLimit),
         sorted.size());
     out += hdr;
 

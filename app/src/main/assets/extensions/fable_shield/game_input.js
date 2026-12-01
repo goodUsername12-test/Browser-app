@@ -4,7 +4,14 @@
   globalThis.__fableGameInput = true;
   try {
     if (window !== window.top) return;
-    if (/browserbench\.org$/i.test(location.hostname || "")) return;
+    const h = (location.hostname || "").toLowerCase();
+    const p = location.pathname || "";
+    if (
+      /browserbench\.org$/i.test(h) ||
+      /(?:^|\.)(challenges\.cloudflare\.com|cloudflare\.com|recaptcha\.net|hcaptcha\.com|arkoselabs\.com|funcaptcha\.com|geetest\.com|mtcaptcha\.com|datadome\.co|captcha-delivery\.com|perimeterx\.net)$/i.test(h) ||
+      /^\/cdn-cgi\/(challenge-platform|turnstile|bm\/cv)/i.test(p) ||
+      /^\/recaptcha\//i.test(p)
+    ) return;
   } catch (_) {}
 
   let enabled = true;
@@ -208,9 +215,13 @@
     }
   }
 
-  try {
-    const pageWin = window.wrappedJSObject;
-    if (pageWin && typeof exportFunction === "function" && pageWin.MouseEvent) {
+  let protoPatchesInstalled = false;
+  function installGameProtoPatches() {
+    if (protoPatchesInstalled || !enabled) return;
+    protoPatchesInstalled = true;
+    try {
+      const pageWin = window.wrappedJSObject;
+      if (pageWin && typeof exportFunction === "function" && pageWin.MouseEvent) {
       const mouseProto = pageWin.MouseEvent.prototype;
       const make = (prop, idx) => {
         const desc = Object.getOwnPropertyDescriptor(mouseProto, prop);
@@ -453,32 +464,34 @@
           });
         }
       }
-        const xRectDesc = Object.getOwnPropertyDescriptor(window.Element.prototype, "getBoundingClientRect");
-        const xRectFn = xRectDesc && xRectDesc.value;
-        if (typeof xRectFn === "function") {
-          Object.defineProperty(cProto, "getBoundingClientRect", {
-            value: exportFunction(function () {
-              try {
-                if (enabled && marked.has(this)) {
-                  const hit = canvasRects.get(this);
-                  const t = now();
-                  if (hit && t - hit.t < 250) return hit.r;
-                  const r = xRectFn.call(this);
-                  canvasRects.set(this, { r, t });
-                  return r;
+        if (pageWin.HTMLCanvasElement) {
+          const cProtoRect = pageWin.HTMLCanvasElement.prototype;
+          const xRectDesc = Object.getOwnPropertyDescriptor(window.Element.prototype, "getBoundingClientRect");
+          const xRectFn = xRectDesc && xRectDesc.value;
+          if (typeof xRectFn === "function") {
+            Object.defineProperty(cProtoRect, "getBoundingClientRect", {
+              value: exportFunction(function () {
+                try {
+                  if (enabled && marked.has(this)) {
+                    const hit = canvasRects.get(this);
+                    const t = now();
+                    if (hit && t - hit.t < 250) return hit.r;
+                    const r = xRectFn.call(this);
+                    canvasRects.set(this, { r, t });
+                    return r;
+                  }
+                } catch (_) {
                 }
-              } catch (_) {
-              }
-              return xRectFn.call(this);
-            }, window),
-            configurable: true,
-            writable: true,
-          });
+                return xRectFn.call(this);
+              }, window),
+              configurable: true,
+              writable: true,
+            });
+          }
         }
-
-
+      }
+    } catch (_) {
     }
-  } catch (_) {
   }
 
 
@@ -606,6 +619,7 @@
         const r = c.getBoundingClientRect();
         const big = r.width >= vw * 0.7 && r.height >= vh * 0.6;
         if (!big) continue;
+        installGameProtoPatches();
         if (!marked.has(c)) {
           c.style.setProperty("touch-action", "none", "important");
           c.style.setProperty("-webkit-user-select", "none", "important");
@@ -665,6 +679,7 @@
       }
       const el = document.fullscreenElement;
       if (el && enabled && el.tagName !== "VIDEO") {
+        installGameProtoPatches();
         el.style.setProperty("touch-action", "none", "important");
         el.style.setProperty("user-select", "none", "important");
         el.style.setProperty("-webkit-user-select", "none", "important");

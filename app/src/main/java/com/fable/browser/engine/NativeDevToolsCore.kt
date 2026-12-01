@@ -105,6 +105,7 @@ object NativeDevToolsCore {
             put("wasmBytes", raw.optLong("wasmBytes", 0L))
             put("jsHeapUsed", raw.optLong("jsHeapUsed", 0L))
             put("jsHeapTotal", raw.optLong("jsHeapTotal", 0L))
+            put("jsHeapLimit", raw.optLong("jsHeapLimit", 0L))
             put("ctorKinds", sorted.size)
             put("top", topArr)
         }

@@ -337,11 +337,29 @@ class EngineManager @Inject constructor(
     }
 
     private fun trustedSitesJson(d: Settings): String {
-        val builtInAuthDomains = listOf("challenges.cloudflare.com", "cloudflare.com", "dust.tt", "recaptcha.net", "hcaptcha.com")
-        val hosts = (d.fpTrustedSites.split(',').map { it.trim() }.filter { it.isNotEmpty() } + builtInAuthDomains).distinct()
-        return hosts.joinToString(prefix = "[", postfix = "]", separator = ",") { host ->
-            "{\"firstPartyDomain\":\"$host\",\"overrides\":\"-AllTargets\"}"
+        val builtInAuthDomains = listOf(
+            "challenges.cloudflare.com",
+            "turnstile.cloudflare.com",
+            "cloudflare.com",
+            "dust.tt",
+            "recaptcha.net",
+            "hcaptcha.com",
+            "arkoselabs.com",
+            "funcaptcha.com",
+            "geetest.com",
+            "mtcaptcha.com"
+        )
+        val userHosts = d.fpTrustedSites.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        val hosts = (userHosts + builtInAuthDomains).distinct()
+        val entries = ArrayList<String>(hosts.size + builtInAuthDomains.size)
+        hosts.forEach { host ->
+            entries += "{\"firstPartyDomain\":\"$host\",\"overrides\":\"-AllTargets\"}"
         }
+        // Exempt embedded 3rd-party CAPTCHA/Turnstile iframes on ANY top-level site in Gecko RFP/FPP
+        builtInAuthDomains.forEach { host ->
+            entries += "{\"firstPartyDomain\":\"*\",\"thirdPartyDomain\":\"$host\",\"overrides\":\"-AllTargets\"}"
+        }
+        return entries.joinToString(prefix = "[", postfix = "]", separator = ",")
     }
 
     private fun featurePrefs(s: Settings?): List<Pair<String, Boolean>> {

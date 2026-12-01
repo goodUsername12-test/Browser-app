@@ -360,6 +360,23 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
     var authPopupOverlay: View? = null
     var authPopupWebView: WebView? = null
     var boundTab: BrowserTab? = null
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    @Volatile var cachedMirrorToGecko: Boolean = false
+
+    fun updateMirrorToGeckoFlag(): Boolean {
+        val tab = boundTab
+        val ok = tab != null &&
+            tab.isHybridBlink.value &&
+            tab.mirrorInputToGecko.value &&
+            geckoView.visibility == View.VISIBLE &&
+            geckoView.alpha > 0f &&
+            runCatching { geckoView.session?.isOpen == true }.getOrDefault(false) &&
+            blinkView != null &&
+            authPopupOverlay == null &&
+            customFullScreenView == null
+        cachedMirrorToGecko = ok
+        return ok
+    }
 
     private fun closeAuthPopup() {
         authPopupOverlay?.let { removeView(it) }
@@ -451,15 +468,10 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
     }
 
     private fun shouldMirrorToGecko(): Boolean {
-        val tab = boundTab ?: return false
-        return tab.isHybridBlink.value &&
-            tab.mirrorInputToGecko.value &&
-            geckoView.visibility == View.VISIBLE &&
-            geckoView.alpha > 0f &&
-            geckoView.session?.isOpen == true &&
-            blinkView != null &&
-            authPopupOverlay == null &&
-            customFullScreenView == null
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            return cachedMirrorToGecko
+        }
+        return updateMirrorToGeckoFlag()
     }
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent?): Boolean {
@@ -539,25 +551,38 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
                 }
             }
 
-            private fun currentGeckoIc(): InputConnection? {
+            private fun currentGeckoIcOnMain(): InputConnection? {
+                if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) return null
                 if (!shouldMirrorToGecko()) return null
                 return runCatching {
                     geckoView.session?.textInput?.onCreateInputConnection(EditorInfo())
                 }.getOrNull()
             }
 
+            private inline fun mirrorOnUiThread(crossinline action: () -> Unit) {
+                if (!cachedMirrorToGecko) return
+                if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                    if (shouldMirrorToGecko()) runCatching { action() }
+                } else {
+                    mainHandler.post {
+                        if (shouldMirrorToGecko()) runCatching { action() }
+                    }
+                }
+            }
+
             override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
                 val base = super.onCreateInputConnection(outAttrs) ?: return null
                 return object : InputConnectionWrapper(base, true) {
                     override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                        if (shouldMirrorToGecko() && !text.isNullOrEmpty()) {
-                            runCatching {
-                                val ic = currentGeckoIc()
+                        val txt = text?.toString()
+                        if (cachedMirrorToGecko && !txt.isNullOrEmpty()) {
+                            mirrorOnUiThread {
+                                val ic = currentGeckoIcOnMain()
                                 if (ic != null) {
-                                    ic.commitText(text, newCursorPosition)
+                                    ic.commitText(txt, newCursorPosition)
                                 } else {
                                     val now = SystemClock.uptimeMillis()
-                                    geckoView.dispatchKeyEvent(KeyEvent(now, text.toString(), KeyCharacterMap.VIRTUAL_KEYBOARD, 0))
+                                    geckoView.dispatchKeyEvent(KeyEvent(now, txt, KeyCharacterMap.VIRTUAL_KEYBOARD, 0))
                                 }
                             }
                         }
@@ -565,23 +590,24 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
                     }
 
                     override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                        if (shouldMirrorToGecko()) {
-                            runCatching { currentGeckoIc()?.setComposingText(text, newCursorPosition) }
+                        val txt = text?.toString()
+                        if (cachedMirrorToGecko) {
+                            mirrorOnUiThread { currentGeckoIcOnMain()?.setComposingText(txt, newCursorPosition) }
                         }
                         return super.setComposingText(text, newCursorPosition)
                     }
 
                     override fun finishComposingText(): Boolean {
-                        if (shouldMirrorToGecko()) {
-                            runCatching { currentGeckoIc()?.finishComposingText() }
+                        if (cachedMirrorToGecko) {
+                            mirrorOnUiThread { currentGeckoIcOnMain()?.finishComposingText() }
                         }
                         return super.finishComposingText()
                     }
 
                     override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-                        if (shouldMirrorToGecko()) {
-                            runCatching {
-                                val ic = currentGeckoIc()
+                        if (cachedMirrorToGecko) {
+                            mirrorOnUiThread {
+                                val ic = currentGeckoIcOnMain()
                                 if (ic != null) {
                                     ic.deleteSurroundingText(beforeLength, afterLength)
                                 } else if (beforeLength > 0) {
@@ -597,15 +623,16 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
                     }
 
                     override fun sendKeyEvent(event: KeyEvent?): Boolean {
-                        if (event != null && event.keyCode != KeyEvent.KEYCODE_BACK && shouldMirrorToGecko()) {
-                            runCatching { geckoView.dispatchKeyEvent(KeyEvent(event)) }
+                        if (event != null && event.keyCode != KeyEvent.KEYCODE_BACK && cachedMirrorToGecko) {
+                            val evCopy = KeyEvent(event)
+                            mirrorOnUiThread { geckoView.dispatchKeyEvent(evCopy) }
                         }
                         return super.sendKeyEvent(event)
                     }
 
                     override fun performEditorAction(editorAction: Int): Boolean {
-                        if (shouldMirrorToGecko()) {
-                            runCatching { currentGeckoIc()?.performEditorAction(editorAction) }
+                        if (cachedMirrorToGecko) {
+                            mirrorOnUiThread { currentGeckoIcOnMain()?.performEditorAction(editorAction) }
                         }
                         return super.performEditorAction(editorAction)
                     }
@@ -1436,6 +1463,7 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
             }
         }
         blinkView = null
+        cachedMirrorToGecko = false
     }
 }
 
@@ -1545,6 +1573,7 @@ fun GeckoViewHost(
                     wv.bringToFront()
                 }
                 captureHandle.blinkView = wv
+                container.updateMirrorToGeckoFlag()
                 if (currentUrl.startsWith("http://") || currentUrl.startsWith("https://") || currentUrl.startsWith("file://")) {
                     val mappedUrl = if (currentUrl.startsWith("file://", ignoreCase = true) && currentUrl.contains("/cache/opened_html/")) {
                         "https://local.fable.app/opened_html/" + currentUrl.substringAfter("/cache/opened_html/")
@@ -1563,6 +1592,7 @@ fun GeckoViewHost(
                 gv.isFocusable = true
                 gv.isFocusableInTouchMode = true
                 captureHandle.blinkView = null
+                container.cachedMirrorToGecko = false
                 if (container.blinkView != null) {
                     container.detachBlinkView()
                 }

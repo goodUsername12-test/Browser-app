@@ -8,7 +8,13 @@
   } catch (e) {
     return;
   }
-  if (!host || !/^https?:$/.test(location.protocol) || /browserbench\.org$/i.test(host)) return;
+  if (
+    !host ||
+    !/^https?:$/.test(location.protocol) ||
+    /browserbench\.org$/i.test(host) ||
+    /(?:^|\.)(challenges\.cloudflare\.com|turnstile\.cloudflare\.com|cloudflare\.com|recaptcha\.net|hcaptcha\.com|arkoselabs\.com|funcaptcha\.com|geetest\.com|mtcaptcha\.com|datadome\.co|captcha-delivery\.com)$/i.test(host) ||
+    /^\/cdn-cgi\/(challenge-platform|turnstile|bm\/cv)/i.test(location.pathname || "")
+  ) return;
 
   let styleEl = null;
   function attach(css) {

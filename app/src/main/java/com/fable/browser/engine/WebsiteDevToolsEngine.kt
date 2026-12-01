@@ -16,7 +16,7 @@ enum class DevToolsOpenMode(val code: String, val label: String, val shortLabel:
 
 enum class DevToolsConsoleMode(val code: String, val label: String) {
     OBSERVE("observe", "Observe"),
-    PREVIEW("preview", "Shadow Preview"),
+    PREVIEW("preview", "Safe Rebuild"),
     COMMIT("commit", "Approve & Run");
 
     companion object {
@@ -40,11 +40,12 @@ data class ConsoleRiskAssessment(
     val operations: List<String>,
     val targets: List<String>,
     val observabilityNote: String,
-    val rollbackSupported: Boolean
+    val rollbackSupported: Boolean,
+    val unsupportedApis: List<String> = emptyList()
 )
 
 /**
- * Zero-footprint on-demand Mobile DevTools Page Agent + Static Console Risk Analyzer.
+ * Zero-footprint on-demand Mobile DevTools Page Agent + Static Console Risk & Capability Analyzer.
  * ZERO scripts load onto websites while DevTools is closed.
  * Byte-exact parity with app/src/main/assets/extensions/fable_shield/devtools_agent.js.
  */
@@ -80,9 +81,24 @@ object WebsiteDevToolsEngine {
         """.trimIndent()
     }
 
+    private val PC_ONLY_API_CHECKS = listOf(
+        "chrome.debugger" to Regex("""\bchrome\.debugger\b"""),
+        "chrome.devtools" to Regex("""\bchrome\.devtools\b"""),
+        "File System Access API (showOpenFilePicker/showSaveFilePicker)" to Regex("""\b(showOpenFilePicker|showSaveFilePicker|showDirectoryPicker)\b"""),
+        "WebUSB (navigator.usb)" to Regex("""\bnavigator\.usb\b"""),
+        "WebSerial (navigator.serial)" to Regex("""\bnavigator\.serial\b"""),
+        "WebHID (navigator.hid)" to Regex("""\bnavigator\.hid\b"""),
+        "WebBluetooth (navigator.bluetooth)" to Regex("""\bnavigator\.bluetooth\b"""),
+        "Local Font Access (queryLocalFonts)" to Regex("""\bqueryLocalFonts\b"""),
+        "EyeDropper API" to Regex("""\bEyeDropper\b"""),
+        "Document Picture-in-Picture" to Regex("""\bdocumentPictureInPicture\b"""),
+        "Node.js runtime (require/process.versions)" to Regex("""\b(process\.versions|process\.platform)\b""")
+    )
+
     /**
-     * Static Console Risk Classifier: inspects JavaScript BEFORE execution so the user gets
-     * an explicit warning, detected operations, target paths, and Preview vs. Approve+Rollback choices.
+     * Static Console Risk & Device Capability Classifier: inspects JavaScript BEFORE execution so the user gets
+     * an explicit warning, PC-only API detection ("Not supported on this device"), detected operations, target paths,
+     * and Safe Rebuild (Shadow Preview) vs. Approve+Rollback choices.
      */
     fun analyzeCommandRisk(rawCode: String): ConsoleRiskAssessment {
         val code = rawCode.trim()
@@ -94,14 +110,20 @@ object WebsiteDevToolsEngine {
                 operations = emptyList(),
                 targets = emptyList(),
                 observabilityNote = "Empty expression.",
-                rollbackSupported = false
+                rollbackSupported = false,
+                unsupportedApis = emptyList()
             )
         }
 
         val ops = ArrayList<String>()
         val targets = LinkedHashSet<String>()
+        val unsupported = ArrayList<String>()
         var level = DevToolsRiskLevel.SAFE
         var rollback = false
+
+        for ((label, rx) in PC_ONLY_API_CHECKS) {
+            if (rx.containsMatchIn(code)) unsupported += label
+        }
 
         fun escalate(next: DevToolsRiskLevel) {
             if (next.ordinal > level.ordinal) level = next
@@ -153,12 +175,15 @@ object WebsiteDevToolsEngine {
         }
 
         val mutates = ops.isNotEmpty()
-        val note = if (!mutates) {
-            "Read-only expression. No page state writes detected."
-        } else if (level == DevToolsRiskLevel.CRITICAL) {
-            "High-impact runtime or prototype operation. Page code and rendering can directly observe changes; full rollback may not cover dynamic side effects."
-        } else {
-            "Page code, DOM observers, rendering, or network sync may observe committed changes. Preview runs in an isolated shadow without mutating live state."
+        val unsupportedNote = if (unsupported.isNotEmpty()) {
+            "Not supported on this device/engine: ${unsupported.joinToString(", ")}. "
+        } else ""
+        val note = unsupportedNote + when {
+            !mutates -> "Read-only expression. No page state writes detected."
+            level == DevToolsRiskLevel.CRITICAL ->
+                "High-impact runtime or prototype operation. Safe Rebuild runs your code in an isolated shadow without touching live page state; approving a live commit can be observed by page code."
+            else ->
+                "Safe Rebuild executes your code in a Proxy-isolated shadow (zero real page changes) and previews exact diffs. Approve & Run commits transactionally with 1-Tap Rollback."
         }
 
         return ConsoleRiskAssessment(
@@ -168,38 +193,43 @@ object WebsiteDevToolsEngine {
             operations = ops,
             targets = targets.toList(),
             observabilityNote = note,
-            rollbackSupported = rollback
+            rollbackSupported = rollback,
+            unsupportedApis = unsupported
         )
     }
 
     private val JS_PART_1 = """
-(function(CH) {
+(function(CH, TARGET_WIN) {
   "use strict";
+  var W = TARGET_WIN || window;
+  var D = W.document || document;
   var _NMap = Map, _NSet = Set, _NWMap = WeakMap, _NWSet = WeakSet;
   var _NJSON = JSON, _NDate = Date, _NObj = Object, _NArr = Array;
   var _NRegExp = RegExp, _NFunc = Function, _NMath = Math;
+  var _origGetDesc = _NObj.getOwnPropertyDescriptor;
+  var _origDefProp = _NObj.defineProperty;
+  var _origKeys = _NObj.keys;
+  var _origOwnNames = _NObj.getOwnPropertyNames;
+  var _origFnToStr = Function.prototype.toString;
   var _origAddEvt = window.addEventListener.bind(window);
   var _origRemEvt = window.removeEventListener.bind(window);
   var _origDispatch = window.dispatchEvent.bind(window);
-  var _origKeys = _NObj.keys;
-  var _origOwnNames = _NObj.getOwnPropertyNames;
-  var _origGetDesc = _NObj.getOwnPropertyDescriptor;
-  var _origDefProp = _NObj.defineProperty;
-  var _origFnToStr = _NFunc.prototype.toString;
-  var _preAttachKeySet = new _NSet(_origKeys(window));
-  var _attachedAt = _NDate.now();
-  var _observeMutations = 0;
 
-  // Private closure state (ZERO globals added to window!)
+  var _destroyed = false;
+  var _attachedAt = _NDate.now();
+  var _preAttachKeySet = new _NSet(_origKeys(W));
   var _consoleBuf = [];
   var _netBuf = [];
   var _blockedPatterns = [];
-  var _txStore = new _NMap();
   var _txSeq = 1;
-  var _nodeToId = new _NWMap();
+  var _txStore = new _NMap();
+  var _nodeIdMap = new _NWMap();
   var _idToNode = new _NMap();
   var _nodeSeq = 1;
   var _selectedNode = null;
+  var _selHistory = [];
+  var _lastResult = undefined;
+  var _lastCopied = "";
   var _pickerActive = false;
   var _pickerOverlay = null;
   var _pickerMoveHandler = null;
@@ -215,225 +245,273 @@ object WebsiteDevToolsEngine {
   var _longTasks = [];
   var _clsTotal = 0;
   var _perfObservers = [];
+  var _observeMutations = 0;
   var _activeHooks = [];
-  var _destroyed = false;
+  var _asyncSeq = 1;
 
-  // Captured originals for clean teardown
   var _origConsole = {};
-  var _origFetch = window.fetch;
-  var _origXhrOpen = typeof XMLHttpRequest !== "undefined" && XMLHttpRequest.prototype ? XMLHttpRequest.prototype.open : null;
-  var _origXhrSend = typeof XMLHttpRequest !== "undefined" && XMLHttpRequest.prototype ? XMLHttpRequest.prototype.send : null;
-  var _origWS = typeof WebSocket !== "undefined" ? WebSocket : null;
+  var _origFetch = null;
+  var _origXhrOpen = null;
+  var _origXhrSend = null;
   var _errHandler = null;
   var _rejHandler = null;
 
   function safeStr(v, maxLen) {
-    maxLen = maxLen || 320;
+    var lim = maxLen || 320;
+    if (v === undefined) return "undefined";
+    if (v === null) return "null";
+    var t = typeof v;
+    if (t === "string") return v.length > lim ? v.slice(0, lim) + "..." : v;
+    if (t === "number" || t === "boolean" || t === "bigint") return String(v);
+    if (t === "symbol") return String(v);
+    if (t === "function") return "[Function " + (v.name || "anonymous") + "]";
     try {
-      if (v === null) return "null";
-      if (v === undefined) return "undefined";
-      if (typeof v === "string") return v.length > maxLen ? v.slice(0, maxLen) + "..." : v;
-      if (typeof v === "number" || typeof v === "boolean" || typeof v === "bigint") return String(v);
-      if (typeof v === "symbol") return v.toString();
-      if (typeof v === "function") return "[Function " + (v.name || "anonymous") + "]";
       if (v instanceof Error) return (v.name || "Error") + ": " + (v.message || "");
       if (typeof Node !== "undefined" && v instanceof Node) {
         if (v.nodeType === 1) {
-          var t = v.tagName ? v.tagName.toLowerCase() : "el";
-          var id = v.id ? ("#" + v.id) : "";
-          var cls = (v.className && typeof v.className === "string") ? ("." + v.className.trim().split(/\s+/).slice(0, 2).join(".")) : "";
-          return "<" + t + id + cls + ">";
+          var tag = (v.tagName || "").toLowerCase();
+          var id = v.id ? "#" + v.id : "";
+          var cls = (typeof v.className === "string" && v.className.trim())
+            ? "." + v.className.trim().split(/\s+/).slice(0, 2).join(".") : "";
+          return "<" + tag + id + cls + ">";
         }
         return "#node(" + v.nodeType + ")";
       }
       var seen = new _NWSet();
       var s = _NJSON.stringify(v, function(k, val) {
-        if (val && typeof val === "object") {
+        if (typeof val === "bigint") return String(val) + "n";
+        if (typeof val === "object" && val !== null) {
           if (seen.has(val)) return "[Circular]";
           seen.add(val);
         }
-        if (typeof val === "bigint") return val.toString() + "n";
-        if (typeof val === "function") return "[Fn]";
         return val;
       });
-      if (!s) s = String(v);
-      return s.length > maxLen ? s.slice(0, maxLen) + "..." : s;
+      if (s && s.length > lim) s = s.slice(0, lim) + "...";
+      return s || String(v);
     } catch (_) {
-      try { return String(v).slice(0, maxLen); } catch (_2) { return "[Unserializable]"; }
+      try { return String(v).slice(0, lim); } catch (_2) { return "[Object]"; }
     }
   }
 
-  function pushConsole(level, args, stack) {
-    if (_consoleBuf.length >= 400) _consoleBuf.shift();
+  function extractCallerSource(stackStr) {
+    try {
+      if (!stackStr) return "";
+      var lines = String(stackStr).split("\n");
+      for (var i = 1; i < lines.length; i++) {
+        var ln = lines[i].trim();
+        if (!ln || ln.indexOf("devtools_agent") !== -1 || ln.indexOf("pushConsole") !== -1) continue;
+        var m = ln.match(/([^\/\s()]+?\.[a-zA-Z0-9]{1,6}:\d+)(?::\d+)?/);
+        if (m) return m[1];
+      }
+    } catch (_) {}
+    return "";
+  }
+
+  function pushConsole(level, args, stack, explicitSource) {
+    if (_consoleBuf.length >= 300) _consoleBuf.shift();
     var parts = [];
-    for (var i = 0; i < args.length; i++) parts.push(safeStr(args[i], 400));
+    for (var i = 0; i < args.length && i < 10; i++) parts.push(safeStr(args[i], 300));
+    var src = explicitSource || extractCallerSource(stack);
     _consoleBuf.push({
       ts: _NDate.now(),
       level: level,
       text: parts.join(" "),
-      stack: stack ? String(stack).slice(0, 400) : ""
+      source: src,
+      stack: stack ? String(stack).slice(0, 280) : ""
     });
   }
 
   function pushNet(entry) {
-    if (_netBuf.length >= 300) _netBuf.shift();
+    if (_netBuf.length >= 220) _netBuf.shift();
     _netBuf.push(entry);
   }
 
-  function matchesBlocked(url) {
+  function isBlockedUrl(url) {
     if (!_blockedPatterns.length) return false;
     var u = String(url || "").toLowerCase();
     for (var i = 0; i < _blockedPatterns.length; i++) {
-      var p = _blockedPatterns[i];
-      if (p && u.indexOf(p) !== -1) return true;
+      if (_blockedPatterns[i] && u.indexOf(_blockedPatterns[i]) !== -1) return true;
     }
     return false;
   }
 
-  // Install minimal on-demand hooks (ONLY runs because DevTools was explicitly opened!)
+  function shortUrlName(url) {
+    try {
+      var u = new URL(url, W.location ? W.location.href : "http://localhost/");
+      var segs = u.pathname.split("/").filter(Boolean);
+      return segs.length ? segs[segs.length - 1] + (u.search ? u.search.slice(0, 18) : "") : (u.pathname || "/");
+    } catch (_) {
+      var s = String(url || "");
+      var idx = s.lastIndexOf("/");
+      return idx >= 0 ? (s.slice(idx + 1) || "/") : s;
+    }
+  }
+
   function installHooks() {
-    var levels = ["log", "info", "warn", "error", "debug"];
-    if (typeof console !== "undefined" && console) {
+    if (W.console) {
+      var levels = ["log", "info", "warn", "error", "debug"];
       for (var i = 0; i < levels.length; i++) {
         (function(lvl) {
-          var fn = console[lvl];
-          if (typeof fn === "function") {
-            _origConsole[lvl] = fn;
-            try {
-              console[lvl] = function() {
-                pushConsole(lvl, arguments, lvl === "error" || lvl === "warn" ? (new Error().stack || "").split("\n").slice(2, 5).join(" | ") : "");
-                return fn.apply(this, arguments);
-              };
-            } catch (_) {}
-          }
+          var orig = W.console[lvl];
+          if (typeof orig !== "function") return;
+          _origConsole[lvl] = orig;
+          try {
+            W.console[lvl] = function() {
+              var st = "";
+              try { st = (new Error()).stack || ""; } catch (_) {}
+              try { pushConsole(lvl, arguments, st, ""); } catch (_) {}
+              return orig.apply(W.console, arguments);
+            };
+          } catch (_) {}
         })(levels[i]);
       }
       _activeHooks.push("console");
     }
 
     _errHandler = function(ev) {
-      pushConsole("error", [ev.message || "Uncaught Error", (ev.filename || "") + ":" + (ev.lineno || 0)], ev.error && ev.error.stack ? ev.error.stack : "");
+      var src = (ev && ev.filename ? shortUrlName(ev.filename) + ":" + (ev.lineno || 0) : "");
+      pushConsole("error", [(ev && ev.message) || "Uncaught Error"], src, src);
     };
     _rejHandler = function(ev) {
-      pushConsole("error", ["UnhandledRejection:", ev.reason], ev.reason && ev.reason.stack ? ev.reason.stack : "");
+      pushConsole("error", ["UnhandledPromiseRejection:", ev ? ev.reason : ""], "", "");
     };
-    _origAddEvt("error", _errHandler);
-    _origAddEvt("unhandledrejection", _rejHandler);
-    _activeHooks.push("error-events");
+    try {
+      W.addEventListener("error", _errHandler);
+      W.addEventListener("unhandledrejection", _rejHandler);
+      _activeHooks.push("errors");
+    } catch (_) {}
 
-    if (typeof _origFetch === "function") {
+    if (typeof W.fetch === "function") {
+      _origFetch = W.fetch;
       try {
-        window.fetch = function(input, init) {
+        W.fetch = function(input, init) {
           var url = typeof input === "string" ? input : (input && input.url ? input.url : String(input));
           var method = (init && init.method) ? String(init.method).toUpperCase() : ((input && input.method) ? String(input.method).toUpperCase() : "GET");
-          if (matchesBlocked(url)) {
-            pushNet({ ts: _NDate.now(), kind: "fetch", method: method, url: url, status: 0, blocked: true, durationMs: 0, size: 0, mime: "blocked", preview: "Blocked by Fable DevTools rule" });
-            return Promise.reject(new TypeError("Blocked by Fable DevTools Network rule: " + url));
-          }
+          var startPerf = (typeof performance !== "undefined" && performance.now) ? performance.now() : 0;
           var t0 = _NDate.now();
-          return _origFetch.apply(this, arguments).then(function(resp) {
+          if (isBlockedUrl(url)) {
+            pushNet({ ts: t0, startMs: _NMath.round(startPerf), kind: "fetch", method: method, url: url, name: shortUrlName(url), status: 0, blocked: true, durationMs: 0, size: 0, mime: "blocked", preview: "Blocked by Fable DevTools" });
+            return Promise.reject(new TypeError("Blocked by DevTools rule: " + url));
+          }
+          var p = _origFetch.apply(this, arguments);
+          p.then(function(res) {
             var dt = _NDate.now() - t0;
-            var ct = "";
-            var cl = 0;
-            try { ct = resp.headers ? (resp.headers.get("content-type") || "") : ""; } catch (_) {}
-            try { cl = parseInt(resp.headers ? (resp.headers.get("content-length") || "0") : "0", 10) || 0; } catch (_) {}
-            var entry = { ts: t0, kind: "fetch", method: method, url: url, status: resp.status, blocked: false, durationMs: dt, size: cl, mime: ct, preview: "" };
+            var mime = "";
+            var sz = 0;
+            try { mime = res.headers.get("content-type") || ""; sz = Number(res.headers.get("content-length") || 0) || 0; } catch (_) {}
+            var entry = { ts: t0, startMs: _NMath.round(startPerf), kind: "fetch", method: method, url: url, name: shortUrlName(url), status: res.status || 0, blocked: false, durationMs: dt, size: sz, mime: mime, preview: "" };
             pushNet(entry);
             try {
-              if (resp.clone && (/json|text|javascript|xml/i.test(ct) || !ct)) {
-                resp.clone().text().then(function(txt) {
-                  if (!entry.size) entry.size = txt.length;
-                  entry.preview = txt.slice(0, 800);
+              if (res.clone && /json|text|javascript|xml/i.test(mime)) {
+                res.clone().text().then(function(txt) {
+                  entry.size = entry.size || txt.length;
+                  entry.preview = txt.slice(0, 260);
                 }).catch(function() {});
               }
             } catch (_) {}
-            return resp;
           }, function(err) {
-            pushNet({ ts: t0, kind: "fetch", method: method, url: url, status: 0, blocked: false, durationMs: _NDate.now() - t0, size: 0, mime: "error", preview: safeStr(err, 200) });
-            throw err;
+            pushNet({ ts: t0, startMs: _NMath.round(startPerf), kind: "fetch", method: method, url: url, name: shortUrlName(url), status: 0, blocked: false, durationMs: _NDate.now() - t0, size: 0, mime: "error", preview: safeStr(err, 120) });
           });
+          return p;
         };
         _activeHooks.push("fetch");
       } catch (_) {}
     }
 
-    if (_origXhrOpen && _origXhrSend) {
+    if (typeof W.XMLHttpRequest === "function" && W.XMLHttpRequest.prototype) {
+      _origXhrOpen = W.XMLHttpRequest.prototype.open;
+      _origXhrSend = W.XMLHttpRequest.prototype.send;
+      var xhrMeta = new _NWMap();
       try {
-        XMLHttpRequest.prototype.open = function(method, url) {
-          this.__fdt_m = String(method || "GET").toUpperCase();
-          this.__fdt_u = String(url || "");
+        W.XMLHttpRequest.prototype.open = function(method, url) {
+          xhrMeta.set(this, { method: String(method || "GET").toUpperCase(), url: String(url || ""), t0: _NDate.now(), startMs: _NMath.round((typeof performance !== "undefined" && performance.now) ? performance.now() : 0) });
           return _origXhrOpen.apply(this, arguments);
         };
-        XMLHttpRequest.prototype.send = function(body) {
-          var self = this;
-          var url = self.__fdt_u || "";
-          var method = self.__fdt_m || "GET";
-          if (matchesBlocked(url)) {
-            pushNet({ ts: _NDate.now(), kind: "xhr", method: method, url: url, status: 0, blocked: true, durationMs: 0, size: 0, mime: "blocked", preview: "Blocked by Fable DevTools rule" });
-            try { self.abort(); } catch (_) {}
-            return;
+        W.XMLHttpRequest.prototype.send = function() {
+          var meta = xhrMeta.get(this) || { method: "GET", url: "", t0: _NDate.now(), startMs: 0 };
+          meta.t0 = _NDate.now();
+          if (isBlockedUrl(meta.url)) {
+            pushNet({ ts: meta.t0, startMs: meta.startMs, kind: "xhr", method: meta.method, url: meta.url, name: shortUrlName(meta.url), status: 0, blocked: true, durationMs: 0, size: 0, mime: "blocked", preview: "Blocked by Fable DevTools" });
+            throw new Error("Blocked by DevTools rule: " + meta.url);
           }
-          var t0 = _NDate.now();
-          try {
-            self.addEventListener("loadend", function() {
-              var ct = "";
-              try { ct = self.getResponseHeader("content-type") || ""; } catch (_) {}
-              var txt = "";
-              try { if (typeof self.responseText === "string") txt = self.responseText; } catch (_) {}
-              pushNet({ ts: t0, kind: "xhr", method: method, url: url, status: self.status || 0, blocked: false, durationMs: _NDate.now() - t0, size: txt.length, mime: ct, preview: txt.slice(0, 800) });
-            }, { once: true });
-          } catch (_) {}
+          var self = this;
+          this.addEventListener("loadend", function() {
+            var mime = "";
+            var preview = "";
+            var sz = 0;
+            try {
+              mime = self.getResponseHeader("content-type") || "";
+              if (!self.responseType || self.responseType === "text") {
+                var rt = String(self.responseText || "");
+                sz = rt.length;
+                preview = rt.slice(0, 260);
+              }
+            } catch (_) {}
+            pushNet({ ts: meta.t0, startMs: meta.startMs, kind: "xhr", method: meta.method, url: meta.url, name: shortUrlName(meta.url), status: self.status || 0, blocked: false, durationMs: _NDate.now() - meta.t0, size: sz, mime: mime, preview: preview });
+          }, { once: true });
           return _origXhrSend.apply(this, arguments);
         };
         _activeHooks.push("xhr");
       } catch (_) {}
     }
 
-    if (typeof PerformanceObserver !== "undefined") {
+    if (typeof PerformanceObserver === "function") {
       try {
-        var poLt = new PerformanceObserver(function(list) {
+        var ltObs = new PerformanceObserver(function(list) {
           var entries = list.getEntries();
           for (var i = 0; i < entries.length; i++) {
             if (_longTasks.length >= 60) _longTasks.shift();
-            _longTasks.push({ start: _NMath.round(entries[i].startTime), dur: _NMath.round(entries[i].duration), name: entries[i].name || "self" });
+            _longTasks.push({ start: _NMath.round(entries[i].startTime), dur: _NMath.round(entries[i].duration), name: String(entries[i].name || "self") });
           }
         });
-        poLt.observe({ entryTypes: ["longtask"] });
-        _perfObservers.push(poLt);
+        ltObs.observe({ entryTypes: ["longtask"] });
+        _perfObservers.push(ltObs);
       } catch (_) {}
       try {
-        var poLs = new PerformanceObserver(function(list) {
+        var lsObs = new PerformanceObserver(function(list) {
           var entries = list.getEntries();
           for (var i = 0; i < entries.length; i++) {
-            if (!entries[i].hadRecentInput && typeof entries[i].value === "number") _clsTotal += entries[i].value;
+            if (!entries[i].hadRecentInput) _clsTotal += entries[i].value || 0;
           }
         });
-        poLs.observe({ entryTypes: ["layout-shift"] });
-        _perfObservers.push(poLs);
+        lsObs.observe({ type: "layout-shift", buffered: true });
+        _perfObservers.push(lsObs);
       } catch (_) {}
     }
   }
 
   function assignNodeId(el) {
-    if (!el || typeof el !== "object") return 0;
-    var existing = _nodeToId.get(el);
+    if (!el || el.nodeType !== 1) return 0;
+    var existing = _nodeIdMap.get(el);
     if (existing) return existing;
     var id = _nodeSeq++;
-    _nodeToId.set(el, id);
+    _nodeIdMap.set(el, id);
     _idToNode.set(id, el);
     return id;
   }
 
+  function pushSelectionHistory(el) {
+    if (!el || el.nodeType !== 1) return;
+    _selectedNode = el;
+    var next = [el];
+    for (var i = 0; i < _selHistory.length && next.length < 5; i++) {
+      if (_selHistory[i] !== el) next.push(_selHistory[i]);
+    }
+    _selHistory = next;
+  }
+
   function getCssPath(el) {
     if (!el || el.nodeType !== 1) return "";
-    if (el.id) return "#" + el.id;
     var parts = [];
     var cur = el;
     var guard = 0;
-    while (cur && cur.nodeType === 1 && guard++ < 6) {
-      var seg = cur.tagName.toLowerCase();
-      if (cur.id) { parts.unshift("#" + cur.id); break; }
-      if (cur.className && typeof cur.className === "string") {
+    while (cur && cur.nodeType === 1 && guard++ < 8) {
+      var seg = (cur.tagName || "").toLowerCase();
+      if (cur.id) {
+        parts.unshift(seg + "#" + cur.id);
+        break;
+      }
+      if (typeof cur.className === "string" && cur.className.trim()) {
         var c = cur.className.trim().split(/\s+/).filter(Boolean).slice(0, 2);
         if (c.length) seg += "." + c.join(".");
       }
@@ -443,12 +521,28 @@ object WebsiteDevToolsEngine {
     return parts.join(" > ");
   }
 
+  function getAncestors(el) {
+    var list = [];
+    var cur = el;
+    var guard = 0;
+    while (cur && cur.nodeType === 1 && guard++ < 10) {
+      var seg = (cur.tagName || "").toLowerCase();
+      if (cur.id) seg += "#" + cur.id;
+      else if (typeof cur.className === "string" && cur.className.trim()) {
+        seg += "." + cur.className.trim().split(/\s+/).filter(Boolean).slice(0, 2).join(".");
+      }
+      list.unshift({ nodeId: assignNodeId(cur), label: seg });
+      cur = cur.parentElement;
+    }
+    return list;
+  }
+
   function resolvePath(pathStr) {
     var clean = String(pathStr || "").trim().replace(/^(window|globalThis|self)\./, "");
     if (!clean) return null;
     var segs = clean.split(".").filter(Boolean);
     if (!segs.length) return null;
-    var obj = window;
+    var obj = W;
     for (var i = 0; i < segs.length - 1; i++) {
       if (obj == null || (typeof obj !== "object" && typeof obj !== "function")) return null;
       obj = obj[segs[i]];
@@ -506,14 +600,47 @@ object WebsiteDevToolsEngine {
     });
   }
 
-  // Shadow Sandbox Preview (executes code against Proxy-isolated shadow objects; ZERO real page mutation!)
+  function makeConsoleHelpers() {
+    return {
+      ${'$'}: function(sel, root) { try { return (root || D).querySelector(sel); } catch (_) { return null; } },
+      ${'$'}${'$'}: function(sel, root) { try { return _NArr.from((root || D).querySelectorAll(sel)); } catch (_) { return []; } },
+      ${'$'}x: function(xp, root) {
+        var out = [];
+        try {
+          var r = D.evaluate(xp, root || D, null, 7, null);
+          for (var i = 0; i < r.snapshotLength; i++) out.push(r.snapshotItem(i));
+        } catch (_) {}
+        return out;
+      },
+      keys: function(o) { return o ? _origKeys(o) : []; },
+      values: function(o) { return o ? _origKeys(o).map(function(k) { return o[k]; }) : []; },
+      dir: function(o) { return safeStr(o, 600); },
+      table: function(d) {
+        try { return _NJSON.stringify(d, null, 2).slice(0, 700); } catch (_) { return safeStr(d, 500); }
+      },
+      clear: function() { _consoleBuf = []; return "Console cleared"; },
+      copy: function(v) { _lastCopied = typeof v === "string" ? v : safeStr(v, 2000); return "Copied (" + _lastCopied.length + " chars)"; }
+    };
+  }
+
+  // Safe Rebuild / Shadow Sandbox Preview:
+  // Executes full JS against Copy-on-Write Proxy-isolated shadow objects; ZERO real page mutation!
   function runShadowPreview(code) {
     var diffs = [];
+    var shadowLogs = [];
+    var rebuiltPlan = [];
     var shadowProps = new _NMap();
-    var shadowLs = snapshotStorageAll(typeof localStorage !== "undefined" ? localStorage : null);
-    var shadowSs = snapshotStorageAll(typeof sessionStorage !== "undefined" ? sessionStorage : null);
+    var shadowLs = snapshotStorageAll(typeof W.localStorage !== "undefined" ? W.localStorage : null);
+    var shadowSs = snapshotStorageAll(typeof W.sessionStorage !== "undefined" ? W.sessionStorage : null);
     var shadowDomTexts = new _NWMap();
     var shadowDomAttrs = new _NWMap();
+
+    var shadowConsole = {
+      log: function() { shadowLogs.push(_NArr.prototype.map.call(arguments, function(a) { return safeStr(a, 200); }).join(" ")); },
+      info: function() { shadowLogs.push("[info] " + _NArr.prototype.map.call(arguments, function(a) { return safeStr(a, 200); }).join(" ")); },
+      warn: function() { shadowLogs.push("[warn] " + _NArr.prototype.map.call(arguments, function(a) { return safeStr(a, 200); }).join(" ")); },
+      error: function() { shadowLogs.push("[error] " + _NArr.prototype.map.call(arguments, function(a) { return safeStr(a, 200); }).join(" ")); }
+    };
 
     function makeShadowStorage(baseMap, label) {
       return {
@@ -525,15 +652,18 @@ object WebsiteDevToolsEngine {
           var prev = baseMap.has(ks) ? baseMap.get(ks) : "(unset)";
           baseMap.set(ks, vs);
           diffs.push({ kind: label, target: ks, before: safeStr(prev, 120), after: safeStr(vs, 120) });
+          rebuiltPlan.push({ kind: label, op: "set", target: ks, val: vs });
         },
         removeItem: function(k) {
           var ks = String(k);
           var prev = baseMap.has(ks) ? baseMap.get(ks) : "(unset)";
           baseMap.delete(ks);
           diffs.push({ kind: label, target: ks, before: safeStr(prev, 120), after: "(removed)" });
+          rebuiltPlan.push({ kind: label, op: "remove", target: ks, val: "" });
         },
         clear: function() {
           diffs.push({ kind: label, target: "*", before: baseMap.size + " keys", after: "0 keys" });
+          rebuiltPlan.push({ kind: label, op: "clear", target: "*", val: "" });
           baseMap.clear();
         }
       };
@@ -554,7 +684,9 @@ object WebsiteDevToolsEngine {
                 var oldA = t.getAttribute ? t.getAttribute(attr) : null;
                 if (!shadowDomAttrs.has(t)) shadowDomAttrs.set(t, new _NMap());
                 shadowDomAttrs.get(t).set(String(attr), String(val));
-                diffs.push({ kind: "dom_attr", target: getCssPath(t) + "[" + attr + "]", before: safeStr(oldA, 80), after: safeStr(val, 80) });
+                var p = getCssPath(t);
+                diffs.push({ kind: "dom_attr", target: p + "[" + attr + "]", before: safeStr(oldA, 80), after: safeStr(val, 80) });
+                rebuiltPlan.push({ kind: "dom_attr", op: "set", target: p, attr: String(attr), val: String(val) });
               };
             }
           }
@@ -572,9 +704,12 @@ object WebsiteDevToolsEngine {
           localEdits.set(prop, val);
           if (typeof Node !== "undefined" && t instanceof Node && prop === "textContent") {
             shadowDomTexts.set(t, String(val));
-            diffs.push({ kind: "dom_text", target: getCssPath(t), before: safeStr(prev, 100), after: safeStr(val, 100) });
+            var p = getCssPath(t);
+            diffs.push({ kind: "dom_text", target: p, before: safeStr(prev, 100), after: safeStr(val, 100) });
+            rebuiltPlan.push({ kind: "dom_text", op: "set", target: p, val: String(val) });
           } else {
             diffs.push({ kind: "js", target: fullP, before: safeStr(prev, 120), after: safeStr(val, 120) });
+            rebuiltPlan.push({ kind: "js", op: "set", target: fullP, val: safeStr(val, 240), rawType: typeof val, rawNum: typeof val === "number" ? val : null, rawBool: typeof val === "boolean" ? val : null });
           }
           return true;
         }
@@ -583,7 +718,7 @@ object WebsiteDevToolsEngine {
       return proxy;
     }
 
-    var shadowDoc = new Proxy(document, {
+    var shadowDoc = new Proxy(D, {
       get: function(t, prop) {
         if (prop === "querySelector" || prop === "getElementById") {
           return function(arg) {
@@ -591,21 +726,28 @@ object WebsiteDevToolsEngine {
             return el ? wrapShadowObj(el, getCssPath(el) || String(arg)) : null;
           };
         }
+        if (prop === "querySelectorAll") {
+          return function(arg) {
+            var els = _NArr.from(t.querySelectorAll(arg));
+            return els.map(function(el) { return wrapShadowObj(el, getCssPath(el)); });
+          };
+        }
         var v = t[prop];
         return typeof v === "function" ? v.bind(t) : v;
       }
     });
 
-    var shadowWin = new Proxy(window, {
+    var shadowWin = new Proxy(W, {
       get: function(t, prop) {
         if (prop === "window" || prop === "globalThis" || prop === "self") return shadowWin;
         if (prop === "document") return shadowDoc;
+        if (prop === "console") return shadowConsole;
         if (prop === "localStorage") return makeShadowStorage(shadowLs, "localStorage");
         if (prop === "sessionStorage") return makeShadowStorage(shadowSs, "sessionStorage");
         if (prop === "fetch") {
           return function(u) {
-            diffs.push({ kind: "network", target: String(u), before: "(no request)", after: "BLOCKED in Shadow Preview" });
-            return Promise.resolve({ ok: false, status: 0, text: function() { return Promise.resolve(""); } });
+            diffs.push({ kind: "network", target: String(u), before: "(no request)", after: "INTERCEPTED in Safe Rebuild Shadow" });
+            return Promise.resolve({ ok: false, status: 0, text: function() { return Promise.resolve(""); }, json: function() { return Promise.resolve({}); } });
           };
         }
         if (shadowProps.has(prop)) return shadowProps.get(prop);
@@ -619,6 +761,7 @@ object WebsiteDevToolsEngine {
         try { prev = shadowProps.has(prop) ? shadowProps.get(prop) : t[prop]; } catch (_) { prev = undefined; }
         shadowProps.set(prop, val);
         diffs.push({ kind: "js", target: String(prop), before: safeStr(prev, 120), after: safeStr(val, 120) });
+        rebuiltPlan.push({ kind: "js", op: "set", target: String(prop), val: safeStr(val, 240), rawType: typeof val, rawNum: typeof val === "number" ? val : null, rawBool: typeof val === "boolean" ? val : null });
         return true;
       },
       has: function(t, prop) {
@@ -630,48 +773,109 @@ object WebsiteDevToolsEngine {
     try {
       var fn;
       try {
-        fn = new _NFunc("window", "self", "globalThis", "document", "localStorage", "sessionStorage", "fetch", "${'$'}0",
+        fn = new _NFunc("window", "self", "globalThis", "document", "console", "localStorage", "sessionStorage", "fetch", "${'$'}0", "${'$'}_", "${'$'}", "${'$'}${'$'}",
           "with(window){ return (function(){ return (" + code + "); })(); }");
       } catch (_syn) {
-        fn = new _NFunc("window", "self", "globalThis", "document", "localStorage", "sessionStorage", "fetch", "${'$'}0",
+        fn = new _NFunc("window", "self", "globalThis", "document", "console", "localStorage", "sessionStorage", "fetch", "${'$'}0", "${'$'}_", "${'$'}", "${'$'}${'$'}",
           "with(window){ return (function(){" + code + "})(); }");
       }
       var out = fn(
-        shadowWin, shadowWin, shadowWin, shadowDoc,
+        shadowWin, shadowWin, shadowWin, shadowDoc, shadowConsole,
         makeShadowStorage(shadowLs, "localStorage"),
         makeShadowStorage(shadowSs, "sessionStorage"),
-        shadowWin.fetch, shadowSelected
+        shadowWin.fetch, shadowSelected, _lastResult,
+        function(sel) { return shadowDoc.querySelector(sel); },
+        function(sel) { return shadowDoc.querySelectorAll(sel); }
       );
-      return { ok: true, mode: "preview", result: safeStr(out, 600), diffs: diffs, realStateUntouched: true };
+      return {
+        ok: true,
+        mode: "preview",
+        result: safeStr(out, 600),
+        shadowLogs: shadowLogs.slice(0, 20),
+        diffs: diffs,
+        rebuiltPlan: rebuiltPlan.slice(0, 30),
+        realStateUntouched: true
+      };
     } catch (err) {
-      return { ok: false, mode: "preview", error: safeStr(err, 400), diffs: diffs, realStateUntouched: true };
+      return {
+        ok: false,
+        mode: "preview",
+        error: safeStr(err, 400),
+        shadowLogs: shadowLogs.slice(0, 20),
+        diffs: diffs,
+        rebuiltPlan: rebuiltPlan.slice(0, 30),
+        realStateUntouched: true
+      };
     }
+  }
+
+  function evalWithFullJs(code, readOnly) {
+    var helpers = makeConsoleHelpers();
+    var hasTopAwait = /\bawait\b/.test(code) && !/^\s*async\b/.test(code);
+    var argNames = ["window", "document", "${'$'}0", "${'$'}1", "${'$'}2", "${'$'}3", "${'$'}4", "${'$'}_", "${'$'}", "${'$'}${'$'}", "${'$'}x", "keys", "values", "dir", "table", "clear", "copy"];
+    var argVals = [
+      W, D,
+      _selHistory[0] || _selectedNode, _selHistory[1] || null, _selHistory[2] || null, _selHistory[3] || null, _selHistory[4] || null,
+      _lastResult, helpers.${'$'}, helpers.${'$'}${'$'}, helpers.${'$'}x, helpers.keys, helpers.values, helpers.dir, helpers.table, helpers.clear, helpers.copy
+    ];
+    var fn;
+    if (hasTopAwait) {
+      try {
+        fn = _NFunc.apply(null, argNames.concat(["with(window){ return (async function(){ return (" + code + "); })(); }"]));
+      } catch (_s1) {
+        fn = _NFunc.apply(null, argNames.concat(["with(window){ return (async function(){" + code + "})(); }"]));
+      }
+    } else if (readOnly) {
+      try {
+        fn = _NFunc.apply(null, argNames.concat(["with(window){ return (" + code + "); }"]));
+      } catch (_s2) {
+        fn = _NFunc.apply(null, argNames.concat(["with(window){ " + code + " }"]));
+      }
+    } else {
+      try {
+        fn = _NFunc.apply(null, argNames.concat(["with(window){ return (" + code + "); }"]));
+      } catch (_s3) {
+        fn = _NFunc.apply(null, argNames.concat(["with(window){ " + code + " }"]));
+      }
+    }
+    var out = fn.apply(W, argVals);
+    if (out && typeof out.then === "function") {
+      var aid = "async_" + (_asyncSeq++);
+      out.then(function(resolved) {
+        _lastResult = resolved;
+        pushConsole("info", ["[Promise " + aid + " resolved]", resolved], "", "console");
+      }, function(rej) {
+        pushConsole("error", ["[Promise " + aid + " rejected]", rej], "", "console");
+      });
+      return { value: "Promise {<pending> " + aid + "} (resolved value will appear in Console)", isPromise: true };
+    }
+    _lastResult = out;
+    return { value: safeStr(out, 800), isPromise: false };
   }
 
   function runConsoleExec(cmd) {
     var code = String(cmd.code || "").trim();
     var mode = String(cmd.mode || "observe");
     if (!code) return { ok: false, error: "empty_code" };
+    _lastCopied = "";
 
-    if (mode === "preview") {
+    if (mode === "preview" || mode === "rebuild") {
       return runShadowPreview(code);
     }
 
     if (mode === "observe") {
-      // Strictly read-only evaluation (rejects obvious mutations even if called directly)
       if (/(?:[^=!<>]=[^=]|\+\+|--|\.setItem\s*\(|\.removeItem\s*\(|\.clear\s*\(|\.setAttribute\s*\(|\.remove\s*\(|\.appendChild\s*\(|\.innerHTML\s*=|\.textContent\s*=|\beval\s*\(|\bFunction\s*\(|\bfetch\s*\()/i.test(code)) {
-        return { ok: false, blocked: true, mode: "observe", error: "Blocked in Observe (read-only) mode. Switch to Preview or Approve & Run." };
+        return { ok: false, blocked: true, mode: "observe", error: "Blocked in Observe (read-only) mode. Use Safe Rebuild or Approve & Run." };
       }
       try {
-        var rFn = new _NFunc("window", "${'$'}0", "${'$'}${'$'}", "with(window){ return (" + code + "); }");
-        var res = rFn(window, _selectedNode, function(sel) { return _NArr.from(document.querySelectorAll(sel)); });
-        return { ok: true, mode: "observe", result: safeStr(res, 800), diffs: [], txId: "" };
+        var ev = evalWithFullJs(code, true);
+        return { ok: true, mode: "observe", result: ev.value, copied: _lastCopied, diffs: [], txId: "" };
       } catch (err) {
         return { ok: false, mode: "observe", error: safeStr(err, 400) };
       }
     }
 
-    // mode === "commit": snapshot JS targets, Storage, and selected DOM node before running, then record rollback tx!
+    // mode === "commit": transactional snapshot + isolated execution + 1-tap rollback
     var targetPaths = extractWriteTargets(code);
     var preJs = [];
     for (var i = 0; i < targetPaths.length; i++) {
@@ -685,8 +889,8 @@ object WebsiteDevToolsEngine {
         preJs.push({ parent: r.parent, key: r.key, fullPath: r.fullPath, existed: existed, desc: desc, oldVal: oldVal });
       }
     }
-    var preLs = snapshotStorageAll(typeof localStorage !== "undefined" ? localStorage : null);
-    var preSs = snapshotStorageAll(typeof sessionStorage !== "undefined" ? sessionStorage : null);
+    var preLs = snapshotStorageAll(typeof W.localStorage !== "undefined" ? W.localStorage : null);
+    var preSs = snapshotStorageAll(typeof W.sessionStorage !== "undefined" ? W.sessionStorage : null);
     var preSel = null;
     if (_selectedNode && _selectedNode.nodeType === 1) {
       var attrs = {};
@@ -698,16 +902,11 @@ object WebsiteDevToolsEngine {
       preSel = { el: _selectedNode, text: _selectedNode.textContent, attrs: attrs, path: getCssPath(_selectedNode) };
     }
 
-    var evalResult;
+    var evalResult = "";
     var evalErr = null;
     try {
-      var cFn;
-      try {
-        cFn = new _NFunc("window", "${'$'}0", "${'$'}${'$'}", "with(window){ return (" + code + "); }");
-      } catch (_syn2) {
-        cFn = new _NFunc("window", "${'$'}0", "${'$'}${'$'}", "with(window){ " + code + " }");
-      }
-      evalResult = cFn(window, _selectedNode, function(sel) { return _NArr.from(document.querySelectorAll(sel)); });
+      var ev2 = evalWithFullJs(code, false);
+      evalResult = ev2.value;
     } catch (err) {
       evalErr = err;
     }
@@ -723,8 +922,8 @@ object WebsiteDevToolsEngine {
         rollbackOps.push({ kind: "js", parent: pj.parent, key: pj.key, existed: pj.existed, desc: pj.desc, oldVal: pj.oldVal });
       }
     }
-    diffStorage(preLs, typeof localStorage !== "undefined" ? localStorage : null, "localStorage", diffs, rollbackOps);
-    diffStorage(preSs, typeof sessionStorage !== "undefined" ? sessionStorage : null, "sessionStorage", diffs, rollbackOps);
+    diffStorage(preLs, typeof W.localStorage !== "undefined" ? W.localStorage : null, "localStorage", diffs, rollbackOps);
+    diffStorage(preSs, typeof W.sessionStorage !== "undefined" ? W.sessionStorage : null, "sessionStorage", diffs, rollbackOps);
     if (preSel && preSel.el) {
       if (preSel.el.textContent !== preSel.text) {
         diffs.push({ kind: "dom_text", target: preSel.path, before: safeStr(preSel.text, 100), after: safeStr(preSel.el.textContent, 100) });
@@ -756,7 +955,7 @@ object WebsiteDevToolsEngine {
     if (evalErr) {
       return { ok: false, mode: "commit", error: safeStr(evalErr, 400), diffs: diffs, txId: txId };
     }
-    return { ok: true, mode: "commit", result: safeStr(evalResult, 800), diffs: diffs, txId: txId, rollbackAvailable: rollbackOps.length > 0 };
+    return { ok: true, mode: "commit", result: evalResult, copied: _lastCopied, diffs: diffs, txId: txId, rollbackAvailable: rollbackOps.length > 0 };
   }
 
   function runRollback(txId) {
@@ -776,13 +975,13 @@ object WebsiteDevToolsEngine {
             op.parent[op.key] = op.oldVal;
           }
           restored++;
-        } else if (op.kind === "localStorage" && typeof localStorage !== "undefined") {
-          if (op.existed) localStorage.setItem(op.key, op.oldVal);
-          else localStorage.removeItem(op.key);
+        } else if (op.kind === "localStorage" && typeof W.localStorage !== "undefined") {
+          if (op.existed) W.localStorage.setItem(op.key, op.oldVal);
+          else W.localStorage.removeItem(op.key);
           restored++;
-        } else if (op.kind === "sessionStorage" && typeof sessionStorage !== "undefined") {
-          if (op.existed) sessionStorage.setItem(op.key, op.oldVal);
-          else sessionStorage.removeItem(op.key);
+        } else if (op.kind === "sessionStorage" && typeof W.sessionStorage !== "undefined") {
+          if (op.existed) W.sessionStorage.setItem(op.key, op.oldVal);
+          else W.sessionStorage.removeItem(op.key);
           restored++;
         } else if (op.kind === "dom_text" && op.el) {
           op.el.textContent = op.oldText;
@@ -798,16 +997,31 @@ object WebsiteDevToolsEngine {
     return { ok: true, txId: txId, restored: restored };
   }
 
+  function attrsSummary(el) {
+    var arr = [];
+    if (el && el.attributes) {
+      for (var i = 0; i < el.attributes.length && arr.length < 4; i++) {
+        var a = el.attributes[i];
+        arr.push({ k: a.name, v: String(a.value || "").slice(0, 48) });
+      }
+    }
+    return arr;
+  }
+
   function handleDomTree(cmd) {
     var q = String(cmd.query || "").trim();
-    var maxNodes = _NMath.min(cmd.maxNodes || 140, 260);
+    var maxNodes = _NMath.min(cmd.maxNodes || 160, 280);
     var items = [];
+    var doctype = "";
+    try {
+      if (D.doctype && D.doctype.name) doctype = "<!DOCTYPE " + D.doctype.name + ">";
+    } catch (_) {}
     if (q) {
       var matched = [];
-      try { matched = _NArr.from(document.querySelectorAll(q)).slice(0, maxNodes); } catch (_) {}
+      try { matched = _NArr.from(D.querySelectorAll(q)).slice(0, maxNodes); } catch (_) {}
       if (!matched.length) {
         var ql = q.toLowerCase();
-        var all = document.querySelectorAll ? document.querySelectorAll("*") : [];
+        var all = D.querySelectorAll ? D.querySelectorAll("*") : [];
         for (var i = 0; i < all.length && matched.length < maxNodes; i++) {
           var el = all[i];
           var txt = (el.tagName || "") + " " + (el.id || "") + " " + (typeof el.className === "string" ? el.className : "") + " " + (el.children && el.children.length === 0 ? (el.textContent || "").slice(0, 60) : "");
@@ -822,15 +1036,16 @@ object WebsiteDevToolsEngine {
           tag: (e.tagName || "").toLowerCase(),
           id: e.id || "",
           cls: typeof e.className === "string" ? e.className.trim().slice(0, 60) : "",
+          attrs: attrsSummary(e),
           text: e.children && e.children.length === 0 ? (e.textContent || "").trim().slice(0, 80) : "",
           childCount: e.children ? e.children.length : 0,
           path: getCssPath(e)
         });
       }
-      return { ok: true, count: items.length, nodes: items };
+      return { ok: true, doctype: doctype, count: items.length, nodes: items };
     }
-    var root = document.documentElement || document.body;
-    if (!root) return { ok: true, count: 0, nodes: [] };
+    var root = D.documentElement || D.body;
+    if (!root) return { ok: true, doctype: doctype, count: 0, nodes: [] };
     var stack = [{ el: root, depth: 0 }];
     while (stack.length && items.length < maxNodes) {
       var cur = stack.pop();
@@ -843,29 +1058,67 @@ object WebsiteDevToolsEngine {
         tag: (el2.tagName || "").toLowerCase(),
         id: el2.id || "",
         cls: typeof el2.className === "string" ? el2.className.trim().slice(0, 60) : "",
+        attrs: attrsSummary(el2),
         text: el2.children && el2.children.length === 0 ? (el2.textContent || "").trim().slice(0, 80) : "",
         childCount: el2.children ? el2.children.length : 0,
         path: getCssPath(el2)
       });
-      if (cur.depth < 7 && el2.children) {
+      if (cur.depth < 8 && el2.children) {
         for (var ci = el2.children.length - 1; ci >= 0; ci--) {
           stack.push({ el: el2.children[ci], depth: cur.depth + 1 });
         }
       }
     }
-    return { ok: true, count: items.length, nodes: items };
-""".trimStart('\n').trimEnd('\n')
+    return { ok: true, doctype: doctype, count: items.length, nodes: items };
+  }
 
-    private val JS_PART_2 = """
+  function extractMatchedCssRules(el) {
+    var rules = [];
+    try {
+      if (el.style && el.style.length > 0) {
+        var inlineDecls = [];
+        for (var si = 0; si < el.style.length && inlineDecls.length < 24; si++) {
+          var prop = el.style[si];
+          inlineDecls.push({ k: prop, v: el.style.getPropertyValue(prop) });
+        }
+        if (inlineDecls.length) rules.push({ selector: "element.style", source: "inline", decls: inlineDecls });
+      }
+    } catch (_) {}
+    try {
+      var sheets = D.styleSheets || [];
+      for (var i = 0; i < sheets.length && rules.length < 18; i++) {
+        var sh = sheets[i];
+        var src = sh.href ? shortUrlName(sh.href) : "<style>";
+        var cssRules;
+        try { cssRules = sh.cssRules || sh.rules; } catch (_) { continue; }
+        if (!cssRules) continue;
+        for (var j = 0; j < cssRules.length && rules.length < 18; j++) {
+          var r = cssRules[j];
+          if (!r || !r.selectorText || !r.style) continue;
+          var matched = false;
+          try { matched = el.matches ? el.matches(r.selectorText) : false; } catch (_) {}
+          if (!matched) continue;
+          var decls = [];
+          for (var di = 0; di < r.style.length && decls.length < 20; di++) {
+            var p = r.style[di];
+            decls.push({ k: p, v: r.style.getPropertyValue(p) });
+          }
+          if (decls.length) {
+            rules.push({ selector: String(r.selectorText).slice(0, 80), source: src + ":" + (j + 1), decls: decls });
+          }
+        }
+      }
+    } catch (_) {}
+    return rules;
   }
 
   function handleDomInspect(cmd) {
     var el = cmd.nodeId ? _idToNode.get(Number(cmd.nodeId)) : null;
     if (!el && cmd.selector) {
-      try { el = document.querySelector(String(cmd.selector)); } catch (_) {}
+      try { el = D.querySelector(String(cmd.selector)); } catch (_) {}
     }
     if (!el || el.nodeType !== 1) return { ok: false, error: "node_not_found" };
-    _selectedNode = el;
+    pushSelectionHistory(el);
     var nid = assignNodeId(el);
     var attrs = [];
     if (el.attributes) {
@@ -874,8 +1127,8 @@ object WebsiteDevToolsEngine {
       }
     }
     var cs = null;
-    try { cs = window.getComputedStyle ? window.getComputedStyle(el) : null; } catch (_) {}
-    var styleKeys = ["display", "position", "width", "height", "color", "backgroundColor", "fontSize", "fontFamily", "zIndex", "opacity", "overflow", "flexDirection", "justifyContent", "alignItems", "transform", "pointerEvents"];
+    try { cs = W.getComputedStyle ? W.getComputedStyle(el) : null; } catch (_) {}
+    var styleKeys = ["display", "position", "width", "height", "color", "backgroundColor", "fontSize", "fontFamily", "lineHeight", "margin", "padding", "zIndex", "opacity", "overflow", "flexDirection", "justifyContent", "alignItems", "transform", "pointerEvents"];
     var styles = [];
     var box = { w: 0, h: 0, mt: 0, mr: 0, mb: 0, ml: 0, bt: 0, br: 0, bb: 0, bl: 0, pt: 0, pr: 0, pb: 0, pl: 0 };
     if (cs) {
@@ -885,6 +1138,9 @@ object WebsiteDevToolsEngine {
         if (sv !== undefined && sv !== "") styles.push({ k: sk, v: String(sv).slice(0, 80) });
       }
       box.mt = parseFloat(cs.marginTop) || 0; box.mr = parseFloat(cs.marginRight) || 0; box.mb = parseFloat(cs.marginBottom) || 0; box.ml = parseFloat(cs.marginLeft) || 0;
+""".trimIndent()
+
+    private val JS_PART_2 = """
       box.bt = parseFloat(cs.borderTopWidth) || 0; box.br = parseFloat(cs.borderRightWidth) || 0; box.bb = parseFloat(cs.borderBottomWidth) || 0; box.bl = parseFloat(cs.borderLeftWidth) || 0;
       box.pt = parseFloat(cs.paddingTop) || 0; box.pr = parseFloat(cs.paddingRight) || 0; box.pb = parseFloat(cs.paddingBottom) || 0; box.pl = parseFloat(cs.paddingLeft) || 0;
     }
@@ -913,15 +1169,19 @@ object WebsiteDevToolsEngine {
     for (var li = 0; li < attrs.length; li++) {
       if (attrs[li].k.indexOf("on") === 0) listeners.push(attrs[li].k);
     }
+    var classes = (typeof el.className === "string" && el.className.trim()) ? el.className.trim().split(/\s+/).filter(Boolean) : [];
 
     return {
       ok: true,
       nodeId: nid,
       tag: (el.tagName || "").toLowerCase(),
       path: getCssPath(el),
+      ancestors: getAncestors(el),
+      classes: classes,
       text: (el.textContent || "").trim().slice(0, 300),
       attrs: attrs,
       styles: styles,
+      matchedRules: extractMatchedCssRules(el),
       box: box,
       a11y: a11y,
       listeners: listeners
@@ -945,8 +1205,18 @@ object WebsiteDevToolsEngine {
     } else if (cmd.editKind === "style") {
       var oldS = el.getAttribute("style");
       var existedS = el.hasAttribute("style");
-      if (el.style) el.style[String(cmd.key || "")] = String(cmd.val || "");
+      if (el.style) {
+        var sk = String(cmd.key || "");
+        var sv = String(cmd.val || "");
+        if (!sv) el.style.removeProperty(sk);
+        else el.style.setProperty(sk, sv);
+      }
       ops.push({ kind: "dom_attr", el: el, attr: "style", existed: existedS, oldVal: oldS });
+    } else if (cmd.editKind === "toggle_class") {
+      var oldC = el.getAttribute("class");
+      var existedC = el.hasAttribute("class");
+      if (el.classList && cmd.key) el.classList.toggle(String(cmd.key));
+      ops.push({ kind: "dom_attr", el: el, attr: "class", existed: existedC, oldVal: oldC });
     }
     var txId = "tx_" + (_txSeq++);
     _txStore.set(txId, { id: txId, ts: _NDate.now(), code: "DOM " + cmd.editKind + " " + (cmd.key || ""), ops: ops });
@@ -955,8 +1225,8 @@ object WebsiteDevToolsEngine {
 
   function stopPicker() {
     _pickerActive = false;
-    if (_pickerMoveHandler) { document.removeEventListener("pointermove", _pickerMoveHandler, true); _pickerMoveHandler = null; }
-    if (_pickerClickHandler) { document.removeEventListener("click", _pickerClickHandler, true); _pickerClickHandler = null; }
+    if (_pickerMoveHandler) { D.removeEventListener("pointermove", _pickerMoveHandler, true); _pickerMoveHandler = null; }
+    if (_pickerClickHandler) { D.removeEventListener("click", _pickerClickHandler, true); _pickerClickHandler = null; }
     if (_pickerOverlay && _pickerOverlay.parentNode) { _pickerOverlay.parentNode.removeChild(_pickerOverlay); }
     _pickerOverlay = null;
   }
@@ -965,9 +1235,9 @@ object WebsiteDevToolsEngine {
     stopPicker();
     _pickerActive = true;
     try {
-      var ov = document.createElement("div");
-      ov.style.cssText = "position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #38bdf8;background:rgba(56,189,248,0.18);top:0;left:0;width:0;height:0;box-sizing:border-box;";
-      (document.documentElement || document.body).appendChild(ov);
+      var ov = D.createElement("div");
+      ov.style.cssText = "position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #4C8DF6;background:rgba(76,141,246,0.18);top:0;left:0;width:0;height:0;box-sizing:border-box;";
+      (D.documentElement || D.body).appendChild(ov);
       _pickerOverlay = ov;
       _pickerMoveHandler = function(ev) {
         var t = ev.target;
@@ -980,13 +1250,13 @@ object WebsiteDevToolsEngine {
         ev.preventDefault(); ev.stopPropagation();
         var t = ev.target;
         if (t && t.nodeType === 1 && t !== _pickerOverlay) {
-          _selectedNode = t;
+          pushSelectionHistory(t);
           assignNodeId(t);
         }
         stopPicker();
       };
-      document.addEventListener("pointermove", _pickerMoveHandler, true);
-      document.addEventListener("click", _pickerClickHandler, true);
+      D.addEventListener("pointermove", _pickerMoveHandler, true);
+      D.addEventListener("click", _pickerClickHandler, true);
       return { ok: true, active: true };
     } catch (err) {
       return { ok: false, error: safeStr(err, 120) };
@@ -998,6 +1268,18 @@ object WebsiteDevToolsEngine {
     var seenUrls = new _NSet(items.map(function(x) { return x.url; }));
     try {
       if (typeof performance !== "undefined" && performance.getEntriesByType) {
+        var navs = performance.getEntriesByType("navigation") || [];
+        if (navs.length && navs[0].name && !seenUrls.has(navs[0].name)) {
+          seenUrls.add(navs[0].name);
+          items.unshift({
+            ts: 0, startMs: 0, kind: "document", method: "GET",
+            url: navs[0].name, name: shortUrlName(navs[0].name),
+            status: navs[0].responseStatus || 200, blocked: false,
+            durationMs: _NMath.max(1, _NMath.round(navs[0].duration || 0)),
+            size: navs[0].transferSize || navs[0].encodedBodySize || 0,
+            mime: "text/html", preview: ""
+          });
+        }
         var res = performance.getEntriesByType("resource") || [];
         for (var i = 0; i < res.length && items.length < 220; i++) {
           var r = res[i];
@@ -1005,12 +1287,14 @@ object WebsiteDevToolsEngine {
           seenUrls.add(r.name);
           items.push({
             ts: _NMath.round(r.startTime || 0),
+            startMs: _NMath.round(r.startTime || 0),
             kind: r.initiatorType || "res",
             method: "GET",
             url: r.name,
+            name: shortUrlName(r.name),
             status: r.responseStatus || 200,
             blocked: false,
-            durationMs: _NMath.round(r.duration || 0),
+            durationMs: _NMath.max(1, _NMath.round(r.duration || 0)),
             size: r.transferSize || r.encodedBodySize || 0,
             mime: r.initiatorType || "",
             preview: ""
@@ -1024,19 +1308,49 @@ object WebsiteDevToolsEngine {
   function handleSourcesList() {
     var items = [];
     try {
-      var scripts = document.querySelectorAll ? document.querySelectorAll("script") : [];
+      var docHtml = D.documentElement ? String(D.documentElement.outerHTML || "") : "";
+      items.push({
+        id: "doc#0",
+        kind: "document",
+        url: (W.location && W.location.href) ? W.location.href : "(index)",
+        folder: (W.location && W.location.host) ? W.location.host : "page",
+        name: "(index)",
+        size: docHtml.length,
+        preview: docHtml.slice(0, 6000)
+      });
+      var scripts = D.querySelectorAll ? D.querySelectorAll("script") : [];
       for (var i = 0; i < scripts.length && items.length < 120; i++) {
         var s = scripts[i];
         var src = s.src || "";
         var txt = src ? "" : (s.textContent || "");
-        items.push({ id: "script#" + i, kind: src ? "script" : "inline-js", url: src || ("inline-script-#" + i), size: txt.length, preview: txt.slice(0, 600) });
+        var folder = "inline";
+        var nm = "inline-script-" + i + ".js";
+        if (src) {
+          try {
+            var u = new URL(src, W.location ? W.location.href : "http://localhost/");
+            var segs = u.pathname.split("/").filter(Boolean);
+            nm = segs.length ? segs[segs.length - 1] : "script.js";
+            folder = u.host + (segs.length > 1 ? "/" + segs.slice(0, -1).join("/") : "");
+          } catch (_) { nm = shortUrlName(src); }
+        }
+        items.push({ id: "script#" + i, kind: src ? "script" : "inline-js", url: src || nm, folder: folder, name: nm, size: txt.length, preview: txt.slice(0, 6000) });
       }
-      var links = document.querySelectorAll ? document.querySelectorAll('link[rel="stylesheet"], style') : [];
+      var links = D.querySelectorAll ? D.querySelectorAll('link[rel="stylesheet"], style') : [];
       for (var j = 0; j < links.length && items.length < 180; j++) {
         var l = links[j];
         var href = l.href || "";
         var css = href ? "" : (l.textContent || "");
-        items.push({ id: "css#" + j, kind: href ? "stylesheet" : "inline-css", url: href || ("inline-style-#" + j), size: css.length, preview: css.slice(0, 600) });
+        var cFolder = "inline";
+        var cNm = "inline-style-" + j + ".css";
+        if (href) {
+          try {
+            var u2 = new URL(href, W.location ? W.location.href : "http://localhost/");
+            var segs2 = u2.pathname.split("/").filter(Boolean);
+            cNm = segs2.length ? segs2[segs2.length - 1] : "style.css";
+            cFolder = u2.host + (segs2.length > 1 ? "/" + segs2.slice(0, -1).join("/") : "");
+          } catch (_) { cNm = shortUrlName(href); }
+        }
+        items.push({ id: "css#" + j, kind: href ? "stylesheet" : "inline-css", url: href || cNm, folder: cFolder, name: cNm, size: css.length, preview: css.slice(0, 6000) });
       }
     } catch (_) {}
     return { ok: true, count: items.length, items: items };
@@ -1045,23 +1359,23 @@ object WebsiteDevToolsEngine {
   function handleStorageSnapshot() {
     var ls = [], ss = [], cookies = [];
     try {
-      if (typeof localStorage !== "undefined") {
-        for (var i = 0; i < _NMath.min(localStorage.length, 120); i++) {
-          var k = localStorage.key(i);
-          if (k !== null) ls.push({ k: k, v: String(localStorage.getItem(k) || "").slice(0, 400) });
+      if (typeof W.localStorage !== "undefined") {
+        for (var i = 0; i < _NMath.min(W.localStorage.length, 140); i++) {
+          var k = W.localStorage.key(i);
+          if (k !== null) ls.push({ k: k, v: String(W.localStorage.getItem(k) || "").slice(0, 400) });
         }
       }
     } catch (_) {}
     try {
-      if (typeof sessionStorage !== "undefined") {
-        for (var j = 0; j < _NMath.min(sessionStorage.length, 120); j++) {
-          var k2 = sessionStorage.key(j);
-          if (k2 !== null) ss.push({ k: k2, v: String(sessionStorage.getItem(k2) || "").slice(0, 400) });
+      if (typeof W.sessionStorage !== "undefined") {
+        for (var j = 0; j < _NMath.min(W.sessionStorage.length, 140); j++) {
+          var k2 = W.sessionStorage.key(j);
+          if (k2 !== null) ss.push({ k: k2, v: String(W.sessionStorage.getItem(k2) || "").slice(0, 400) });
         }
       }
     } catch (_) {}
     try {
-      var rawC = document.cookie || "";
+      var rawC = D.cookie || "";
       if (rawC) {
         var parts = rawC.split(";");
         for (var ci = 0; ci < parts.length; ci++) {
@@ -1073,14 +1387,27 @@ object WebsiteDevToolsEngine {
     } catch (_) {}
     var manifest = "";
     try {
-      var ml = document.querySelector ? document.querySelector('link[rel="manifest"]') : null;
+      var ml = D.querySelector ? D.querySelector('link[rel="manifest"]') : null;
       if (ml && ml.href) manifest = ml.href;
     } catch (_) {}
-    return { ok: true, localStorage: ls, sessionStorage: ss, cookies: cookies, manifest: manifest, origin: location.origin || "" };
+    var swSupported = typeof navigator !== "undefined" && "serviceWorker" in navigator;
+    var swController = (swSupported && navigator.serviceWorker && navigator.serviceWorker.controller) ? String(navigator.serviceWorker.controller.scriptURL || "active") : "";
+    var cacheSupported = typeof W.caches !== "undefined";
+    return {
+      ok: true,
+      localStorage: ls,
+      sessionStorage: ss,
+      cookies: cookies,
+      manifest: manifest,
+      swSupported: swSupported,
+      swController: swController,
+      cacheSupported: cacheSupported,
+      origin: (W.location && W.location.origin) ? W.location.origin : ""
+    };
   }
 
   function handleStorageEdit(cmd) {
-    var store = cmd.store === "sessionStorage" ? sessionStorage : localStorage;
+    var store = cmd.store === "sessionStorage" ? W.sessionStorage : W.localStorage;
     var k = String(cmd.key || "");
     if (!k) return { ok: false, error: "empty_key" };
     var existed = store.getItem(k) !== null;
@@ -1095,7 +1422,7 @@ object WebsiteDevToolsEngine {
   function handleHeapSnapshot() {
     var ctorCounts = new _NMap();
     var visited = new _NWSet();
-    var q = [{ obj: window, depth: 0 }];
+    var q = [{ obj: W, depth: 0 }];
     var qHead = 0;
     var nodesWalked = 0;
     var detachedDom = 0;
@@ -1172,12 +1499,13 @@ object WebsiteDevToolsEngine {
     }
 
     var domNodes = 0;
-    try { domNodes = document.querySelectorAll ? document.querySelectorAll("*").length : 0; } catch (_) {}
-    var jsUsed = 0, jsTotal = 0;
+    try { domNodes = D.querySelectorAll ? D.querySelectorAll("*").length : 0; } catch (_) {}
+    var jsUsed = 0, jsTotal = 0, jsLimit = 0;
     try {
       if (typeof performance !== "undefined" && performance.memory) {
         jsUsed = performance.memory.usedJSHeapSize || 0;
         jsTotal = performance.memory.totalJSHeapSize || 0;
+        jsLimit = performance.memory.jsHeapSizeLimit || 0;
       }
     } catch (_) {}
 
@@ -1192,31 +1520,57 @@ object WebsiteDevToolsEngine {
       wasmBytes: wasmBytes,
       jsHeapUsed: jsUsed,
       jsHeapTotal: jsTotal,
+      jsHeapLimit: jsLimit,
       ctors: ctors
     };
   }
 
   function handlePerfSnapshot() {
     var nav = null;
+    var events = [];
+    var bottomUp = [];
     try {
       var navs = performance.getEntriesByType ? performance.getEntriesByType("navigation") : [];
       if (navs && navs.length) {
         var n = navs[0];
         nav = {
-          ttfbMs: _NMath.round(n.responseStart - n.requestStart),
-          dclMs: _NMath.round(n.domContentLoadedEventEnd),
-          loadMs: _NMath.round(n.loadEventEnd),
+          ttfbMs: _NMath.max(0, _NMath.round(n.responseStart - n.requestStart)),
+          dclMs: _NMath.max(0, _NMath.round(n.domContentLoadedEventEnd)),
+          loadMs: _NMath.max(0, _NMath.round(n.loadEventEnd)),
           transferBytes: n.transferSize || 0
         };
+        events.push({ tsMs: 0, type: "nav", name: "Document Navigation", durMs: nav.loadMs || nav.dclMs });
+        if (nav.dclMs > 0) events.push({ tsMs: nav.dclMs, type: "dom", name: "DOMContentLoaded", durMs: 1 });
       }
     } catch (_) {}
     var fcpMs = 0;
     try {
       var paints = performance.getEntriesByType ? performance.getEntriesByType("paint") : [];
       for (var i = 0; i < paints.length; i++) {
+        events.push({ tsMs: _NMath.round(paints[i].startTime), type: "paint", name: paints[i].name, durMs: 1 });
         if (paints[i].name === "first-contentful-paint") fcpMs = _NMath.round(paints[i].startTime);
       }
     } catch (_) {}
+    var tbtMs = 0;
+    for (var lt = 0; lt < _longTasks.length; lt++) {
+      var over = _longTasks[lt].dur - 50;
+      if (over > 0) tbtMs += over;
+      bottomUp.push({ name: "Long Task (" + _longTasks[lt].name + ")", kind: "task", selfMs: _longTasks[lt].dur, totalMs: _longTasks[lt].dur });
+      events.push({ tsMs: _longTasks[lt].start, type: "task", name: "Long Task", durMs: _longTasks[lt].dur });
+    }
+    try {
+      var res = performance.getEntriesByType ? performance.getEntriesByType("resource") : [];
+      var sortedRes = _NArr.from(res).sort(function(a, b) { return (b.duration || 0) - (a.duration || 0); }).slice(0, 12);
+      for (var ri = 0; ri < sortedRes.length; ri++) {
+        var r = sortedRes[ri];
+        var dMs = _NMath.round(r.duration || 0);
+        bottomUp.push({ name: shortUrlName(r.name), kind: r.initiatorType || "res", selfMs: dMs, totalMs: dMs });
+        events.push({ tsMs: _NMath.round(r.startTime || 0), type: "net", name: shortUrlName(r.name), durMs: dMs });
+      }
+    } catch (_) {}
+    bottomUp.sort(function(a, b) { return b.totalMs - a.totalMs; });
+    events.sort(function(a, b) { return a.tsMs - b.tsMs; });
+
     var avgFrame = 0, p95Frame = 0, fps = 0;
     if (_perfFrames.length > 0) {
       var sorted = _perfFrames.slice().sort(function(a, b) { return a - b; });
@@ -1231,13 +1585,17 @@ object WebsiteDevToolsEngine {
       recording: _perfRecActive,
       nav: nav,
       fcpMs: fcpMs,
+      tbtMs: tbtMs,
       cls: _NMath.round(_clsTotal * 1000) / 1000,
       longTaskCount: _longTasks.length,
       longTasks: _longTasks.slice(-10),
       fps: fps,
       avgFrameMs: avgFrame,
       p95FrameMs: p95Frame,
-      frameSamples: _perfFrames.length
+      frameSamples: _perfFrames.length,
+      frameHistory: _perfFrames.slice(-72).map(function(x) { return _NMath.round(x * 10) / 10; }),
+      bottomUp: bottomUp.slice(0, 14),
+      events: events.slice(0, 24)
     };
   }
 
@@ -1274,14 +1632,14 @@ object WebsiteDevToolsEngine {
   function handleGraphicsInspect() {
     var canvases = [];
     try {
-      var els = document.querySelectorAll ? document.querySelectorAll("canvas") : [];
+      var els = D.querySelectorAll ? D.querySelectorAll("canvas") : [];
       for (var i = 0; i < _NMath.min(els.length, 24); i++) {
         canvases.push({ id: els[i].id || ("canvas#" + i), w: els[i].width || 0, h: els[i].height || 0, path: getCssPath(els[i]) });
       }
     } catch (_) {}
     var webgl = { available: false, vendor: "", renderer: "", version: "", maxTex: 0, extCount: 0 };
     try {
-      var tc = document.createElement ? document.createElement("canvas") : null;
+      var tc = D.createElement ? D.createElement("canvas") : null;
       if (tc && tc.getContext) {
         tc.width = 1; tc.height = 1;
         var gl = tc.getContext("webgl2") || tc.getContext("webgl");
@@ -1305,8 +1663,8 @@ object WebsiteDevToolsEngine {
   }
 
   function handleFootprintAudit() {
-    var curKeys = _origKeys(window);
-    var ownNames = _origOwnNames(window);
+    var curKeys = _origKeys(W);
+    var ownNames = _origOwnNames(W);
     var leaked = [];
     for (var i = 0; i < ownNames.length; i++) {
       var k = ownNames[i];
@@ -1340,11 +1698,11 @@ object WebsiteDevToolsEngine {
     var iframes = [];
     var mixedCount = 0;
     try {
-      var metas = document.querySelectorAll ? document.querySelectorAll('meta[http-equiv="Content-Security-Policy"]') : [];
+      var metas = D.querySelectorAll ? D.querySelectorAll('meta[http-equiv="Content-Security-Policy"]') : [];
       for (var i = 0; i < metas.length; i++) cspMetas.push(String(metas[i].content || "").slice(0, 200));
     } catch (_) {}
     try {
-      var ifs = document.querySelectorAll ? document.querySelectorAll("iframe") : [];
+      var ifs = D.querySelectorAll ? D.querySelectorAll("iframe") : [];
       for (var j = 0; j < _NMath.min(ifs.length, 30); j++) {
         var f = ifs[j];
         var same = false;
@@ -1353,7 +1711,7 @@ object WebsiteDevToolsEngine {
       }
     } catch (_) {}
     try {
-      if (location.protocol === "https:" && performance.getEntriesByType) {
+      if (W.location && W.location.protocol === "https:" && performance.getEntriesByType) {
         var rs = performance.getEntriesByType("resource") || [];
         for (var k = 0; k < rs.length; k++) {
           if (String(rs[k].name || "").indexOf("http://") === 0) mixedCount++;
@@ -1362,11 +1720,12 @@ object WebsiteDevToolsEngine {
     } catch (_) {}
     return {
       ok: true,
-      origin: location.origin || "",
-      protocol: location.protocol || "",
-      isSecureContext: !!window.isSecureContext,
-      crossOriginIsolated: !!window.crossOriginIsolated,
-      referrer: String(document.referrer || "").slice(0, 120),
+      origin: (W.location && W.location.origin) ? W.location.origin : "",
+      host: (W.location && W.location.hostname) ? W.location.hostname : "",
+      protocol: (W.location && W.location.protocol) ? W.location.protocol : "",
+      isSecureContext: !!W.isSecureContext,
+      crossOriginIsolated: !!W.crossOriginIsolated,
+      referrer: String(D.referrer || "").slice(0, 120),
       cspMetas: cspMetas,
       mixedContentCount: mixedCount,
       iframes: iframes,
@@ -1378,25 +1737,25 @@ object WebsiteDevToolsEngine {
     var issues = [];
     var perfScore = 100, a11yScore = 100, bpScore = 100, seoScore = 100;
     try {
-      var domCount = document.querySelectorAll ? document.querySelectorAll("*").length : 0;
+      var domCount = D.querySelectorAll ? D.querySelectorAll("*").length : 0;
       if (domCount > 1500) { perfScore -= 20; issues.push({ cat: "Performance", sev: "warn", msg: "Large DOM size (" + domCount + " nodes)" }); }
       if (_longTasks.length > 3) { perfScore -= 15; issues.push({ cat: "Performance", sev: "warn", msg: _longTasks.length + " long main-thread tasks detected" }); }
       if (_clsTotal > 0.1) { perfScore -= 15; issues.push({ cat: "Performance", sev: "warn", msg: "Cumulative Layout Shift is " + (_NMath.round(_clsTotal * 1000) / 1000) }); }
 
-      var imgs = document.querySelectorAll ? document.querySelectorAll("img") : [];
+      var imgs = D.querySelectorAll ? D.querySelectorAll("img") : [];
       var noAlt = 0;
       for (var i = 0; i < imgs.length; i++) { if (!imgs[i].getAttribute("alt")) noAlt++; }
       if (noAlt > 0) { a11yScore -= _NMath.min(35, noAlt * 7); issues.push({ cat: "Accessibility", sev: "warn", msg: noAlt + " image(s) missing alt text" }); }
-      if (document.documentElement && !document.documentElement.getAttribute("lang")) {
+      if (D.documentElement && !D.documentElement.getAttribute("lang")) {
         a11yScore -= 10; issues.push({ cat: "Accessibility", sev: "info", msg: "<html> is missing a lang attribute" });
       }
       var errCount = _consoleBuf.filter(function(x) { return x.level === "error"; }).length;
       if (errCount > 0) { bpScore -= _NMath.min(30, errCount * 10); issues.push({ cat: "Best Practices", sev: "error", msg: errCount + " console error(s) logged" }); }
-      if (location.protocol !== "https:" && location.hostname !== "127.0.0.1" && location.hostname !== "localhost") {
+      if (W.location && W.location.protocol !== "https:" && W.location.hostname !== "127.0.0.1" && W.location.hostname !== "localhost") {
         bpScore -= 25; issues.push({ cat: "Best Practices", sev: "error", msg: "Page served over insecure HTTP" });
       }
-      if (!document.title || !document.title.trim()) { seoScore -= 20; issues.push({ cat: "SEO", sev: "warn", msg: "Missing document <title>" }); }
-      var vp = document.querySelector ? document.querySelector('meta[name="viewport"]') : null;
+      if (!D.title || !D.title.trim()) { seoScore -= 20; issues.push({ cat: "SEO", sev: "warn", msg: "Missing document <title>" }); }
+      var vp = D.querySelector ? D.querySelector('meta[name="viewport"]') : null;
       if (!vp) { seoScore -= 20; issues.push({ cat: "SEO", sev: "warn", msg: "Missing mobile viewport <meta> tag" }); }
     } catch (_) {}
     return {
@@ -1411,10 +1770,114 @@ object WebsiteDevToolsEngine {
     };
   }
 
+  function handleInsightsRun() {
+    var insights = [];
+    try {
+      var perf = handlePerfSnapshot();
+      if (perf.tbtMs > 50 || perf.longTaskCount > 0) {
+        insights.push({ sev: perf.tbtMs > 200 ? "error" : "warn", title: "Main-thread blocking (" + perf.tbtMs + " ms TBT)", metric: perf.longTaskCount + " long tasks", detail: "Break long JavaScript tasks (>50ms) into smaller chunks or defer non-critical work." });
+      }
+      var domCount = D.querySelectorAll ? D.querySelectorAll("*").length : 0;
+      if (domCount > 800) {
+        insights.push({ sev: domCount > 1500 ? "warn" : "info", title: "DOM tree depth & size", metric: domCount + " nodes", detail: "Keep DOM size lean to reduce style recalculation and mobile layout cost." });
+      }
+      var blockingScripts = 0;
+      var headScripts = D.querySelectorAll ? D.querySelectorAll("head script[src]:not([async]):not([defer])") : [];
+      blockingScripts = headScripts.length;
+      if (blockingScripts > 0) {
+        insights.push({ sev: "warn", title: "Render-blocking scripts in <head>", metric: blockingScripts + " script(s)", detail: "Add defer or async to non-critical scripts in <head> to improve FCP." });
+      }
+      var imgs = D.querySelectorAll ? D.querySelectorAll("img") : [];
+      var unsized = 0;
+      for (var i = 0; i < imgs.length; i++) {
+        if (!imgs[i].getAttribute("width") || !imgs[i].getAttribute("height")) unsized++;
+      }
+      if (unsized > 0) {
+        insights.push({ sev: "warn", title: "Unsized images risk layout shift", metric: unsized + " img(s)", detail: "Set explicit width and height attributes to prevent Cumulative Layout Shift (CLS)." });
+      }
+      if (perf.nav && perf.nav.ttfbMs > 400) {
+        insights.push({ sev: "warn", title: "Slow server response (TTFB)", metric: perf.nav.ttfbMs + " ms", detail: "Initial document TTFB exceeded 400ms." });
+      }
+      if (perf.bottomUp && perf.bottomUp.length > 0 && perf.bottomUp[0].totalMs > 150) {
+        insights.push({ sev: "info", title: "Heaviest resource: " + perf.bottomUp[0].name, metric: perf.bottomUp[0].totalMs + " ms", detail: "Consider caching, compression, or lazy-loading the slowest asset." });
+      }
+      if (!insights.length) {
+        insights.push({ sev: "ok", title: "Page performance looks healthy", metric: "TBT " + perf.tbtMs + " ms · DOM " + domCount, detail: "No critical render-blocking or main-thread bottlenecks detected on this page." });
+      }
+    } catch (_) {}
+    return { ok: true, insights: insights };
+  }
+
+  function handleIssuesRun() {
+    var items = [];
+    try {
+      var depNodes = D.querySelectorAll ? D.querySelectorAll("font, center, marquee, blink, frameset") : [];
+      if (depNodes.length > 0) {
+        items.push({ sev: "error", count: depNodes.length, title: "Avoid using deprecated HTML elements", detail: depNodes.length + " legacy tag(s) (<font>/<center>/<marquee>) detected." });
+      }
+      var errs = _consoleBuf.filter(function(x) { return x.level === "error"; });
+      if (errs.length > 0) {
+        items.push({ sev: "error", count: errs.length, title: "Console runtime errors detected", detail: errs[0].text.slice(0, 140) });
+      }
+      var failedNet = _netBuf.filter(function(x) { return !x.blocked && (x.status === 0 || x.status >= 400); });
+      if (failedNet.length > 0) {
+        items.push({ sev: "error", count: failedNet.length, title: "Failed network resource requests", detail: failedNet[0].name + " (" + failedNet[0].status + ")" });
+      }
+      var imgs = D.querySelectorAll ? D.querySelectorAll("img") : [];
+      var noSize = 0, noAlt = 0;
+      for (var i = 0; i < imgs.length; i++) {
+        if (!imgs[i].getAttribute("width") || !imgs[i].getAttribute("height")) noSize++;
+        if (!imgs[i].getAttribute("alt")) noAlt++;
+      }
+      if (noSize > 0) {
+        items.push({ sev: "warn", count: noSize, title: "Image elements do not have explicit width and height", detail: "Add width and height attributes to prevent layout shifts." });
+      }
+      if (noAlt > 0) {
+        items.push({ sev: "warn", count: noAlt, title: "Image elements missing alt attributes", detail: "Provide descriptive alt text for screen readers and accessibility." });
+      }
+      var fontFaceMissingSwap = 0;
+      try {
+        var sheets = D.styleSheets || [];
+        for (var si = 0; si < sheets.length; si++) {
+          var rs;
+          try { rs = sheets[si].cssRules; } catch (_) { continue; }
+          if (!rs) continue;
+          for (var ri = 0; ri < rs.length; ri++) {
+            if (rs[ri].type === 5 && rs[ri].style && !rs[ri].style.fontDisplay) fontFaceMissingSwap++;
+          }
+        }
+      } catch (_) {}
+      if (fontFaceMissingSwap > 0) {
+        items.push({ sev: "info", count: fontFaceMissingSwap, title: "Ensure text remains visible during webfont load", detail: fontFaceMissingSwap + " @font-face rule(s) without font-display: swap." });
+      }
+      if (W.location && W.location.protocol !== "https:" && W.location.hostname !== "127.0.0.1" && W.location.hostname !== "localhost") {
+        items.push({ sev: "error", count: 1, title: "Page loaded over unencrypted HTTP", detail: "Switch to HTTPS to protect cookies, storage, and transport integrity." });
+      }
+      var csp = D.querySelectorAll ? D.querySelectorAll('meta[http-equiv="Content-Security-Policy"]').length : 0;
+      if (csp === 0) {
+        items.push({ sev: "info", count: 1, title: "No meta Content-Security-Policy detected", detail: "Note: CSP may still be sent via HTTP response headers." });
+      }
+    } catch (_) {}
+    return { ok: true, count: items.length, issues: items };
+  }
+
+  function handleCapabilitiesInspect() {
+    var caps = [
+      { name: "Full Modern JS (ES2024 + async/await)", status: "Supported" },
+      { name: "WebAssembly", status: typeof WebAssembly !== "undefined" ? "Supported" : "Not supported on this device" },
+      { name: "WebGL / WebGL2", status: handleGraphicsInspect().webgl.available ? "Supported" : "Not supported on this device" },
+      { name: "WebGPU", status: (typeof navigator !== "undefined" && !!navigator.gpu) ? "Supported" : "Not supported on this device" },
+      { name: "performance.memory JS Heap", status: (typeof performance !== "undefined" && !!performance.memory) ? "Supported" : "Limited (GeckoView: C++20 VmRSS + walked graph)" },
+      { name: "Desktop CDP / Native Breakpoints", status: "Not supported on this device (mobile WebView/GeckoView)" },
+      { name: "Desktop WebUSB / WebSerial / WebHID", status: (typeof navigator !== "undefined" && (navigator.usb || navigator.serial || navigator.hid)) ? "Supported" : "Not supported on this device" }
+    ];
+    return { ok: true, capabilities: caps };
+  }
+
   function stopRecorder() {
     _recActive = false;
-    if (_recClickHandler) { document.removeEventListener("click", _recClickHandler, true); _recClickHandler = null; }
-    if (_recInputHandler) { document.removeEventListener("change", _recInputHandler, true); _recInputHandler = null; }
+    if (_recClickHandler) { D.removeEventListener("click", _recClickHandler, true); _recClickHandler = null; }
+    if (_recInputHandler) { D.removeEventListener("change", _recInputHandler, true); _recInputHandler = null; }
     return { ok: true, recording: false, steps: _recSteps.slice() };
   }
 
@@ -1432,8 +1895,8 @@ object WebsiteDevToolsEngine {
       if (!t || t.nodeType !== 1) return;
       if (_recSteps.length < 100) _recSteps.push({ ts: _NDate.now(), action: "input", selector: getCssPath(t), value: String(t.value || "").slice(0, 120) });
     };
-    document.addEventListener("click", _recClickHandler, true);
-    document.addEventListener("change", _recInputHandler, true);
+    D.addEventListener("click", _recClickHandler, true);
+    D.addEventListener("change", _recInputHandler, true);
     return { ok: true, recording: true, steps: [] };
   }
 
@@ -1443,7 +1906,7 @@ object WebsiteDevToolsEngine {
     for (var i = 0; i < list.length; i++) {
       var st = list[i];
       try {
-        var el = document.querySelector(st.selector);
+        var el = D.querySelector(st.selector);
         if (!el) { failed++; continue; }
         if (st.action === "click") { el.click(); ran++; }
         else if (st.action === "input") {
@@ -1468,26 +1931,27 @@ object WebsiteDevToolsEngine {
     }
     _perfObservers = [];
     for (var k in _origConsole) {
-      try { console[k] = _origConsole[k]; } catch (_) {}
+      try { W.console[k] = _origConsole[k]; } catch (_) {}
     }
-    if (_errHandler) _origRemEvt("error", _errHandler);
-    if (_rejHandler) _origRemEvt("unhandledrejection", _rejHandler);
-    if (typeof _origFetch === "function") { try { window.fetch = _origFetch; } catch (_) {} }
-    if (_origXhrOpen) { try { XMLHttpRequest.prototype.open = _origXhrOpen; } catch (_) {} }
-    if (_origXhrSend) { try { XMLHttpRequest.prototype.send = _origXhrSend; } catch (_) {} }
+    if (_errHandler) { try { W.removeEventListener("error", _errHandler); } catch (_) {} }
+    if (_rejHandler) { try { W.removeEventListener("unhandledrejection", _rejHandler); } catch (_) {} }
+    if (typeof _origFetch === "function") { try { W.fetch = _origFetch; } catch (_) {} }
+    if (_origXhrOpen) { try { W.XMLHttpRequest.prototype.open = _origXhrOpen; } catch (_) {} }
+    if (_origXhrSend) { try { W.XMLHttpRequest.prototype.send = _origXhrSend; } catch (_) {} }
     _origRemEvt(CH, onCommand);
     _consoleBuf = [];
     _netBuf = [];
     _txStore.clear();
     _idToNode.clear();
     _selectedNode = null;
+    _selHistory = [];
     return { ok: true, destroyed: true };
   }
 
   function handleCmd(cmd) {
     var op = cmd && cmd.op ? String(cmd.op) : "";
     switch (op) {
-      case "ping": return { ok: true, attachedAt: _attachedAt, url: location.href || "", title: document.title || "" };
+      case "ping": return { ok: true, attachedAt: _attachedAt, url: (W.location && W.location.href) || "", title: D.title || "", isolatedFallback: W !== window };
       case "console_drain": { var c = _consoleBuf.slice(); return { ok: true, count: c.length, logs: c }; }
       case "console_clear": { _consoleBuf = []; return { ok: true }; }
       case "console_exec": return runConsoleExec(cmd);
@@ -1516,6 +1980,9 @@ object WebsiteDevToolsEngine {
       case "security_inspect": return handleSecurityInspect();
       case "footprint_audit": return handleFootprintAudit();
       case "audit_run": return handleAuditRun();
+      case "insights_run": return handleInsightsRun();
+      case "issues_run": return handleIssuesRun();
+      case "capabilities_inspect": return handleCapabilitiesInspect();
       case "recorder_start": return startRecorder();
       case "recorder_stop": return stopRecorder();
       case "recorder_drain": return { ok: true, recording: _recActive, steps: _recSteps.slice() };
@@ -1541,5 +2008,5 @@ object WebsiteDevToolsEngine {
   installHooks();
   _origAddEvt(CH, onCommand);
 })(__DT_CH_ARG__);
-""".trimStart('\n').trimEnd('\n')
+""".trimIndent()
 }

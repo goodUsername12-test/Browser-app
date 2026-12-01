@@ -28,8 +28,8 @@ android {
         applicationId = "com.fable.browser"
         minSdk = 26
         targetSdk = 35
-        versionCode = 70
-        versionName = "1.77.0"
+        versionCode = 71
+        versionName = "1.78.0"
 
         externalNativeBuild {
             cmake {

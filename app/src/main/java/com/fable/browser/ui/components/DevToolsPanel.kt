@@ -32,6 +32,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Block
+import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Close
@@ -149,6 +150,7 @@ private fun panelIcon(tab: DevToolsPanelTab): ImageVector = when (tab) {
     DevToolsPanelTab.CONSOLE -> Icons.Outlined.Terminal
     DevToolsPanelTab.SOURCES -> Icons.Outlined.Description
     DevToolsPanelTab.NETWORK -> Icons.Outlined.Wifi
+    DevToolsPanelTab.DEBUGGER -> Icons.Outlined.BugReport
     DevToolsPanelTab.PERFORMANCE -> Icons.Outlined.Speed
     DevToolsPanelTab.MEMORY -> Icons.Outlined.Memory
     DevToolsPanelTab.APPLICATION -> Icons.Outlined.Storage
@@ -187,7 +189,7 @@ fun DevToolsHostOverlay(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .fillMaxHeight(state.dockHeightFraction.coerceIn(0.40f, 0.92f))
+                        .fillMaxHeight(state.dockHeightFraction.coerceIn(0.32f, 0.90f))
                         .border(1.dp, DtBorder, RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp))
                 ) {
                     DevToolsMainShell(state, manager, onOpenMemoryEngine, isLandscapeWide, false, false)
@@ -216,8 +218,8 @@ fun DevToolsHostOverlay(
             }
 
             DevToolsOpenMode.FLOATING_DOCK -> {
-                val winW = (maxWidth * 0.94f).coerceIn(280.dp, 460.dp)
-                val winH = (maxHeight * 0.60f).coerceIn(300.dp, 540.dp)
+                val winW = (maxWidth * 0.88f).coerceIn(260.dp, 430.dp)
+                val winH = (maxHeight * 0.48f).coerceIn(240.dp, 460.dp)
                 val winWPx = with(density) { winW.toPx() }
                 val winHPx = with(density) { winH.toPx() }
                 var offX by remember(floatingPosX, maxWPx) {
@@ -322,14 +324,14 @@ private fun DevToolsMainShell(
             Box(Modifier.fillMaxWidth().height(1.dp).background(DtBorder))
         }
 
-        // 1. Chrome DevTools Top Tab Strip (weight(1f) scroll + pinned never-clipped controls!)
+        // 1. Ultra-Compact Chrome DevTools Top Tab Strip (weight(1f) scroll + pinned never-clipped controls!)
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth().background(DtChrome).padding(horizontal = 4.dp, vertical = 3.dp)
+            modifier = Modifier.fillMaxWidth().background(DtChrome).padding(horizontal = 3.dp, vertical = 2.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(1.dp),
                 modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState())
             ) {
                 DevToolsPanelTab.entries.forEach { panel ->
@@ -337,30 +339,29 @@ private fun DevToolsMainShell(
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
+                            .clip(RoundedCornerShape(5.dp))
                             .background(if (sel) DtBlueSoft else Color.Transparent)
                             .clickable { manager.selectPanel(panel) }
-                            .padding(horizontal = 8.dp, vertical = 5.dp)
+                            .padding(horizontal = 6.dp, vertical = 3.dp)
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Icon(panelIcon(panel), panel.label, tint = if (sel) DtBlue else DtSub, modifier = Modifier.size(14.dp))
-                            Text(panel.shortLabel, color = if (sel) DtText else DtSub, fontSize = 11.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Icon(panelIcon(panel), panel.label, tint = if (sel) DtBlue else DtSub, modifier = Modifier.size(12.dp))
+                            Text(panel.shortLabel, color = if (sel) DtText else DtSub, fontSize = 10.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1)
                         }
-                        Spacer(Modifier.height(2.dp))
-                        Box(Modifier.width(if (sel) 28.dp else 0.dp).height(2.dp).clip(RoundedCornerShape(1.dp)).background(DtBlue))
+                        Box(Modifier.width(if (sel) 22.dp else 0.dp).height(1.5.dp).background(DtBlue))
                     }
                 }
             }
-            Box(Modifier.width(1.dp).height(20.dp).background(DtBorder))
-            IconButton(onClick = { showDockDrawer = !showDockDrawer }, modifier = Modifier.size(32.dp)) {
-                Icon(Icons.Outlined.Settings, "Dock & Settings", tint = if (showDockDrawer) DtBlue else DtSub, modifier = Modifier.size(17.dp))
+            Box(Modifier.width(1.dp).height(18.dp).background(DtBorder))
+            IconButton(onClick = { showDockDrawer = !showDockDrawer }, modifier = Modifier.size(28.dp)) {
+                Icon(Icons.Outlined.Settings, "Dock & Settings", tint = if (showDockDrawer) DtBlue else DtSub, modifier = Modifier.size(15.dp))
             }
-            IconButton(onClick = { manager.refreshCurrentPanel() }, modifier = Modifier.size(32.dp)) {
-                Icon(Icons.Outlined.Refresh, "Refresh", tint = DtSub, modifier = Modifier.size(17.dp))
+            IconButton(onClick = { manager.refreshCurrentPanel() }, modifier = Modifier.size(28.dp)) {
+                Icon(Icons.Outlined.Refresh, "Refresh", tint = DtSub, modifier = Modifier.size(15.dp))
             }
             if (!isFloating) {
-                IconButton(onClick = { manager.close() }, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Outlined.Close, "Close DevTools", tint = DtRed, modifier = Modifier.size(18.dp))
+                IconButton(onClick = { manager.close() }, modifier = Modifier.size(28.dp)) {
+                    Icon(Icons.Outlined.Close, "Close DevTools", tint = DtRed, modifier = Modifier.size(16.dp))
                 }
             }
         }
@@ -414,6 +415,7 @@ private fun DevToolsMainShell(
                 DevToolsPanelTab.CONSOLE -> ConsolePanel(state, manager)
                 DevToolsPanelTab.SOURCES -> SourcesPanel(state, manager, isWide)
                 DevToolsPanelTab.NETWORK -> NetworkPanel(state, manager)
+                DevToolsPanelTab.DEBUGGER -> DebuggerPanel(state, manager)
                 DevToolsPanelTab.PERFORMANCE -> PerformancePanel(state, manager)
                 DevToolsPanelTab.MEMORY -> MemoryPanel(state, manager, onOpenMemoryEngine)
                 DevToolsPanelTab.APPLICATION -> ApplicationPanel(state, manager, isWide)
@@ -426,28 +428,44 @@ private fun DevToolsMainShell(
             }
         }
 
-        // 4. Bottom Chrome DevTools Navigation Bar
-        Box(Modifier.fillMaxWidth().height(1.dp).background(DtBorder))
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            modifier = Modifier.fillMaxWidth().background(DtChrome).horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 4.dp)
-        ) {
-            DevToolsPanelTab.entries.forEach { panel ->
-                val sel = state.activeTab == panel
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(if (sel) DtBlueSoft else Color.Transparent)
-                        .clickable { manager.selectPanel(panel) }
-                        .padding(horizontal = 9.dp, vertical = if (isFloating) 3.dp else 4.dp)
-                ) {
-                    Icon(panelIcon(panel), panel.label, tint = if (sel) DtBlue else DtSub, modifier = Modifier.size(16.dp))
-                    if (!isFloating) {
-                        Text(panel.shortLabel, color = if (sel) DtText else DtSub, fontSize = 9.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1)
-                    }
+        // 4. Ultra-Slim 24dp Quick Footer (frees ~40dp vertical space on mobile screens!)
+        if (!isFloating) {
+            Box(Modifier.fillMaxWidth().height(1.dp).background(DtBorder))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth().background(DtChrome).padding(horizontal = 6.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    if (state.engineLabel.contains("Blink")) "Blink" else "Gecko",
+                    color = if (state.engineLabel.contains("Blink")) DtBlue else DtPurple,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    state.statusLine,
+                    color = if (state.busy) DtAmber else DtSub,
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (state.openMode == DevToolsOpenMode.BOTTOM_SPLIT) {
+                    Text(
+                        "↕",
+                        color = DtBlue,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.clickable { manager.cycleDockHeight() }.padding(horizontal = 4.dp)
+                    )
                 }
+                Text(
+                    state.openMode.shortLabel,
+                    color = DtSub,
+                    fontSize = 9.sp,
+                    modifier = Modifier.clickable { showDockDrawer = !showDockDrawer }.padding(horizontal = 3.dp)
+                )
             }
         }
     }
@@ -875,16 +893,27 @@ private fun ConsolePanel(state: DevToolsUiState, manager: DevToolsManager) {
             }
         }
 
+        if (state.consoleCompletions.isNotEmpty()) {
+            Box(Modifier.fillMaxWidth().height(1.dp).background(DtBorder))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.fillMaxWidth().background(DtChrome).horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 2.dp)
+            ) {
+                state.consoleCompletions.take(8).forEach { comp ->
+                    DtPill(comp, DtTeal, false) { input = comp; manager.requestConsoleCompletions("") }
+                }
+            }
+        }
         Box(Modifier.fillMaxWidth().height(1.dp).background(DtBorder))
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-            modifier = Modifier.fillMaxWidth().background(DtSurfaceAlt).padding(horizontal = 8.dp, vertical = 5.dp)
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.fillMaxWidth().background(DtSurfaceAlt).padding(horizontal = 6.dp, vertical = 3.dp)
         ) {
-            Text(">", color = DtBlue, fontSize = 14.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+            Text(">", color = DtBlue, fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
             BasicTextField(
                 value = input,
-                onValueChange = { input = it },
+                onValueChange = { input = it; manager.requestConsoleCompletions(it) },
                 textStyle = TextStyle(color = DtText, fontFamily = FontFamily.Monospace, fontSize = 12.sp),
                 cursorBrush = SolidColor(DtBlue),
                 maxLines = 4,
@@ -975,8 +1004,11 @@ private fun SourcesPanel(state: DevToolsUiState, manager: DevToolsManager, isWid
             DtPill("Page", DtBlue, showTree) { showTree = !showTree }
             Text(state.selectedSource?.shortName ?: "Select file", color = DtText, fontSize = 11.sp, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
             state.selectedSource?.let { s ->
-                IconButton(onClick = { clipboard.setText(AnnotatedString(s.preview.ifBlank { s.url })) }, modifier = Modifier.size(26.dp)) {
-                    Icon(Icons.Outlined.ContentCopy, "Copy", tint = DtSub, modifier = Modifier.size(15.dp))
+                if (s.preview.isBlank() && s.url.startsWith("http", true)) {
+                    DtPill("Fetch", DtGreen, true) { manager.fetchExternalSource(s.url) }
+                }
+                IconButton(onClick = { clipboard.setText(AnnotatedString(s.preview.ifBlank { s.url })) }, modifier = Modifier.size(24.dp)) {
+                    Icon(Icons.Outlined.ContentCopy, "Copy", tint = DtSub, modifier = Modifier.size(14.dp))
                 }
             }
         }
@@ -1098,7 +1130,7 @@ private fun NetworkPanel(state: DevToolsUiState, manager: DevToolsManager) {
             }
             DtCompactInput(value = filterText, onValueChange = { filterText = it }, placeholder = "Filter", modifier = Modifier.weight(1f))
             DtPill(state.networkFilter.uppercase(), DtBlue, true) {
-                val order = listOf("all", "fetch", "xhr", "script", "img", "blocked")
+                val order = listOf("all", "fetch", "xhr", "ws", "script", "img", "blocked")
                 manager.setNetworkFilter(order[(order.indexOf(state.networkFilter) + 1) % order.size])
             }
         }
@@ -1121,7 +1153,20 @@ private fun NetworkPanel(state: DevToolsUiState, manager: DevToolsManager) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(DtBorder))
 
         LazyColumn(Modifier.weight(1f).fillMaxWidth().background(DtCanvas)) {
-            items(filtered) { item ->
+            if (state.networkFilter == "ws") {
+                if (state.wsFrames.isEmpty()) {
+                    item { Text("No WebSocket frames captured while DevTools is open.", color = DtSub, fontSize = 10.sp, modifier = Modifier.padding(10.dp)) }
+                } else {
+                    items(state.wsFrames) { wf ->
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 3.dp)) {
+                            Text(if (wf.dir == "out") "↑OUT" else "↓IN ", color = if (wf.dir == "out") DtAmber else DtGreen, fontSize = 9.5.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, modifier = Modifier.width(36.dp))
+                            Text(wf.preview, color = DtText, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                            Text("${wf.size}B", color = DtSub, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+                        }
+                        Box(Modifier.fillMaxWidth().height(0.5.dp).background(DtBorder.copy(alpha = 0.5f)))
+                    }
+                }
+            } else items(filtered) { item ->
                 val stCol = when {
                     item.blocked -> DtRed
                     item.status in 200..299 -> DtGreen
@@ -1341,7 +1386,7 @@ private fun MemoryPanel(state: DevToolsUiState, manager: DevToolsManager, onOpen
 
             state.heapDiff?.let { diff ->
                 DtCard("Leak Diff (${diff.baseId} → ${diff.targetId})") {
-                    Text("ΔObjects: ${if (diff.deltaObjects >= 0) "+" else ""}${diff.deltaObjects} · ΔBytes: ${diff.deltaBytes / 1024} KB · ΔDetached DOM: ${diff.deltaDetachedDom}", color = if (diff.deltaObjects > 0 || diff.deltaDetachedDom > 0) DtAmber else DtGreen, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                    Text("ΔObjects: ${if (diff.deltaObjects >= 0) "+" else ""}${diff.deltaObjects} · ΔBytes: ${diff.deltaBytes / 1024} KB · ΔDetached: ${diff.deltaDetachedDom} · LeakScore: ${diff.leakScore}/100", color = if (diff.leakScore >= 40) DtRed else if (diff.deltaObjects > 0 || diff.deltaDetachedDom > 0) DtAmber else DtGreen, fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
                     diff.deltas.take(6).forEach { r ->
                         Text("${r.name}: ${if (r.deltaCount >= 0) "+" else ""}${r.deltaCount} objs (${r.deltaBytes}B)", color = if (r.deltaBytes > 0) DtRed else DtGreen, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
                     }
@@ -1351,6 +1396,10 @@ private fun MemoryPanel(state: DevToolsUiState, manager: DevToolsManager, onOpen
             latest?.let { snap ->
                 DtCard("${snap.label} · ${snap.totalObjects} objs · ${snap.detachedDom} detached DOM") {
                     Text("DOM: ${snap.domNodes} · ArrayBuf: ${snap.abBytes / 1024} KB · WASM: ${snap.wasmBytes / 1024} KB", color = DtSub, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                    if (snap.retainers.isNotEmpty()) {
+                        Text("Detached Retainers:", color = DtAmber, fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
+                        snap.retainers.take(5).forEach { r -> Text("↳ $r", color = DtRed, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace) }
+                    }
                     snap.topCtors.take(10).forEach { c ->
                         Row(Modifier.fillMaxWidth()) {
                             Text(c.name, color = DtText, fontSize = 10.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.weight(1f))
@@ -1695,9 +1744,9 @@ private fun DtCard(title: String, content: @Composable () -> Unit) {
 private fun DtPill(text: String, color: Color, selected: Boolean, onClick: () -> Unit) {
     Box(
         contentAlignment = Alignment.Center,
-        modifier = Modifier.clip(RoundedCornerShape(6.dp)).background(if (selected) color.copy(alpha = 0.22f) else DtSurface).border(1.dp, if (selected) color else DtBorder, RoundedCornerShape(6.dp)).clickable(onClick = onClick).padding(horizontal = 8.dp, vertical = 4.dp)
+        modifier = Modifier.clip(RoundedCornerShape(6.dp)).background(if (selected) color.copy(alpha = 0.22f) else DtSurface).border(1.dp, if (selected) color else DtBorder, RoundedCornerShape(6.dp)).clickable(onClick = onClick).padding(horizontal = 6.dp, vertical = 2.5.dp)
     ) {
-        Text(text = text, color = if (selected) color else DtSub, fontSize = 10.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1)
+        Text(text = text, color = if (selected) color else DtSub, fontSize = 9.5.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1)
     }
 }
 
@@ -1705,7 +1754,7 @@ private fun DtPill(text: String, color: Color, selected: Boolean, onClick: () ->
 private fun DtCompactInput(value: String, onValueChange: (String) -> Unit, placeholder: String, modifier: Modifier = Modifier) {
     Box(
         contentAlignment = Alignment.CenterStart,
-        modifier = modifier.height(28.dp).clip(RoundedCornerShape(6.dp)).background(DtSurface).border(1.dp, DtBorder, RoundedCornerShape(6.dp)).padding(horizontal = 8.dp)
+        modifier = modifier.height(24.dp).clip(RoundedCornerShape(5.dp)).background(DtSurface).border(1.dp, DtBorder, RoundedCornerShape(6.dp)).padding(horizontal = 8.dp)
     ) {
         BasicTextField(
             value = value, onValueChange = onValueChange, singleLine = true,
@@ -1724,4 +1773,151 @@ private fun formatCompactBytes(bytes: Long): String = when {
     bytes < 1024L -> "$bytes B"
     bytes < 1024L * 1024L -> String.format("%.1f kB", bytes / 1024.0)
     else -> String.format("%.1f MB", bytes / (1024.0 * 1024.0))
+}
+
+
+// =========================================================================
+// LEVEL 3 + LEVEL 4 DEBUGGER & NATIVE ENGINE DIAGNOSTICS PANEL
+// =========================================================================
+@Composable
+private fun DebuggerPanel(state: DevToolsUiState, manager: DevToolsManager) {
+    var subTab by rememberSaveable { mutableStateOf("Breakpoints") }
+    var bpKind by rememberSaveable { mutableStateOf("fn") }
+    var bpTarget by rememberSaveable { mutableStateOf("") }
+    var bpCond by rememberSaveable { mutableStateOf("") }
+    var watchInput by rememberSaveable { mutableStateOf("") }
+
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+            modifier = Modifier.fillMaxWidth().background(DtChrome).horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 3.dp)
+        ) {
+            listOf("Breakpoints", "Watches", "Native RDP", "Engine (L4)").forEach { t ->
+                val sel = subTab == t
+                DtPill(t, DtBlue, sel) {
+                    subTab = t
+                    if (t == "Engine (L4)") manager.refreshNativeDiagnostics()
+                    else manager.refreshDebugger()
+                }
+            }
+        }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(DtBorder))
+
+        Column(
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(8.dp)
+        ) {
+            when (subTab) {
+                "Breakpoints" -> {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                        listOf("fn" to "Function", "xhr" to "XHR/Fetch", "dom" to "DOM", "event" to "Event").forEach { (k, lbl) ->
+                            DtPill(lbl, DtPurple, bpKind == k) { bpKind = k }
+                        }
+                        if (state.breakpoints.isNotEmpty()) DtPill("Clear All", DtRed, false) { manager.clearAllBreakpoints() }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        DtCompactInput(
+                            value = bpTarget,
+                            onValueChange = { bpTarget = it },
+                            placeholder = when (bpKind) { "fn" -> "window.obj.fn"; "xhr" -> "/api/path"; "dom" -> "#app"; else -> "click" },
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (bpKind == "fn") {
+                            DtCompactInput(value = bpCond, onValueChange = { bpCond = it }, placeholder = "cond (args[0]>0)", modifier = Modifier.weight(0.75f))
+                        }
+                        DtPill("Add", DtGreen, true) {
+                            manager.addBreakpoint(bpKind, bpTarget, bpCond)
+                            bpTarget = ""; bpCond = ""
+                        }
+                    }
+                    DtCard("Active Breakpoints (${state.breakpoints.size})") {
+                        if (state.breakpoints.isEmpty()) Text("Add a function, XHR/Fetch, DOM mutation, or event breakpoint above.", color = DtSub, fontSize = 10.sp)
+                        state.breakpoints.forEach { bp ->
+                            Text("[${bp.kind.uppercase()}] ${bp.target}${if (bp.cond.isNotBlank()) " if (${bp.cond})" else ""}", color = DtText, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                        }
+                    }
+                    DtCard("Breakpoint Hits & Call Stacks (${state.bpHits.size})") {
+                        if (state.bpHits.isEmpty()) Text("No breakpoint hits recorded yet.", color = DtSub, fontSize = 10.sp)
+                        state.bpHits.take(15).forEach { hit ->
+                            Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+                                Text("[${hit.kind.uppercase()}] ${hit.target} · ${hit.detail}", color = DtAmber, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                                if (hit.stack.isNotBlank()) Text(hit.stack, color = DtSub, fontSize = 9.sp, fontFamily = FontFamily.Monospace, maxLines = 2)
+                            }
+                        }
+                    }
+                }
+
+                "Watches" -> {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        DtCompactInput(value = watchInput, onValueChange = { watchInput = it }, placeholder = "JS watch expression...", modifier = Modifier.weight(1f))
+                        DtPill("Watch", DtBlue, true) { manager.addWatch(watchInput); watchInput = "" }
+                        DtPill("Eval", DtGreen, false) { manager.refreshDebugger() }
+                    }
+                    DtCard("Watch Expressions (${state.watchResults.size})") {
+                        state.watchResults.forEach { w ->
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+                                Text("${w.expr} = ", color = DtAttrName, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                                Text(w.value, color = if (w.ok) DtText else DtRed, fontSize = 10.sp, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                IconButton(onClick = { manager.removeWatch(w.expr) }, modifier = Modifier.size(20.dp)) {
+                                    Icon(Icons.Outlined.Close, "Remove", tint = DtSub, modifier = Modifier.size(12.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                "Native RDP" -> {
+                    val rdp = state.rdpStatus
+                    DtCard("Native Engine Debugger (GeckoView Mozilla RDP)") {
+                        Text(rdp.note, color = if (rdp.connected) DtGreen else DtAmber, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                            DtPill(if (rdp.connected) "Reconnect RDP" else "Connect Gecko RDP", DtBlue, true) { manager.connectNativeRdp() }
+                            if (rdp.connected) {
+                                DtPill("Pause", DtAmber, rdp.paused) { manager.rdpPause() }
+                                DtPill("Resume", DtGreen, !rdp.paused) { manager.rdpResume(null) }
+                                DtPill("Step Over", DtPurple, false) { manager.rdpResume("next") }
+                                DtPill("Step In", DtPurple, false) { manager.rdpResume("step") }
+                                DtPill("Step Out", DtPurple, false) { manager.rdpResume("finish") }
+                            }
+                        }
+                        if (rdp.frames.isNotEmpty()) {
+                            Text("Call Stack (${rdp.frames.size}):", color = DtBlue, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            rdp.frames.take(10).forEachIndexed { i, f -> Text("#$i $f", color = DtText, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace) }
+                        }
+                        if (rdp.sources.isNotEmpty()) {
+                            Text("SpiderMonkey Sources (${rdp.sources.size}):", color = DtSub, fontSize = 10.sp)
+                            rdp.sources.take(8).forEach { src -> Text("• $src", color = DtSub, fontSize = 9.sp, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                        }
+                    }
+                }
+
+                else -> {
+                    val d = state.engineDiag
+                    DtCard("Level 4 Native C++20 Process & Renderer Diagnostics") {
+                        Text("PSS: ${d.pssKb / 1024} MB · Private Dirty: ${d.privateDirtyKb / 1024} MB · Shared: ${d.sharedCleanKb / 1024} MB · SwapPss: ${d.swapPssKb / 1024} MB", color = DtGreen, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                        Text("VmRSS: ${d.vmRssKb / 1024} MB · Anon: ${d.anonKb / 1024} MB · Threads: ${d.threads} · FDs: ${d.fdCount}", color = DtText, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                        Text("CPU Ticks (user/sys): ${d.utimeTicks}/${d.stimeTicks} · Page Faults (min/maj): ${d.minflt}/${d.majflt}", color = DtSub, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                    }
+                    DtCard("C++20 Flame Profile Hotspots (${state.flameNodes.size})") {
+                        if (state.flameNodes.isEmpty()) Text("Open Performance panel or reload page to populate flame hotspots.", color = DtSub, fontSize = 10.sp)
+                        state.flameNodes.take(8).forEach { fn ->
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = 1.5.dp)) {
+                                Text("${fn.pct}%", color = if (fn.pct >= 30) DtRed else DtAmber, fontSize = 9.5.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, modifier = Modifier.width(34.dp))
+                                Text(fn.name, color = DtText, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                Text("${fn.selfMs}ms (${fn.hits}x)", color = DtBlue, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace)
+                            }
+                        }
+                    }
+                    DtCard("Live Native Thread Groups (/proc/self/task)") {
+                        d.threadGroups.take(12).forEach { (name, count) ->
+                            Row(Modifier.fillMaxWidth()) {
+                                Text(name, color = DtText, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.weight(1f))
+                                Text("×$count", color = DtBlue, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

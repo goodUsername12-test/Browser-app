@@ -466,6 +466,10 @@ class EngineManager @Inject constructor(
         proxyConfig.attach(ext)
     }
 
+    fun setRemoteDebuggingEnabled(enabled: Boolean) {
+        runCatching { _runtime?.settings?.setRemoteDebuggingEnabled(enabled) }
+    }
+
     fun setTabActive(session: GeckoSession, active: Boolean) {
         runCatching { _runtime?.webExtensionController?.setTabActive(session, active) }
     }

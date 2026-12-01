@@ -248,6 +248,17 @@ object WebsiteDevToolsEngine {
   var _observeMutations = 0;
   var _activeHooks = [];
   var _asyncSeq = 1;
+  var _wsBuf = [];
+  var _origWebSocket = null;
+  var _sourceCache = new _NMap();
+  var _sourceMapFiles = [];
+  var _watches = [];
+  var _fnBps = new _NMap();
+  var _xhrBps = [];
+  var _domBpObs = [];
+  var _eventBps = [];
+  var _bpHits = [];
+  var _clsNodes = [];
 
   var _origConsole = {};
   var _origFetch = null;
@@ -393,6 +404,12 @@ object WebsiteDevToolsEngine {
             pushNet({ ts: t0, startMs: _NMath.round(startPerf), kind: "fetch", method: method, url: url, name: shortUrlName(url), status: 0, blocked: true, durationMs: 0, size: 0, mime: "blocked", preview: "Blocked by Fable DevTools" });
             return Promise.reject(new TypeError("Blocked by DevTools rule: " + url));
           }
+          for (var xbi = 0; xbi < _xhrBps.length; xbi++) {
+            if (_xhrBps[xbi] && url.toLowerCase().indexOf(_xhrBps[xbi]) !== -1) {
+              pushBpHit("xhr", method + " " + shortUrlName(url), url.slice(0, 120), (new Error()).stack || "");
+              break;
+            }
+          }
           var p = _origFetch.apply(this, arguments);
           p.then(function(res) {
             var dt = _NDate.now() - t0;
@@ -455,6 +472,45 @@ object WebsiteDevToolsEngine {
       } catch (_) {}
     }
 
+    if (typeof W.WebSocket === "function") {
+      _origWebSocket = W.WebSocket;
+      try {
+        var WrappedWS = function(url, protocols) {
+          var ws = protocols !== undefined ? new _origWebSocket(url, protocols) : new _origWebSocket(url);
+          var wsUrl = String(url || "");
+          var origSend = ws.send ? ws.send.bind(ws) : null;
+          if (origSend) {
+            ws.send = function(data) {
+              try {
+                if (_wsBuf.length >= 120) _wsBuf.shift();
+                var str = typeof data === "string" ? data : (data && data.byteLength ? ("[Binary " + data.byteLength + "B]") : safeStr(data, 160));
+                _wsBuf.push({ ts: _NDate.now(), url: wsUrl, dir: "out", size: str.length, preview: str.slice(0, 180) });
+              } catch (_) {}
+              return origSend(data);
+            };
+          }
+          try {
+            ws.addEventListener("message", function(ev) {
+              try {
+                if (_wsBuf.length >= 120) _wsBuf.shift();
+                var d = ev && ev.data;
+                var str = typeof d === "string" ? d : (d && d.byteLength ? ("[Binary " + d.byteLength + "B]") : safeStr(d, 160));
+                _wsBuf.push({ ts: _NDate.now(), url: wsUrl, dir: "in", size: str.length, preview: str.slice(0, 180) });
+              } catch (_) {}
+            });
+          } catch (_) {}
+          return ws;
+        };
+        WrappedWS.prototype = _origWebSocket.prototype;
+        WrappedWS.CONNECTING = _origWebSocket.CONNECTING;
+        WrappedWS.OPEN = _origWebSocket.OPEN;
+        WrappedWS.CLOSING = _origWebSocket.CLOSING;
+        WrappedWS.CLOSED = _origWebSocket.CLOSED;
+        W.WebSocket = WrappedWS;
+        _activeHooks.push("websocket");
+      } catch (_) {}
+    }
+
     if (typeof PerformanceObserver === "function") {
       try {
         var ltObs = new PerformanceObserver(function(list) {
@@ -471,7 +527,17 @@ object WebsiteDevToolsEngine {
         var lsObs = new PerformanceObserver(function(list) {
           var entries = list.getEntries();
           for (var i = 0; i < entries.length; i++) {
-            if (!entries[i].hadRecentInput) _clsTotal += entries[i].value || 0;
+            if (!entries[i].hadRecentInput) {
+              _clsTotal += entries[i].value || 0;
+              try {
+                if (entries[i].sources && entries[i].sources.length) {
+                  for (var si = 0; si < entries[i].sources.length && _clsNodes.length < 16; si++) {
+                    var sn = entries[i].sources[si].node;
+                    if (sn && sn.nodeType === 1) _clsNodes.push(getCssPath(sn));
+                  }
+                }
+              } catch (_) {}
+            }
           }
         });
         lsObs.observe({ type: "layout-shift", buffered: true });
@@ -1138,9 +1204,6 @@ object WebsiteDevToolsEngine {
         if (sv !== undefined && sv !== "") styles.push({ k: sk, v: String(sv).slice(0, 80) });
       }
       box.mt = parseFloat(cs.marginTop) || 0; box.mr = parseFloat(cs.marginRight) || 0; box.mb = parseFloat(cs.marginBottom) || 0; box.ml = parseFloat(cs.marginLeft) || 0;
-""".trimIndent()
-
-    private val JS_PART_2 = """
       box.bt = parseFloat(cs.borderTopWidth) || 0; box.br = parseFloat(cs.borderRightWidth) || 0; box.bb = parseFloat(cs.borderBottomWidth) || 0; box.bl = parseFloat(cs.borderLeftWidth) || 0;
       box.pt = parseFloat(cs.paddingTop) || 0; box.pr = parseFloat(cs.paddingRight) || 0; box.pb = parseFloat(cs.paddingBottom) || 0; box.pl = parseFloat(cs.paddingLeft) || 0;
     }
@@ -1242,6 +1305,9 @@ object WebsiteDevToolsEngine {
       _pickerMoveHandler = function(ev) {
         var t = ev.target;
         if (!t || t === _pickerOverlay || !t.getBoundingClientRect) return;
+""".trimIndent()
+
+    private val JS_PART_2 = """
         var r = t.getBoundingClientRect();
         ov.style.left = r.left + "px"; ov.style.top = r.top + "px";
         ov.style.width = r.width + "px"; ov.style.height = r.height + "px";
@@ -1353,6 +1419,19 @@ object WebsiteDevToolsEngine {
         items.push({ id: "css#" + j, kind: href ? "stylesheet" : "inline-css", url: href || cNm, folder: cFolder, name: cNm, size: css.length, preview: css.slice(0, 6000) });
       }
     } catch (_) {}
+    for (var si = 0; si < items.length; si++) {
+      if (!items[si].preview && _sourceCache.has(items[si].url)) {
+        var cachedTxt = _sourceCache.get(items[si].url);
+        items[si].preview = cachedTxt.slice(0, 8000);
+        items[si].size = cachedTxt.length;
+      }
+      if (items[si].preview && items[si].preview.indexOf("sourceMappingURL=data:") !== -1) {
+        tryDecodeInlineSourceMap(items[si].preview, items[si].url);
+      }
+    }
+    for (var smi = 0; smi < _sourceMapFiles.length && items.length < 210; smi++) {
+      items.push(_sourceMapFiles[smi]);
+    }
     return { ok: true, count: items.length, items: items };
   }
 
@@ -1422,7 +1501,8 @@ object WebsiteDevToolsEngine {
   function handleHeapSnapshot() {
     var ctorCounts = new _NMap();
     var visited = new _NWSet();
-    var q = [{ obj: W, depth: 0 }];
+    var q = [{ obj: W, depth: 0, path: "window" }];
+    var retainers = [];
     var qHead = 0;
     var nodesWalked = 0;
     var detachedDom = 0;
@@ -1450,7 +1530,7 @@ object WebsiteDevToolsEngine {
       try {
         if (typeof Node !== "undefined" && o instanceof Node) {
           estBytes = 128;
-          if (o.isConnected === false) detachedDom++;
+          if (o.isConnected === false) { detachedDom++; if (retainers.length < 14) retainers.push((cur.path || "window") + " -> " + cname + " (detached)"); }
         } else if (o instanceof ArrayBuffer || (typeof SharedArrayBuffer !== "undefined" && o instanceof SharedArrayBuffer)) {
           estBytes = o.byteLength || 0;
           if (!seenBuffers.has(o)) { seenBuffers.add(o); abBytes += estBytes; }
@@ -1473,14 +1553,14 @@ object WebsiteDevToolsEngine {
           for (var ai = 0; ai < al; ai++) {
             try {
               var av = o[ai];
-              if (av && typeof av === "object" && !visited.has(av)) q.push({ obj: av, depth: cur.depth + 1 });
+              if (av && typeof av === "object" && !visited.has(av)) q.push({ obj: av, depth: cur.depth + 1, path: (cur.path || "window") + "[" + ai + "]" });
             } catch (_) {}
           }
         } else if (o instanceof _NMap) {
           var mc = 0;
           try {
             o.forEach(function(mv) {
-              if (mc++ < 64 && mv && typeof mv === "object" && !visited.has(mv)) q.push({ obj: mv, depth: cur.depth + 1 });
+              if (mc++ < 64 && mv && typeof mv === "object" && !visited.has(mv)) q.push({ obj: mv, depth: cur.depth + 1, path: (cur.path || "window") + ".MapVal" });
             });
           } catch (_) {}
         } else {
@@ -1491,7 +1571,7 @@ object WebsiteDevToolsEngine {
             if (cur.depth === 0 && /^(document|location|navigator|history|screen|frames|top|parent|self|window|globalThis|performance|console|caches|indexedDB|crypto|localStorage|sessionStorage)${'$'}/.test(k)) continue;
             try {
               var v = o[k];
-              if (v && typeof v === "object" && !visited.has(v)) q.push({ obj: v, depth: cur.depth + 1 });
+              if (v && typeof v === "object" && !visited.has(v)) q.push({ obj: v, depth: cur.depth + 1, path: (cur.path || "window") + "." + k });
             } catch (_) {}
           }
         }
@@ -1521,6 +1601,7 @@ object WebsiteDevToolsEngine {
       jsHeapUsed: jsUsed,
       jsHeapTotal: jsTotal,
       jsHeapLimit: jsLimit,
+      retainers: retainers,
       ctors: ctors
     };
   }
@@ -1594,6 +1675,10 @@ object WebsiteDevToolsEngine {
       p95FrameMs: p95Frame,
       frameSamples: _perfFrames.length,
       frameHistory: _perfFrames.slice(-72).map(function(x) { return _NMath.round(x * 10) / 10; }),
+      jankFrames: _perfFrames.filter(function(f) { return f > 16.7; }).length,
+      severeJankFrames: _perfFrames.filter(function(f) { return f > 50.0; }).length,
+      clsNodes: _clsNodes.slice(0, 8),
+      profileSamples: bottomUp.slice(0, 16).map(function(b) { return { n: b.name, k: b.kind, ms: b.totalMs }; }),
       bottomUp: bottomUp.slice(0, 14),
       events: events.slice(0, 24)
     };
@@ -1920,6 +2005,250 @@ object WebsiteDevToolsEngine {
     return { ok: failed === 0, ran: ran, failed: failed };
   }
 
+
+  function pushBpHit(kind, target, detail, stackStr) {
+    if (_bpHits.length >= 60) _bpHits.shift();
+    _bpHits.push({
+      ts: _NDate.now(),
+      kind: kind,
+      target: String(target || "").slice(0, 80),
+      detail: String(detail || "").slice(0, 180),
+      stack: String(stackStr || "").split("\n").slice(1, 5).join(" | ").slice(0, 240)
+    });
+  }
+
+  function handleContextsList() {
+    var list = [{ idx: 0, label: "top (" + ((W.location && W.location.host) || "page") + ")", sameOrigin: true }];
+    try {
+      var ifs = D.querySelectorAll ? D.querySelectorAll("iframe") : [];
+      for (var i = 0; i < ifs.length && list.length < 16; i++) {
+        var same = false;
+        var lbl = "iframe#" + i;
+        try {
+          if (ifs[i].contentWindow && ifs[i].contentDocument) {
+            same = true;
+            lbl = "iframe#" + i + " (" + shortUrlName(ifs[i].src || ifs[i].contentWindow.location.href || "about:blank") + ")";
+          }
+        } catch (_) {}
+        if (same) list.push({ idx: i + 1, label: lbl, sameOrigin: true });
+      }
+    } catch (_) {}
+    return { ok: true, contexts: list };
+  }
+
+  function handleConsoleComplete(cmd) {
+    var expr = String(cmd.prefix || "").trim();
+    var out = [];
+    try {
+      var lastDot = expr.lastIndexOf(".");
+      var baseObj = W;
+      var needle = expr;
+      if (lastDot >= 0) {
+        var basePath = expr.slice(0, lastDot);
+        needle = expr.slice(lastDot + 1);
+        var parts = basePath.split(".").filter(Boolean);
+        for (var i = 0; i < parts.length; i++) {
+          if (parts[i] === "${'$'}0") baseObj = _selectedNode;
+          else if (parts[i] === "window" || parts[i] === "globalThis") baseObj = W;
+          else if (parts[i] === "document") baseObj = D;
+          else baseObj = baseObj ? baseObj[parts[i]] : null;
+        }
+      }
+      if (baseObj && (typeof baseObj === "object" || typeof baseObj === "function")) {
+        var seen = new _NSet();
+        var cur = baseObj;
+        var depth = 0;
+        var nl = needle.toLowerCase();
+        while (cur && depth++ < 3 && out.length < 16) {
+          var names = [];
+          try { names = _origOwnNames(cur); } catch (_) {}
+          for (var j = 0; j < names.length && out.length < 16; j++) {
+            var nm = names[j];
+            if (seen.has(nm) || nm.indexOf("__") === 0) continue;
+            if (!nl || nm.toLowerCase().indexOf(nl) === 0) {
+              seen.add(nm);
+              out.push(lastDot >= 0 ? (expr.slice(0, lastDot + 1) + nm) : nm);
+            }
+          }
+          try { cur = _NObj.getPrototypeOf(cur); } catch (_) { cur = null; }
+        }
+      }
+    } catch (_) {}
+    return { ok: true, completions: out };
+  }
+
+  function tryDecodeInlineSourceMap(codeText, parentUrl) {
+    try {
+      var m = String(codeText || "").match(/\/\/[#@]\s*sourceMappingURL=data:application\/json[^,]*;base64,([A-Za-z0-9+/=]+)/);
+      if (!m || !m[1] || typeof atob !== "function") return;
+      var parsed = _NJSON.parse(atob(m[1]));
+      if (parsed && _NArr.isArray(parsed.sources) && _NArr.isArray(parsed.sourcesContent)) {
+        for (var i = 0; i < parsed.sources.length && _sourceMapFiles.length < 24; i++) {
+          var sName = String(parsed.sources[i] || ("src_" + i));
+          var sBody = String(parsed.sourcesContent[i] || "");
+          if (sBody) {
+            _sourceMapFiles.push({
+              id: "map#" + _sourceMapFiles.length,
+              kind: "sourcemap",
+              url: parentUrl + " -> " + sName,
+              folder: "sourcemap",
+              name: shortUrlName(sName),
+              size: sBody.length,
+              preview: sBody.slice(0, 8000)
+            });
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  function handleSourcesFetch(cmd) {
+    var url = String(cmd.url || "").trim();
+    if (!url || !/^https?:/i.test(url)) return { ok: false, error: "invalid_url" };
+    if (_sourceCache.has(url)) {
+      var cached = _sourceCache.get(url);
+      return { ok: true, url: url, fetched: true, size: cached.length, preview: cached.slice(0, 12000) };
+    }
+    try {
+      var fn = _origFetch || W.fetch;
+      if (typeof fn === "function") {
+        fn.call(W, url, { cache: "force-cache", credentials: "same-origin" })
+          .then(function(r) { return r.ok ? r.text() : ""; })
+          .then(function(txt) {
+            if (txt) {
+              _sourceCache.set(url, txt.slice(0, 64000));
+              tryDecodeInlineSourceMap(txt, url);
+            }
+          })
+          .catch(function() {});
+      }
+    } catch (_) {}
+    return { ok: true, url: url, fetched: false, pending: true };
+  }
+
+  function handleSourcesSearch(cmd) {
+    var q = String(cmd.query || "").trim().toLowerCase();
+    if (!q) return { ok: true, matches: [] };
+    var matches = [];
+    var list = handleSourcesList().items || [];
+    for (var i = 0; i < list.length && matches.length < 30; i++) {
+      var item = list[i];
+      var text = _sourceCache.get(item.url) || item.preview || "";
+      if (!text) continue;
+      var lines = text.split("\n");
+      for (var li = 0; li < lines.length && matches.length < 30; li++) {
+        if (lines[li].toLowerCase().indexOf(q) !== -1) {
+          matches.push({ file: item.name || item.url, line: li + 1, snippet: lines[li].trim().slice(0, 110) });
+        }
+      }
+    }
+    return { ok: true, matches: matches };
+  }
+
+  function handleDebugWatchEval(cmd) {
+    if (_NArr.isArray(cmd.watches)) _watches = cmd.watches.slice(0, 20);
+    var out = [];
+    for (var i = 0; i < _watches.length; i++) {
+      var expr = String(_watches[i] || "").trim();
+      if (!expr) continue;
+      try {
+        var ev = evalWithFullJs(expr, true);
+        out.push({ expr: expr, value: ev.value, ok: true });
+      } catch (err) {
+        out.push({ expr: expr, value: safeStr(err, 120), ok: false });
+      }
+    }
+    return { ok: true, watches: out };
+  }
+
+  function handleDebugBpAdd(cmd) {
+    var kind = String(cmd.kind || "fn");
+    var target = String(cmd.target || "").trim();
+    var cond = String(cmd.condition || "").trim();
+    if (!target) return { ok: false, error: "empty_target" };
+    if (kind === "xhr") {
+      var pat = target.toLowerCase();
+      if (_xhrBps.indexOf(pat) === -1) _xhrBps.push(pat);
+      return { ok: true, kind: "xhr", target: pat };
+    }
+    if (kind === "dom") {
+      try {
+        var el = D.querySelector(target);
+        if (!el) return { ok: false, error: "dom_target_not_found" };
+        var obs = new MutationObserver(function(muts) {
+          for (var i = 0; i < muts.length; i++) {
+            pushBpHit("dom", target, muts[i].type + (muts[i].attributeName ? ("[" + muts[i].attributeName + "]") : ""), "");
+          }
+        });
+        obs.observe(el, { attributes: true, childList: true, subtree: true, characterData: true });
+        _domBpObs.push({ target: target, obs: obs });
+        return { ok: true, kind: "dom", target: target };
+      } catch (e) { return { ok: false, error: safeStr(e, 120) }; }
+    }
+    if (kind === "event") {
+      var evName = target.toLowerCase();
+      var handler = function(ev) {
+        var tPath = ev && ev.target && ev.target.nodeType === 1 ? getCssPath(ev.target) : evName;
+        pushBpHit("event", evName, tPath, "");
+      };
+      D.addEventListener(evName, handler, true);
+      _eventBps.push({ target: evName, fn: handler });
+      return { ok: true, kind: "event", target: evName };
+    }
+    // kind === "fn": wrap function path with optional condition + call stack + timing
+    if (_fnBps.has(target)) return { ok: true, kind: "fn", target: target, alreadySet: true };
+    var resolved = resolvePath(target);
+    if (!resolved || typeof resolved.parent[resolved.key] !== "function") {
+      return { ok: false, error: "function_not_found:" + target };
+    }
+    var origFn = resolved.parent[resolved.key];
+    var condFn = null;
+    if (cond) {
+      try { condFn = new _NFunc("args", "return !!(" + cond + ");"); } catch (_) {}
+    }
+    var wrapped = function() {
+      var argsArr = _NArr.prototype.slice.call(arguments);
+      var shouldLog = true;
+      if (condFn) { try { shouldLog = !!condFn(argsArr); } catch (_) { shouldLog = false; } }
+      var t0 = (typeof performance !== "undefined" && performance.now) ? performance.now() : _NDate.now();
+      var ret = origFn.apply(this, arguments);
+      var dt = _NMath.round((((typeof performance !== "undefined" && performance.now) ? performance.now() : _NDate.now()) - t0) * 10) / 10;
+      if (shouldLog) {
+        pushBpHit("fn", target, "args=" + safeStr(argsArr, 80) + " -> " + safeStr(ret, 60) + " (" + dt + "ms)", (new Error()).stack || "");
+      }
+      return ret;
+    };
+    try {
+      resolved.parent[resolved.key] = wrapped;
+      _fnBps.set(target, { parent: resolved.parent, key: resolved.key, orig: origFn, cond: cond });
+      return { ok: true, kind: "fn", target: target };
+    } catch (e) {
+      return { ok: false, error: safeStr(e, 120) };
+    }
+  }
+
+  function clearAllBreakpoints() {
+    _fnBps.forEach(function(rec) {
+      try { rec.parent[rec.key] = rec.orig; } catch (_) {}
+    });
+    _fnBps.clear();
+    _xhrBps = [];
+    for (var i = 0; i < _domBpObs.length; i++) { try { _domBpObs[i].obs.disconnect(); } catch (_) {} }
+    _domBpObs = [];
+    for (var j = 0; j < _eventBps.length; j++) { try { D.removeEventListener(_eventBps[j].target, _eventBps[j].fn, true); } catch (_) {} }
+    _eventBps = [];
+    return { ok: true };
+  }
+
+  function handleDebugState() {
+    var active = [];
+    _fnBps.forEach(function(rec, k) { active.push({ kind: "fn", target: k, cond: rec.cond || "" }); });
+    for (var i = 0; i < _xhrBps.length; i++) active.push({ kind: "xhr", target: _xhrBps[i], cond: "" });
+    for (var j = 0; j < _domBpObs.length; j++) active.push({ kind: "dom", target: _domBpObs[j].target, cond: "" });
+    for (var k = 0; k < _eventBps.length; k++) active.push({ kind: "event", target: _eventBps[k].target, cond: "" });
+    return { ok: true, breakpoints: active, hits: _bpHits.slice(-30) };
+  }
+
   function destroyAll() {
     if (_destroyed) return { ok: true, destroyed: true };
     _destroyed = true;
@@ -1938,6 +2267,12 @@ object WebsiteDevToolsEngine {
     if (typeof _origFetch === "function") { try { W.fetch = _origFetch; } catch (_) {} }
     if (_origXhrOpen) { try { W.XMLHttpRequest.prototype.open = _origXhrOpen; } catch (_) {} }
     if (_origXhrSend) { try { W.XMLHttpRequest.prototype.send = _origXhrSend; } catch (_) {} }
+    if (_origWebSocket) { try { W.WebSocket = _origWebSocket; } catch (_) {} }
+    clearAllBreakpoints();
+    _wsBuf = [];
+    _bpHits = [];
+    _sourceCache.clear();
+    _sourceMapFiles = [];
     _origRemEvt(CH, onCommand);
     _consoleBuf = [];
     _netBuf = [];
@@ -1987,6 +2322,15 @@ object WebsiteDevToolsEngine {
       case "recorder_stop": return stopRecorder();
       case "recorder_drain": return { ok: true, recording: _recActive, steps: _recSteps.slice() };
       case "recorder_replay": return replayRecorder(cmd.steps);
+      case "contexts_list": return handleContextsList();
+      case "console_complete": return handleConsoleComplete(cmd);
+      case "ws_drain": return { ok: true, count: _wsBuf.length, frames: _wsBuf.slice(-80) };
+      case "sources_fetch": return handleSourcesFetch(cmd);
+      case "sources_search": return handleSourcesSearch(cmd);
+      case "debug_watch_eval": return handleDebugWatchEval(cmd);
+      case "debug_bp_add": return handleDebugBpAdd(cmd);
+      case "debug_bp_clear": return clearAllBreakpoints();
+      case "debug_state": return handleDebugState();
       case "destroy": return destroyAll();
       default: return { ok: false, error: "unknown_op:" + op };
     }

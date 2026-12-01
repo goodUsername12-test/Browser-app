@@ -31,6 +31,7 @@ struct IndexedSnapshot {
     int64_t jsHeapUsed = 0;
     int64_t jsHeapTotal = 0;
     int64_t jsHeapLimit = 0;
+    std::vector<std::string> retainers;
     std::unordered_map<std::string, CtorEntry> ctors;
 };
 
@@ -87,7 +88,7 @@ static bool extract_string_at(const std::string& json, size_t start, size_t limi
     if (pos == std::string::npos || pos >= limit) return false;
     pos++;
     std::string res;
-    res.reserve(48);
+    res.reserve(64);
     while (pos < limit && json[pos] != '"') {
         if (json[pos] == '\\' && pos + 1 < limit) {
             pos++;
@@ -117,6 +118,30 @@ static bool extract_int64_at(const std::string& json, size_t start, size_t limit
     return true;
 }
 
+static void extract_string_array_field(const std::string& json, const char* key, std::vector<std::string>& out, size_t maxItems) {
+    std::string pat = std::string("\"") + key + "\"";
+    size_t pos = json.find(pat);
+    if (pos == std::string::npos) return;
+    size_t lb = json.find('[', pos + pat.size());
+    if (lb == std::string::npos) return;
+    size_t rb = json.find(']', lb + 1);
+    if (rb == std::string::npos) return;
+    size_t cur = lb + 1;
+    while (cur < rb && out.size() < maxItems) {
+        size_t q1 = json.find('"', cur);
+        if (q1 == std::string::npos || q1 >= rb) break;
+        q1++;
+        std::string item;
+        while (q1 < rb && json[q1] != '"') {
+            if (json[q1] == '\\' && q1 + 1 < rb) { q1++; item.push_back(json[q1]); }
+            else item.push_back(json[q1]);
+            q1++;
+        }
+        if (!item.empty()) out.push_back(item);
+        cur = q1 + 1;
+    }
+}
+
 static IndexedSnapshot parse_and_index(const std::string& id, const std::string& json) {
     IndexedSnapshot snap;
     snap.id = id;
@@ -128,8 +153,8 @@ static IndexedSnapshot parse_and_index(const std::string& id, const std::string&
     extract_int64_field(json, "jsHeapUsed", snap.jsHeapUsed);
     extract_int64_field(json, "jsHeapTotal", snap.jsHeapTotal);
     extract_int64_field(json, "jsHeapLimit", snap.jsHeapLimit);
+    extract_string_array_field(json, "retainers", snap.retainers, 16);
 
-    // Parse "ctors":[ {"n":"Object","c":120,"b":14400}, ... ]
     size_t arrPos = json.find("\"ctors\"");
     if (arrPos != std::string::npos) {
         size_t lb = json.find('[', arrPos);
@@ -188,13 +213,13 @@ static std::string index_snapshot_impl(const std::string& id, const std::string&
     }
 
     std::string out;
-    out.reserve(2048);
-    char hdr[512];
+    out.reserve(2560);
+    char hdr[576];
     std::snprintf(
         hdr, sizeof(hdr),
         "{\"ok\":true,\"id\":\"%s\",\"ts\":%lld,\"totalObjects\":%lld,\"totalBytes\":%lld,"
         "\"domNodes\":%lld,\"detachedDom\":%lld,\"abBytes\":%lld,\"wasmBytes\":%lld,"
-        "\"jsHeapUsed\":%lld,\"jsHeapTotal\":%lld,\"jsHeapLimit\":%lld,\"ctorKinds\":%zu,\"top\":[",
+        "\"jsHeapUsed\":%lld,\"jsHeapTotal\":%lld,\"jsHeapLimit\":%lld,\"ctorKinds\":%zu,\"retainers\":[",
         json_escape(snap.id).c_str(),
         static_cast<long long>(snap.timestampMs),
         static_cast<long long>(snap.totalObjects),
@@ -208,6 +233,14 @@ static std::string index_snapshot_impl(const std::string& id, const std::string&
         static_cast<long long>(snap.jsHeapLimit),
         sorted.size());
     out += hdr;
+
+    for (size_t i = 0; i < snap.retainers.size() && i < 12; i++) {
+        if (i > 0) out.push_back(',');
+        out.push_back('"');
+        out += json_escape(snap.retainers[i]);
+        out.push_back('"');
+    }
+    out += "],\"top\":[";
 
     const size_t limit = std::min<size_t>(sorted.size(), 40);
     for (size_t i = 0; i < limit; i++) {
@@ -291,14 +324,20 @@ static std::string diff_snapshots_impl(const std::string& base_id, const std::st
     const int64_t dAb = targetCopy.arrayBufferBytes - baseCopy.arrayBufferBytes;
     const int64_t dWasm = targetCopy.wasmBytes - baseCopy.wasmBytes;
 
+    int leakScore = 0;
+    if (dDetached > 0) leakScore += std::min<int>(50, static_cast<int>(dDetached * 12));
+    if (dObj > 100) leakScore += std::min<int>(30, static_cast<int>(dObj / 20));
+    if (dBytes > 65536) leakScore += std::min<int>(20, static_cast<int>(dBytes / 65536));
+    if (leakScore > 100) leakScore = 100;
+
     std::string out;
     out.reserve(2048);
-    char hdr[512];
+    char hdr[576];
     std::snprintf(
         hdr, sizeof(hdr),
         "{\"ok\":true,\"baseId\":\"%s\",\"targetId\":\"%s\","
         "\"deltaObjects\":%lld,\"deltaBytes\":%lld,\"deltaDom\":%lld,"
-        "\"deltaDetachedDom\":%lld,\"deltaAbBytes\":%lld,\"deltaWasmBytes\":%lld,\"deltas\":[",
+        "\"deltaDetachedDom\":%lld,\"deltaAbBytes\":%lld,\"deltaWasmBytes\":%lld,\"leakScore\":%d,\"deltas\":[",
         json_escape(base_id).c_str(),
         json_escape(target_id).c_str(),
         static_cast<long long>(dObj),
@@ -306,7 +345,8 @@ static std::string diff_snapshots_impl(const std::string& base_id, const std::st
         static_cast<long long>(dDom),
         static_cast<long long>(dDetached),
         static_cast<long long>(dAb),
-        static_cast<long long>(dWasm));
+        static_cast<long long>(dWasm),
+        leakScore);
     out += hdr;
 
     const size_t limit = std::min<size_t>(rows.size(), 30);
@@ -328,12 +368,7 @@ static std::string diff_snapshots_impl(const std::string& base_id, const std::st
 }
 
 static std::string read_proc_mem_stats_impl() {
-    int64_t vmRssKb = 0;
-    int64_t vmSizeKb = 0;
-    int64_t vmDataKb = 0;
-    int64_t vmSwapKb = 0;
-    int64_t threads = 0;
-    int64_t fdCount = 0;
+    int64_t vmRssKb = 0, vmSizeKb = 0, vmDataKb = 0, vmSwapKb = 0, threads = 0, fdCount = 0;
 
     if (FILE* f = std::fopen("/proc/self/status", "r")) {
         char line[256];
@@ -366,6 +401,190 @@ static std::string read_proc_mem_stats_impl() {
         static_cast<long long>(threads),
         static_cast<long long>(fdCount));
     return std::string(buf);
+}
+
+// Level 4 Native Engine Diagnostics: /proc/self/smaps_rollup + /proc/self/stat + /proc/self/task threads
+static std::string read_engine_diagnostics_impl() {
+    int64_t pssKb = 0, privateDirtyKb = 0, sharedCleanKb = 0, swapPssKb = 0, anonKb = 0;
+    int64_t utimeTicks = 0, stimeTicks = 0, minflt = 0, majflt = 0;
+    int64_t vmRssKb = 0, threads = 0, fdCount = 0;
+
+    if (FILE* f = std::fopen("/proc/self/smaps_rollup", "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+            long long v = 0;
+            if (std::sscanf(line, "Pss: %lld kB", &v) == 1) pssKb = v;
+            else if (std::sscanf(line, "Private_Dirty: %lld kB", &v) == 1) privateDirtyKb = v;
+            else if (std::sscanf(line, "Shared_Clean: %lld kB", &v) == 1) sharedCleanKb = v;
+            else if (std::sscanf(line, "SwapPss: %lld kB", &v) == 1) swapPssKb = v;
+            else if (std::sscanf(line, "Anonymous: %lld kB", &v) == 1) anonKb = v;
+        }
+        std::fclose(f);
+    }
+
+    if (FILE* f = std::fopen("/proc/self/status", "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+            long long v = 0;
+            if (std::sscanf(line, "VmRSS: %lld kB", &v) == 1) vmRssKb = v;
+            else if (std::sscanf(line, "Threads: %lld", &v) == 1) threads = v;
+        }
+        std::fclose(f);
+    }
+
+    if (FILE* f = std::fopen("/proc/self/stat", "r")) {
+        char line[1024];
+        if (std::fgets(line, sizeof(line), f)) {
+            const char* rp = std::strrchr(line, ')');
+            if (rp && rp[1] == ' ') {
+                char st = 0;
+                long long ppid = 0, pgrp = 0, sess = 0, tty = 0, tpgid = 0;
+                unsigned long long flags = 0, mnf = 0, cmnf = 0, mjf = 0, cmjf = 0, ut = 0, stt = 0;
+                int n = std::sscanf(
+                    rp + 2,
+                    "%c %lld %lld %lld %lld %lld %llu %llu %llu %llu %llu %llu %llu",
+                    &st, &ppid, &pgrp, &sess, &tty, &tpgid, &flags, &mnf, &cmnf, &mjf, &cmjf, &ut, &stt);
+                if (n >= 13) {
+                    minflt = static_cast<int64_t>(mnf);
+                    majflt = static_cast<int64_t>(mjf);
+                    utimeTicks = static_cast<int64_t>(ut);
+                    stimeTicks = static_cast<int64_t>(stt);
+                }
+            }
+        }
+        std::fclose(f);
+    }
+
+    if (DIR* d = opendir("/proc/self/fd")) {
+        while (struct dirent* ent = readdir(d)) {
+            if (ent->d_name[0] != '.') fdCount++;
+        }
+        closedir(d);
+    }
+
+    std::unordered_map<std::string, int> threadGroups;
+    if (DIR* d = opendir("/proc/self/task")) {
+        int scanned = 0;
+        while (struct dirent* ent = readdir(d)) {
+            if (ent->d_name[0] == '.' || scanned >= 256) continue;
+            scanned++;
+            char path[320];
+            std::snprintf(path, sizeof(path), "/proc/self/task/%s/comm", ent->d_name);
+            if (FILE* tf = std::fopen(path, "r")) {
+                char comm[64];
+                if (std::fgets(comm, sizeof(comm), tf)) {
+                    size_t len = std::strlen(comm);
+                    while (len > 0 && (comm[len - 1] == '\n' || comm[len - 1] == '\r')) comm[--len] = '\0';
+                    if (len > 0) threadGroups[std::string(comm)]++;
+                }
+                std::fclose(tf);
+            }
+        }
+        closedir(d);
+    }
+
+    std::vector<std::pair<std::string, int>> sortedThreads(threadGroups.begin(), threadGroups.end());
+    std::sort(sortedThreads.begin(), sortedThreads.end(), [](const auto& a, const auto& b) {
+        if (a.second != b.second) return a.second > b.second;
+        return a.first < b.first;
+    });
+
+    std::string out;
+    out.reserve(1536);
+    char hdr[512];
+    std::snprintf(
+        hdr, sizeof(hdr),
+        "{\"ok\":true,\"pssKb\":%lld,\"privateDirtyKb\":%lld,\"sharedCleanKb\":%lld,"
+        "\"swapPssKb\":%lld,\"anonKb\":%lld,\"vmRssKb\":%lld,\"threads\":%lld,\"fdCount\":%lld,"
+        "\"utimeTicks\":%lld,\"stimeTicks\":%lld,\"minflt\":%lld,\"majflt\":%lld,\"threadGroups\":[",
+        static_cast<long long>(pssKb),
+        static_cast<long long>(privateDirtyKb),
+        static_cast<long long>(sharedCleanKb),
+        static_cast<long long>(swapPssKb),
+        static_cast<long long>(anonKb),
+        static_cast<long long>(vmRssKb),
+        static_cast<long long>(threads),
+        static_cast<long long>(fdCount),
+        static_cast<long long>(utimeTicks),
+        static_cast<long long>(stimeTicks),
+        static_cast<long long>(minflt),
+        static_cast<long long>(majflt));
+    out += hdr;
+    const size_t tlim = std::min<size_t>(sortedThreads.size(), 18);
+    for (size_t i = 0; i < tlim; i++) {
+        if (i > 0) out.push_back(',');
+        char tb[160];
+        std::snprintf(tb, sizeof(tb), "{\"n\":\"%s\",\"c\":%d}",
+                      json_escape(sortedThreads[i].first).c_str(), sortedThreads[i].second);
+        out += tb;
+    }
+    out += "]}";
+    return out;
+}
+
+// Level 4 Native C++20 Flame Profile Aggregator
+static std::string aggregate_flame_profile_impl(const std::string& raw_json) {
+    struct NodeAgg {
+        std::string name;
+        std::string kind;
+        int64_t selfMs = 0;
+        int64_t hits = 0;
+    };
+    std::unordered_map<std::string, NodeAgg> map;
+    int64_t totalMs = 0;
+
+    size_t pos = 0;
+    int guard = 0;
+    while (pos < raw_json.size() && guard < 4096) {
+        guard++;
+        size_t ob = raw_json.find('{', pos);
+        if (ob == std::string::npos) break;
+        size_t cb = raw_json.find('}', ob);
+        if (cb == std::string::npos) break;
+        std::string name, kind;
+        int64_t ms = 0;
+        if (extract_string_at(raw_json, ob, cb, "n", name) && !name.empty()) {
+            extract_string_at(raw_json, ob, cb, "k", kind);
+            extract_int64_at(raw_json, ob, cb, "ms", ms);
+            if (ms < 0) ms = 0;
+            auto& entry = map[name];
+            entry.name = name;
+            if (entry.kind.empty()) entry.kind = kind.empty() ? "js" : kind;
+            entry.selfMs += ms;
+            entry.hits++;
+            totalMs += ms;
+        }
+        pos = cb + 1;
+    }
+
+    std::vector<NodeAgg> rows;
+    rows.reserve(map.size());
+    for (const auto& kv : map) rows.push_back(kv.second);
+    std::sort(rows.begin(), rows.end(), [](const NodeAgg& a, const NodeAgg& b) {
+        if (a.selfMs != b.selfMs) return a.selfMs > b.selfMs;
+        return a.hits > b.hits;
+    });
+
+    std::string out;
+    out.reserve(1536);
+    char hdr[160];
+    std::snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"totalMs\":%lld,\"nodes\":[", static_cast<long long>(totalMs));
+    out += hdr;
+    const size_t lim = std::min<size_t>(rows.size(), 25);
+    for (size_t i = 0; i < lim; i++) {
+        if (i > 0) out.push_back(',');
+        int pct = totalMs > 0 ? static_cast<int>((rows[i].selfMs * 100) / totalMs) : 0;
+        char rb[256];
+        std::snprintf(rb, sizeof(rb), "{\"n\":\"%s\",\"k\":\"%s\",\"ms\":%lld,\"hits\":%lld,\"pct\":%d}",
+                      json_escape(rows[i].name).c_str(),
+                      json_escape(rows[i].kind).c_str(),
+                      static_cast<long long>(rows[i].selfMs),
+                      static_cast<long long>(rows[i].hits),
+                      pct);
+        out += rb;
+    }
+    out += "]}";
+    return out;
 }
 
 static void clear_snapshots_impl() {
@@ -406,6 +625,20 @@ JNIEXPORT jstring JNICALL
 Java_com_fable_browser_engine_NativeDevToolsCore_nativeReadProcessMemStats(
     JNIEnv* env, jobject /*thiz*/) {
     std::string res = fable_devtools::read_proc_mem_stats_impl();
+    return env->NewStringUTF(res.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_fable_browser_engine_NativeDevToolsCore_nativeReadEngineDiagnostics(
+    JNIEnv* env, jobject /*thiz*/) {
+    std::string res = fable_devtools::read_engine_diagnostics_impl();
+    return env->NewStringUTF(res.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_fable_browser_engine_NativeDevToolsCore_nativeAggregateFlameProfile(
+    JNIEnv* env, jobject /*thiz*/, jstring jRawJson) {
+    std::string res = fable_devtools::aggregate_flame_profile_impl(jstr_to_std(env, jRawJson));
     return env->NewStringUTF(res.c_str());
 }
 

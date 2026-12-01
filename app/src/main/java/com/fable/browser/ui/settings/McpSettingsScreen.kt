@@ -1,13 +1,16 @@
 package com.fable.browser.ui.settings
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -34,7 +37,7 @@ import kotlin.math.roundToInt
 @Composable
 fun McpSettingsScreen(onBack: () -> Unit) {
     val state by McpSessionManager.state.collectAsStateWithLifecycle()
-    var endpoint by remember { mutableStateOf(state.endpoint.ifBlank { "local://fable-mcp" }) }
+    var endpoint by remember { mutableStateOf(state.endpoint.ifBlank { "https://dust.tt/mcp" }) }
     var duration by remember { mutableFloatStateOf(60f) }
     var automaticAuth by remember { mutableStateOf(state.automaticAuth) }
     var customHeaders by remember { mutableStateOf(state.customHeaders) }
@@ -46,8 +49,6 @@ fun McpSettingsScreen(onBack: () -> Unit) {
     }
 
     SettingsPage(title = "MCP connection & live control", onBack = onBack) {
-        // IMPORTANT: SettingsPage already wraps content in Column(Modifier.verticalScroll()).
-        // Use a regular Column here so Compose never throws Infinity maximum height constraints!
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -60,27 +61,55 @@ fun McpSettingsScreen(onBack: () -> Unit) {
             ) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        text = if (state.connected) "● MCP Connected (${state.remainingMinutes}m left)" else "○ MCP Disconnected",
+                        text = when {
+                            state.connected -> "● MCP Connected (${state.remainingMinutes}m left)"
+                            state.awaitingOAuth -> "◐ Waiting for Dust / OAuth 2.1 Sign-In..."
+                            state.connecting -> "◐ Connecting MCP..."
+                            else -> "○ MCP Disconnected"
+                        },
                         style = MaterialTheme.typography.titleMedium
                     )
                     Text(
-                        text = "Status: ${state.status}\nLive AI Action: ${state.currentAction}",
+                        text = "Status: ${state.status}\nLive AI Action: ${state.currentAction}" +
+                            if (state.oauthAccountNote.isNotBlank()) "\nAuth: ${state.oauthAccountNote}" else "",
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
             }
 
             Text(
-                text = "Connect an HTTP(S) MCP server (such as Dust MCP) or use local://fable-mcp for instant no-login live browser control.",
+                text = "Connect Dust MCP (OAuth 2.1 + PKCE + RFC 8707 resource) using https://dust.tt/mcp (Global) or https://eu.dust.tt/mcp (EU), or use local://fable-mcp.",
                 style = MaterialTheme.typography.bodyMedium
             )
+
+            // Quick presets for Dust Global, Dust EU, and Local MCP
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+            ) {
+                FilterChip(
+                    selected = endpoint.equals("https://dust.tt/mcp", true),
+                    onClick = { endpoint = "https://dust.tt/mcp"; automaticAuth = true; customHeaders = false },
+                    label = { Text("Dust Global") }
+                )
+                FilterChip(
+                    selected = endpoint.equals("https://eu.dust.tt/mcp", true),
+                    onClick = { endpoint = "https://eu.dust.tt/mcp"; automaticAuth = true; customHeaders = false },
+                    label = { Text("Dust EU") }
+                )
+                FilterChip(
+                    selected = endpoint.equals("local://fable-mcp", true),
+                    onClick = { endpoint = "local://fable-mcp" },
+                    label = { Text("Local Fable MCP") }
+                )
+            }
 
             OutlinedTextField(
                 value = endpoint,
                 onValueChange = { endpoint = it },
                 modifier = Modifier.fillMaxWidth(),
                 label = { Text("MCP server URL") },
-                placeholder = { Text("local://fable-mcp or https://dust.tt/api/mcp") },
+                placeholder = { Text("https://dust.tt/mcp or https://eu.dust.tt/mcp") },
                 singleLine = true
             )
 
@@ -97,10 +126,7 @@ fun McpSettingsScreen(onBack: () -> Unit) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                Switch(
-                    checked = state.showLiveHud,
-                    onCheckedChange = { McpSessionManager.setShowLiveHud(it) }
-                )
+                Switch(checked = state.showLiveHud, onCheckedChange = { McpSessionManager.setShowLiveHud(it) })
             }
 
             Row(
@@ -108,7 +134,14 @@ fun McpSettingsScreen(onBack: () -> Unit) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Automatic authentication")
+                Column(Modifier.weight(1f)) {
+                    Text("Automatic OAuth 2.1 (Dust / PKCE)")
+                    Text(
+                        "Required for Dust MCP (uses Dynamic Client Registration + resource parameter)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 Switch(checked = automaticAuth, onCheckedChange = { automaticAuth = it })
             }
 
@@ -130,7 +163,7 @@ fun McpSettingsScreen(onBack: () -> Unit) {
                     },
                     modifier = Modifier.fillMaxWidth(),
                     label = { Text("Authorization Bearer token or Header: Value") },
-                    placeholder = { Text("Bearer sk-... or X-API-Key: ...") },
+                    placeholder = { Text("Bearer ... or X-API-Key: ...") },
                     singleLine = false,
                     maxLines = 3
                 )
@@ -139,11 +172,7 @@ fun McpSettingsScreen(onBack: () -> Unit) {
             Column(Modifier.fillMaxWidth()) {
                 val mins = duration.roundToInt()
                 Text("Session lifetime: $mins minute${if (mins == 1) "" else "s"}")
-                Slider(
-                    value = duration,
-                    onValueChange = { duration = it },
-                    valueRange = 1f..1440f
-                )
+                Slider(value = duration, onValueChange = { duration = it }, valueRange = 1f..1440f)
                 Text(
                     "1 minute to 24 hours (default 1 hour). Automatically disconnects when expired.",
                     style = MaterialTheme.typography.bodySmall,
@@ -152,7 +181,7 @@ fun McpSettingsScreen(onBack: () -> Unit) {
             }
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Button(
@@ -173,31 +202,24 @@ fun McpSettingsScreen(onBack: () -> Unit) {
                     enabled = !state.connecting,
                     onClick = {
                         endpoint = "local://fable-mcp"
-                        McpSessionManager.connect(
-                            endpoint = "local://fable-mcp",
-                            durationMinutes = duration.roundToInt(),
-                            automaticAuth = automaticAuth,
-                            customHeaders = false,
-                            customHeaderText = customHeaderText
-                        )
+                        McpSessionManager.connect("local://fable-mcp", duration.roundToInt(), automaticAuth, false, customHeaderText)
                     }
                 ) {
-                    Text("Start Local MCP")
+                    Text("Local MCP")
                 }
-                TextButton(
-                    enabled = state.connected || state.connecting,
-                    onClick = { McpSessionManager.disconnect() }
-                ) {
+                TextButton(enabled = state.connected || state.connecting, onClick = { McpSessionManager.disconnect() }) {
                     Text("Stop")
+                }
+                if (state.oauthAccountNote.isNotBlank()) {
+                    TextButton(onClick = { McpSessionManager.clearOAuthSession() }) {
+                        Text("Reset OAuth")
+                    }
                 }
             }
 
             HorizontalDivider()
 
-            Text(
-                text = "Tool Arguments (JSON for testing live browser actions)",
-                style = MaterialTheme.typography.labelLarge
-            )
+            Text("Tool Arguments (JSON)", style = MaterialTheme.typography.labelLarge)
             OutlinedTextField(
                 value = toolArgsText,
                 onValueChange = { toolArgsText = it },
@@ -207,31 +229,16 @@ fun McpSettingsScreen(onBack: () -> Unit) {
                 singleLine = true
             )
 
-            Text(
-                text = "Available MCP tools (${state.tools.size})",
-                style = MaterialTheme.typography.titleSmall
-            )
+            Text("Available MCP tools (${state.tools.size})", style = MaterialTheme.typography.titleSmall)
             state.tools.forEach { tool ->
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Text(
-                            text = tool.name + if (tool.builtIn) " · Live Browser Tool" else " · Remote MCP",
-                            style = MaterialTheme.typography.labelLarge
-                        )
+                    Column(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(tool.name + if (tool.builtIn) " · Live Browser Tool" else " · Remote MCP", style = MaterialTheme.typography.labelLarge)
                         if (tool.description.isNotBlank()) {
-                            Text(
-                                text = tool.description.take(200),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            Text(tool.description.take(200), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             TextButton(
@@ -250,23 +257,12 @@ fun McpSettingsScreen(onBack: () -> Unit) {
 
             HorizontalDivider()
 
-            Text(
-                text = "Live activity (${state.activity.size})",
-                style = MaterialTheme.typography.titleSmall
-            )
+            Text("Live activity (${state.activity.size})", style = MaterialTheme.typography.titleSmall)
             if (state.activity.isEmpty()) {
-                Text(
-                    text = "No MCP actions recorded yet. Tap 'Start Local MCP' or 'Connect' above to begin.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Text("No MCP actions recorded yet. Pick Dust Global / EU and tap Connect to sign in with OAuth 2.1.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             } else {
                 state.activity.asReversed().forEach { line ->
-                    Text(
-                        text = line,
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(vertical = 2.dp)
-                    )
+                    Text(text = line, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 2.dp))
                 }
             }
         }

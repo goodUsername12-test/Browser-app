@@ -5,7 +5,9 @@ import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * C++20 native DevTools Heap Snapshot indexer, leak diff engine, and process memory telemetry.
+ * C++20 native DevTools core: Heap Snapshot indexer & retainer/leak scorer,
+ * /proc/self/smaps_rollup + /proc/self/stat + /proc/self/task Level 4 Engine Diagnostics,
+ * and C++20 CPU/Frame Flame Profile aggregator.
  * Falls back cleanly to Kotlin implementation during host JVM unit tests when libfable_fast.so is absent.
  */
 object NativeDevToolsCore {
@@ -25,6 +27,8 @@ object NativeDevToolsCore {
     private external fun nativeIndexHeapSnapshot(id: String, rawJson: String): String
     private external fun nativeDiffHeapSnapshots(baseId: String, targetId: String): String
     private external fun nativeReadProcessMemStats(): String
+    private external fun nativeReadEngineDiagnostics(): String
+    private external fun nativeAggregateFlameProfile(rawJson: String): String
     private external fun nativeClearHeapSnapshots()
 
     fun indexHeapSnapshot(id: String, rawJson: String): String {
@@ -61,6 +65,58 @@ object NativeDevToolsCore {
         }.toString()
     }
 
+    fun readEngineDiagnostics(): String {
+        if (nativeReady) {
+            val out = runCatching { nativeReadEngineDiagnostics() }.getOrNull()
+            if (!out.isNullOrBlank()) return out
+        }
+        val rt = Runtime.getRuntime()
+        val usedKb = (rt.totalMemory() - rt.freeMemory()) / 1024L
+        return JSONObject().apply {
+            put("ok", true)
+            put("pssKb", usedKb)
+            put("privateDirtyKb", usedKb)
+            put("sharedCleanKb", 0L)
+            put("swapPssKb", 0L)
+            put("anonKb", usedKb)
+            put("vmRssKb", usedKb)
+            put("threads", Thread.activeCount())
+            put("fdCount", 0)
+            put("utimeTicks", 0L)
+            put("stimeTicks", 0L)
+            put("minflt", 0L)
+            put("majflt", 0L)
+            put("threadGroups", JSONArray().put(JSONObject().put("n", "jvm-main").put("c", Thread.activeCount())))
+        }.toString()
+    }
+
+    fun aggregateFlameProfile(rawJson: String): String {
+        if (nativeReady) {
+            val out = runCatching { nativeAggregateFlameProfile(rawJson) }.getOrNull()
+            if (!out.isNullOrBlank()) return out
+        }
+        val arr = runCatching { JSONArray(rawJson) }.getOrNull() ?: JSONArray()
+        val map = LinkedHashMap<String, Triple<String, Long, Long>>()
+        var total = 0L
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val n = o.optString("n")
+            if (n.isBlank()) continue
+            val k = o.optString("k").ifBlank { "js" }
+            val ms = o.optLong("ms", 0L).coerceAtLeast(0L)
+            val prev = map[n]
+            map[n] = Triple(prev?.first ?: k, (prev?.second ?: 0L) + ms, (prev?.third ?: 0L) + 1L)
+            total += ms
+        }
+        val sorted = map.entries.sortedByDescending { it.value.second }
+        val nodes = JSONArray()
+        sorted.take(25).forEach { (n, tr) ->
+            val pct = if (total > 0L) ((tr.second * 100L) / total).toInt() else 0
+            nodes.put(JSONObject().put("n", n).put("k", tr.first).put("ms", tr.second).put("hits", tr.third).put("pct", pct))
+        }
+        return JSONObject().put("ok", true).put("totalMs", total).put("nodes", nodes).toString()
+    }
+
     fun clearSnapshots() {
         fallbackSnapshots.clear()
         if (nativeReady) {
@@ -93,6 +149,7 @@ object NativeDevToolsCore {
         sorted.take(40).forEach { (n, pair) ->
             topArr.put(JSONObject().put("n", n).put("c", pair.first).put("b", pair.second))
         }
+        val retainers = raw.optJSONArray("retainers") ?: JSONArray()
         val res = JSONObject().apply {
             put("ok", true)
             put("id", id)
@@ -107,6 +164,7 @@ object NativeDevToolsCore {
             put("jsHeapTotal", raw.optLong("jsHeapTotal", 0L))
             put("jsHeapLimit", raw.optLong("jsHeapLimit", 0L))
             put("ctorKinds", sorted.size)
+            put("retainers", retainers)
             put("top", topArr)
         }
         fallbackSnapshots[id] = res
@@ -138,6 +196,13 @@ object NativeDevToolsCore {
             if (dc == 0L && db == 0L) null else Row(k, dc, db, tp.first, tp.second)
         }.sortedWith(compareByDescending<Row> { it.db }.thenByDescending { it.dc })
 
+        val dObj = target.optLong("totalObjects") - base.optLong("totalObjects")
+        val dBytes = target.optLong("totalBytes") - base.optLong("totalBytes")
+        val dDet = target.optLong("detachedDom") - base.optLong("detachedDom")
+        val leakScore = ((if (dDet > 0) (dDet * 12).coerceAtMost(50) else 0) +
+            (if (dObj > 100) (dObj / 20).coerceAtMost(30) else 0) +
+            (if (dBytes > 65536) (dBytes / 65536).coerceAtMost(20) else 0)).toInt().coerceIn(0, 100)
+
         val arr = JSONArray()
         rows.take(30).forEach { r ->
             arr.put(JSONObject().put("n", r.n).put("dc", r.dc).put("db", r.db).put("c", r.c).put("b", r.b))
@@ -146,12 +211,13 @@ object NativeDevToolsCore {
             put("ok", true)
             put("baseId", baseId)
             put("targetId", targetId)
-            put("deltaObjects", target.optLong("totalObjects") - base.optLong("totalObjects"))
-            put("deltaBytes", target.optLong("totalBytes") - base.optLong("totalBytes"))
+            put("deltaObjects", dObj)
+            put("deltaBytes", dBytes)
             put("deltaDom", target.optLong("domNodes") - base.optLong("domNodes"))
-            put("deltaDetachedDom", target.optLong("detachedDom") - base.optLong("detachedDom"))
+            put("deltaDetachedDom", dDet)
             put("deltaAbBytes", target.optLong("abBytes") - base.optLong("abBytes"))
             put("deltaWasmBytes", target.optLong("wasmBytes") - base.optLong("wasmBytes"))
+            put("leakScore", leakScore)
             put("deltas", arr)
         }.toString()
     }

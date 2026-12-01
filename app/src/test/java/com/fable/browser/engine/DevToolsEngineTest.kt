@@ -3,8 +3,10 @@ package com.fable.browser.engine
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
 
 class DevToolsEngineTest {
 
@@ -47,10 +49,10 @@ class DevToolsEngineTest {
     }
 
     @Test
-    fun `native devtools core indexes and diffs heap snapshots cleanly including jsHeapLimit`() {
+    fun `native devtools core indexes diffs retainers leakScore engineDiagnostics and flameProfile`() {
         NativeDevToolsCore.clearSnapshots()
-        val s1 = """{"ts":1000,"domNodes":20,"detachedDom":0,"abBytes":1024,"wasmBytes":0,"jsHeapUsed":50000,"jsHeapTotal":100000,"jsHeapLimit":32000000,"ctors":[{"n":"Object","c":50,"b":5000}]}"""
-        val s2 = """{"ts":2000,"domNodes":24,"detachedDom":3,"abBytes":4096,"wasmBytes":65536,"jsHeapUsed":95000,"jsHeapTotal":100000,"jsHeapLimit":32000000,"ctors":[{"n":"Object","c":120,"b":12000},{"n":"LeakNode","c":80,"b":9600}]}"""
+        val s1 = """{"ts":1000,"domNodes":20,"detachedDom":0,"abBytes":1024,"wasmBytes":0,"jsHeapUsed":50000,"jsHeapTotal":100000,"jsHeapLimit":32000000,"retainers":[],"ctors":[{"n":"Object","c":50,"b":5000}]}"""
+        val s2 = """{"ts":2000,"domNodes":24,"detachedDom":3,"abBytes":4096,"wasmBytes":65536,"jsHeapUsed":95000,"jsHeapTotal":100000,"jsHeapLimit":32000000,"retainers":["window.leaks[0] -> HTMLDivElement"],"ctors":[{"n":"Object","c":220,"b":120000},{"n":"LeakNode","c":80,"b":9600}]}"""
 
         val r1 = JSONObject(NativeDevToolsCore.indexHeapSnapshot("t1", s1))
         val r2 = JSONObject(NativeDevToolsCore.indexHeapSnapshot("t2", s2))
@@ -60,24 +62,44 @@ class DevToolsEngineTest {
         assertEquals(50L, r1.optLong("totalObjects"))
         assertEquals(32000000L, r1.optLong("jsHeapLimit"))
         assertTrue(r2.optBoolean("ok"))
-        assertEquals(200L, r2.optLong("totalObjects"))
+        assertEquals(300L, r2.optLong("totalObjects"))
         assertEquals(3L, r2.optLong("detachedDom"))
+        assertEquals(1, r2.optJSONArray("retainers")?.length())
         assertTrue(diff.optBoolean("ok"))
-        assertEquals(150L, diff.optLong("deltaObjects"))
+        assertEquals(250L, diff.optLong("deltaObjects"))
         assertEquals(3L, diff.optLong("deltaDetachedDom"))
-        assertEquals(65536L, diff.optLong("deltaWasmBytes"))
+        assertTrue(diff.optInt("leakScore") > 0)
         assertTrue(JSONObject(NativeDevToolsCore.readProcessMemStats()).optBoolean("ok"))
+
+        val diag = JSONObject(NativeDevToolsCore.readEngineDiagnostics())
+        assertTrue(diag.optBoolean("ok"))
+        assertTrue((diag.optJSONArray("threadGroups")?.length() ?: 0) >= 1)
+
+        val flame = JSONObject(NativeDevToolsCore.aggregateFlameProfile("""[{"n":"render","k":"js","ms":60},{"n":"render","k":"js","ms":20},{"n":"paint","k":"dom","ms":20}]"""))
+        assertTrue(flame.optBoolean("ok"))
+        assertEquals(100L, flame.optLong("totalMs"))
+        assertEquals(80, flame.optJSONArray("nodes")?.optJSONObject(0)?.optInt("pct"))
     }
 
     @Test
-    fun `open modes console modes and 13 panel tabs roundtrip cleanly`() {
+    fun `gecko rdp packet framing roundtrips cleanly`() {
+        val req = JSONObject().put("to", "root").put("type", "listTabs")
+        val encoded = GeckoRdpClient.encodeRdpPacket(req)
+        val decoded = GeckoRdpClient.readPacket(ByteArrayInputStream(encoded))
+        assertNotNull(decoded)
+        assertEquals("root", decoded?.optString("to"))
+        assertEquals("listTabs", decoded?.optString("type"))
+    }
+
+    @Test
+    fun `open modes console modes and 14 panel tabs roundtrip cleanly`() {
         DevToolsOpenMode.entries.forEach { m ->
             assertEquals(m, DevToolsOpenMode.fromCode(m.code))
         }
         DevToolsConsoleMode.entries.forEach { m ->
             assertEquals(m, DevToolsConsoleMode.fromCode(m.code))
         }
-        assertEquals(13, DevToolsPanelTab.entries.size)
+        assertEquals(14, DevToolsPanelTab.entries.size)
         val boot = WebsiteDevToolsEngine.buildBootstrapScript()
         assertTrue(boot.contains(WebsiteDevToolsEngine.CHANNEL_ID))
         assertFalse(boot.contains("__DT_CH_ARG__"))

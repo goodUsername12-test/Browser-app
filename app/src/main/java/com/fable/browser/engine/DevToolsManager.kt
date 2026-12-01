@@ -1,6 +1,8 @@
 package com.fable.browser.engine
 
+import android.content.Context
 import com.fable.browser.data.prefs.SettingsStore
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -23,6 +25,7 @@ enum class DevToolsPanelTab(val label: String, val shortLabel: String) {
     CONSOLE("Console", "Console"),
     SOURCES("Sources", "Sources"),
     NETWORK("Network", "Network"),
+    DEBUGGER("Debugger", "Debug"),
     PERFORMANCE("Performance", "Performance"),
     MEMORY("Memory", "Memory"),
     APPLICATION("Application", "Application"),
@@ -149,6 +152,7 @@ data class DevToolsHeapSnapshot(
     val jsHeapUsed: Long,
     val jsHeapTotal: Long,
     val jsHeapLimit: Long = 0L,
+    val retainers: List<String> = emptyList(),
     val topCtors: List<DevToolsHeapCtor>
 )
 
@@ -161,6 +165,7 @@ data class DevToolsHeapDiff(
     val deltaDetachedDom: Long,
     val deltaAbBytes: Long,
     val deltaWasmBytes: Long,
+    val leakScore: Int = 0,
     val deltas: List<DevToolsHeapCtor>
 )
 
@@ -285,11 +290,34 @@ data class DevToolsTargetTabInfo(
     val isBlink: Boolean
 )
 
+
+data class DevToolsWsFrame(val ts: Long, val url: String, val dir: String, val size: Int, val preview: String)
+data class DevToolsSourceMatch(val file: String, val line: Int, val snippet: String)
+data class DevToolsWatchItem(val expr: String, val value: String, val ok: Boolean)
+data class DevToolsBreakpointItem(val kind: String, val target: String, val cond: String)
+data class DevToolsBpHit(val ts: Long, val kind: String, val target: String, val detail: String, val stack: String)
+data class DevToolsFlameNode(val name: String, val kind: String, val selfMs: Long, val hits: Long, val pct: Int)
+data class DevToolsEngineDiag(
+    val pssKb: Long = 0L,
+    val privateDirtyKb: Long = 0L,
+    val sharedCleanKb: Long = 0L,
+    val swapPssKb: Long = 0L,
+    val anonKb: Long = 0L,
+    val vmRssKb: Long = 0L,
+    val threads: Long = 0L,
+    val fdCount: Long = 0L,
+    val utimeTicks: Long = 0L,
+    val stimeTicks: Long = 0L,
+    val minflt: Long = 0L,
+    val majflt: Long = 0L,
+    val threadGroups: List<Pair<String, Int>> = emptyList()
+)
+
 data class DevToolsUiState(
     val isOpen: Boolean = false,
     val openMode: DevToolsOpenMode = DevToolsOpenMode.BOTTOM_SPLIT,
     val activeTab: DevToolsPanelTab = DevToolsPanelTab.ELEMENTS,
-    val dockHeightFraction: Float = 0.56f,
+    val dockHeightFraction: Float = 0.46f,
     val floatingCollapsed: Boolean = false,
     val busy: Boolean = false,
     val statusLine: String = "Ready (zero load when closed)",
@@ -351,15 +379,29 @@ data class DevToolsUiState(
     // Recorder
     val recorderActive: Boolean = false,
     val recordedSteps: List<DevToolsRecorderStep> = emptyList(),
-    val lastReplaySummary: String = ""
+    val lastReplaySummary: String = "",
+    // Level 2++ / 3 / 4 State
+    val consoleCompletions: List<String> = emptyList(),
+    val wsFrames: List<DevToolsWsFrame> = emptyList(),
+    val sourceSearchMatches: List<DevToolsSourceMatch> = emptyList(),
+    val watchExprs: List<String> = listOf("document.title", "location.pathname"),
+    val watchResults: List<DevToolsWatchItem> = emptyList(),
+    val breakpoints: List<DevToolsBreakpointItem> = emptyList(),
+    val bpHits: List<DevToolsBpHit> = emptyList(),
+    val rdpStatus: GeckoRdpClient.RdpStatus = GeckoRdpClient.RdpStatus(),
+    val engineDiag: DevToolsEngineDiag = DevToolsEngineDiag(),
+    val flameNodes: List<DevToolsFlameNode> = emptyList()
 )
 
 @Singleton
 class DevToolsManager @Inject constructor(
+    @ApplicationContext private val context: Context,
     private val tabManager: TabManager,
     private val proxyConfig: ProxyConfig,
-    private val settingsStore: SettingsStore
+    private val settingsStore: SettingsStore,
+    private val engineManager: EngineManager
 ) {
+    private val rdpClient: GeckoRdpClient by lazy { GeckoRdpClient(context.packageName) }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val _state = MutableStateFlow(DevToolsUiState())
     val state: StateFlow<DevToolsUiState> = _state.asStateFlow()
@@ -415,6 +457,7 @@ class DevToolsManager @Inject constructor(
         }
         if (wasOpen) {
             scope.launch {
+                runCatching { rdpClient.disconnect(); engineManager.setRemoteDebuggingEnabled(false) }
                 runPageCmd(JSONObject().put("op", "destroy"))
             }
         }
@@ -766,7 +809,13 @@ class DevToolsManager @Inject constructor(
             }
             val bpArr = obj.optJSONArray("blockedPatterns") ?: JSONArray()
             val blocked = (0 until bpArr.length()).map { bpArr.optString(it) }
-            _state.update { it.copy(networkItems = items, blockedPatterns = blocked) }
+            val wsRaw = runPageCmd(JSONObject().put("op", "ws_drain"))
+            val wsArr = runCatching { JSONObject(wsRaw).optJSONArray("frames") }.getOrNull() ?: JSONArray()
+            val wsList = (0 until wsArr.length()).mapNotNull { i ->
+                val f = wsArr.optJSONObject(i) ?: return@mapNotNull null
+                DevToolsWsFrame(f.optLong("ts"), f.optString("url"), f.optString("dir"), f.optInt("size"), f.optString("preview"))
+            }.reversed()
+            _state.update { it.copy(networkItems = items, blockedPatterns = blocked, wsFrames = wsList) }
         }
     }
 
@@ -899,6 +948,7 @@ class DevToolsManager @Inject constructor(
                     jsHeapUsed = idxObj.optLong("jsHeapUsed"),
                     jsHeapTotal = idxObj.optLong("jsHeapTotal"),
                     jsHeapLimit = idxObj.optLong("jsHeapLimit"),
+                    retainers = idxObj.optJSONArray("retainers")?.let { a -> (0 until a.length()).map { a.optString(it) } }.orEmpty(),
                     topCtors = ctors
                 )
                 val updatedList = (_state.value.heapSnapshots + snap).takeLast(6)
@@ -944,6 +994,7 @@ class DevToolsManager @Inject constructor(
             deltaDetachedDom = obj.optLong("deltaDetachedDom"),
             deltaAbBytes = obj.optLong("deltaAbBytes"),
             deltaWasmBytes = obj.optLong("deltaWasmBytes"),
+            leakScore = obj.optInt("leakScore", 0),
             deltas = deltas
         )
     }
@@ -981,8 +1032,16 @@ class DevToolsManager @Inject constructor(
             DevToolsPerfEvent(o.optLong("tsMs"), o.optString("type"), o.optString("name"), o.optLong("durMs"))
         } else emptyList()
 
+        val samplesArr = obj.optJSONArray("profileSamples") ?: JSONArray()
+        val flameObj = runCatching { JSONObject(NativeDevToolsCore.aggregateFlameProfile(samplesArr.toString())) }.getOrNull()
+        val fnArr = flameObj?.optJSONArray("nodes") ?: JSONArray()
+        val flameList = (0 until fnArr.length()).mapNotNull { i ->
+            val n = fnArr.optJSONObject(i) ?: return@mapNotNull null
+            DevToolsFlameNode(n.optString("n"), n.optString("k"), n.optLong("ms"), n.optLong("hits"), n.optInt("pct"))
+        }
         _state.update {
             it.copy(
+                flameNodes = flameList,
                 perf = DevToolsPerfSnapshot(
                     recording = obj.optBoolean("recording"),
                     ttfbMs = nav?.optLong("ttfbMs") ?: it.perf.ttfbMs,
@@ -1180,6 +1239,178 @@ class DevToolsManager @Inject constructor(
         }
     }
 
+
+    // --- Level 2++ / 3 / 4: Autocomplete, Sources Fetch/Search, Debugger, Native RDP & C++20 Engine Diagnostics ---
+    fun requestConsoleCompletions(prefix: String) {
+        val pfx = prefix.trim()
+        if (pfx.isEmpty() || pfx.contains(' ')) {
+            _state.update { it.copy(consoleCompletions = emptyList()) }
+            return
+        }
+        scope.launch {
+            val raw = runPageCmd(JSONObject().put("op", "console_complete").put("prefix", pfx))
+            val arr = runCatching { JSONObject(raw).optJSONArray("completions") }.getOrNull() ?: JSONArray()
+            val list = (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotBlank() }
+            _state.update { it.copy(consoleCompletions = list) }
+        }
+    }
+
+    fun fetchExternalSource(url: String) {
+        if (!url.startsWith("http", true)) return
+        scope.launch {
+            runPageCmd(JSONObject().put("op", "sources_fetch").put("url", url))
+            delay(450)
+            refreshSources()
+        }
+    }
+
+    fun searchAllSources(query: String) {
+        val q = query.trim()
+        if (q.isEmpty()) {
+            _state.update { it.copy(sourceSearchMatches = emptyList()) }
+            return
+        }
+        scope.launch {
+            val raw = runPageCmd(JSONObject().put("op", "sources_search").put("query", q))
+            val arr = runCatching { JSONObject(raw).optJSONArray("matches") }.getOrNull() ?: JSONArray()
+            val list = (0 until arr.length()).mapNotNull { i ->
+                val m = arr.optJSONObject(i) ?: return@mapNotNull null
+                DevToolsSourceMatch(m.optString("file"), m.optInt("line"), m.optString("snippet"))
+            }
+            _state.update { it.copy(sourceSearchMatches = list, statusLine = "Source search: ${list.size} hit(s)") }
+        }
+    }
+
+    fun addWatch(expr: String) {
+        val clean = expr.trim()
+        if (clean.isEmpty()) return
+        _state.update { it.copy(watchExprs = (it.watchExprs + clean).distinct().take(16)) }
+        refreshDebugger()
+    }
+
+    fun removeWatch(expr: String) {
+        _state.update { it.copy(watchExprs = it.watchExprs.filterNot { w -> w == expr }) }
+        refreshDebugger()
+    }
+
+    fun addBreakpoint(kind: String, target: String, condition: String = "") {
+        val t = target.trim()
+        if (t.isEmpty()) return
+        scope.launch {
+            val raw = runPageCmd(JSONObject().put("op", "debug_bp_add").put("kind", kind).put("target", t).put("condition", condition.trim()))
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+            val ok = obj?.optBoolean("ok", false) == true
+            _state.update { it.copy(statusLine = if (ok) "Breakpoint active ($kind: $t)" else "BP error: ${obj?.optString("error")}") }
+            refreshDebugger()
+        }
+    }
+
+    fun clearAllBreakpoints() {
+        scope.launch {
+            runPageCmd(JSONObject().put("op", "debug_bp_clear"))
+            refreshDebugger()
+        }
+    }
+
+    fun refreshDebugger() {
+        scope.launch {
+            val wArr = JSONArray()
+            _state.value.watchExprs.forEach { wArr.put(it) }
+            val wRaw = runPageCmd(JSONObject().put("op", "debug_watch_eval").put("watches", wArr))
+            val wObj = runCatching { JSONObject(wRaw) }.getOrNull()
+            val wList = wObj?.optJSONArray("watches")?.let { arr ->
+                (0 until arr.length()).mapNotNull { i ->
+                    val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                    DevToolsWatchItem(o.optString("expr"), o.optString("value"), o.optBoolean("ok"))
+                }
+            }.orEmpty()
+
+            val dRaw = runPageCmd(JSONObject().put("op", "debug_state"))
+            val dObj = runCatching { JSONObject(dRaw) }.getOrNull()
+            val bps = dObj?.optJSONArray("breakpoints")?.let { arr ->
+                (0 until arr.length()).mapNotNull { i ->
+                    val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                    DevToolsBreakpointItem(o.optString("kind"), o.optString("target"), o.optString("cond"))
+                }
+            }.orEmpty()
+            val hits = dObj?.optJSONArray("hits")?.let { arr ->
+                (0 until arr.length()).mapNotNull { i ->
+                    val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                    DevToolsBpHit(o.optLong("ts"), o.optString("kind"), o.optString("target"), o.optString("detail"), o.optString("stack"))
+                }
+            }.orEmpty().reversed()
+
+            _state.update { it.copy(watchResults = wList, breakpoints = bps, bpHits = hits) }
+        }
+    }
+
+    fun connectNativeRdp() {
+        val tab = resolveTargetTab()
+        if (tab?.isHybridBlink?.value == true) {
+            _state.update {
+                it.copy(
+                    rdpStatus = GeckoRdpClient.RdpStatus(
+                        connected = false,
+                        note = "Not supported on Blink WebView (requires desktop CDP over USB). Page Breakpoints, Watches & C++20 Diagnostics remain active."
+                    ),
+                    statusLine = "Blink WebView: native VM pause requires desktop CDP"
+                )
+            }
+            return
+        }
+        scope.launch {
+            engineManager.setRemoteDebuggingEnabled(true)
+            delay(250)
+            val st = rdpClient.connect()
+            _state.update { it.copy(rdpStatus = st, statusLine = st.note) }
+        }
+    }
+
+    fun rdpPause() {
+        scope.launch {
+            val st = rdpClient.pause()
+            _state.update { it.copy(rdpStatus = st, statusLine = st.note) }
+        }
+    }
+
+    fun rdpResume(stepType: String? = null) {
+        scope.launch {
+            val st = rdpClient.resume(stepType)
+            _state.update { it.copy(rdpStatus = st, statusLine = st.note) }
+        }
+    }
+
+    fun refreshNativeDiagnostics() {
+        scope.launch {
+            val raw = NativeDevToolsCore.readEngineDiagnostics()
+            val o = runCatching { JSONObject(raw) }.getOrNull() ?: return@launch
+            val tgArr = o.optJSONArray("threadGroups") ?: JSONArray()
+            val tgs = (0 until tgArr.length()).mapNotNull { i ->
+                val t = tgArr.optJSONObject(i) ?: return@mapNotNull null
+                t.optString("n") to t.optInt("c")
+            }
+            _state.update {
+                it.copy(
+                    engineDiag = DevToolsEngineDiag(
+                        pssKb = o.optLong("pssKb"),
+                        privateDirtyKb = o.optLong("privateDirtyKb"),
+                        sharedCleanKb = o.optLong("sharedCleanKb"),
+                        swapPssKb = o.optLong("swapPssKb"),
+                        anonKb = o.optLong("anonKb"),
+                        vmRssKb = o.optLong("vmRssKb"),
+                        threads = o.optLong("threads"),
+                        fdCount = o.optLong("fdCount"),
+                        utimeTicks = o.optLong("utimeTicks"),
+                        stimeTicks = o.optLong("stimeTicks"),
+                        minflt = o.optLong("minflt"),
+                        majflt = o.optLong("majflt"),
+                        threadGroups = tgs
+                    )
+                )
+            }
+        }
+    }
+
     fun refreshCurrentPanel() {
         refreshPanel(_state.value.activeTab)
     }
@@ -1189,6 +1420,7 @@ class DevToolsManager @Inject constructor(
             DevToolsPanelTab.CONSOLE -> scope.launch { drainConsole() }
             DevToolsPanelTab.ELEMENTS -> refreshDomTree()
             DevToolsPanelTab.NETWORK -> refreshNetwork()
+            DevToolsPanelTab.DEBUGGER -> { refreshDebugger(); refreshNativeDiagnostics() }
             DevToolsPanelTab.SOURCES -> refreshSources()
             DevToolsPanelTab.APPLICATION -> refreshStorage()
             DevToolsPanelTab.MEMORY -> {
@@ -1402,17 +1634,29 @@ class DevToolsManager @Inject constructor(
         val recRep = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "recorder_replay").put("steps", recSteps))) }.getOrNull()
         val recOk = recRep?.optBoolean("ok", false) == true && recRep.optInt("ran", 0) == 1
 
+        // Level 3 & Level 4 verification: Autocomplete, Watch, Conditional Function BP, Native C++20 Engine Diagnostics & Flame Profiler
+        val acObj = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "console_complete").put("prefix", "dtLab.s"))) }.getOrNull()
+        val acOk = acObj?.optJSONArray("completions")?.toString()?.contains("dtLab.score") == true
+        val bpAddObj = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "debug_bp_add").put("kind", "fn").put("target", "dtLab.allocLeak").put("condition", "args[0] >= 1"))) }.getOrNull()
+        runPageCmd(JSONObject().put("op", "console_exec").put("mode", "commit").put("code", "dtLab.allocLeak(1)"))
+        val dbgSt = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "debug_state"))) }.getOrNull()
+        val l3DbgOk = bpAddObj?.optBoolean("ok", false) == true && (dbgSt?.optJSONArray("hits")?.length() ?: 0) >= 1 && acOk
+        val l4DiagObj = runCatching { JSONObject(NativeDevToolsCore.readEngineDiagnostics()) }.getOrNull()
+        val l4FlameObj = runCatching { JSONObject(NativeDevToolsCore.aggregateFlameProfile("[{"n":"render","k":"js","ms":40}]")) }.getOrNull()
+        val l4Ok = l4DiagObj?.optBoolean("ok", false) == true && (l4DiagObj.optLong("threads", 0L) > 0L) &&
+            l4FlameObj?.optBoolean("ok", false) == true && l4FlameObj.optLong("totalMs", 0L) == 40L
+
         val destObj = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "destroy"))) }.getOrNull()
         val destroyOk = destObj?.optBoolean("destroyed", false) == true
 
         val allOk = attachOk && fpClean && riskOk && obsBlockOk && fullJsOk && previewOk && commitOk && rollbackOk &&
             domOk && heapOk && netOk && netBlockOk && srcOk && stoOk && perfOk && gfxOk && secOk && audOk &&
-            insOk && issOk && capOk && captchaProtoOk && recOk && destroyOk
+            insOk && issOk && capOk && captchaProtoOk && recOk && l3DbgOk && l4Ok && destroyOk
 
         return "scope=$scopeName engine=$engLabel dtOk=$allOk attach=$attachOk fpClean=$fpClean " +
             "risk=$riskOk fullJs=$fullJsOk obsBlk=$obsBlockOk preview=$previewOk(diffs=$prevDiffs) commit=$commitOk rollback=$rollbackOk " +
-            "dom=$domOk heapCpp=$heapOk(dObj=${diff?.optLong("deltaObjects") ?: 0},det=${idxS2?.optLong("detachedDom") ?: 0}) " +
-            "netBlk=$netBlockOk rec=$recOk captchaProto=$captchaProtoOk panels=${netOk && srcOk && stoOk && perfOk && gfxOk && secOk && audOk && insOk && issOk && capOk} destroy=$destroyOk"
+            "dom=$domOk heapCpp=$heapOk(dObj=${diff?.optLong("deltaObjects") ?: 0},det=${idxS2?.optLong("detachedDom") ?: 0},leak=${diff?.optInt("leakScore") ?: 0}) " +
+            "netBlk=$netBlockOk rec=$recOk l3Dbg=$l3DbgOk l4Native=$l4Ok captchaProto=$captchaProtoOk panels=${netOk && srcOk && stoOk && perfOk && gfxOk && secOk && audOk && insOk && issOk && capOk} destroy=$destroyOk"
     }
 
     private fun parseDiffs(arr: JSONArray?): List<DevToolsDiffRow> {

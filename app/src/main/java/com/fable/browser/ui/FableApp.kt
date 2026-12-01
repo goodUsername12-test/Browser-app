@@ -91,6 +91,15 @@ fun FableApp() {
 
 @Composable
 private fun FableNavHost(navController: NavHostController, viewModel: BrowserViewModel) {
+    androidx.compose.runtime.DisposableEffect(viewModel, navController) {
+        com.fable.browser.mcp.McpSessionManager.setAuthUrlLauncher { authUrl ->
+            viewModel.openTab(authUrl, false)
+            navController.popBackStack(Routes.BROWSER, inclusive = false)
+        }
+        onDispose {
+            com.fable.browser.mcp.McpSessionManager.setAuthUrlLauncher(null)
+        }
+    }
     NavHost(
         navController = navController,
         startDestination = Routes.BROWSER,

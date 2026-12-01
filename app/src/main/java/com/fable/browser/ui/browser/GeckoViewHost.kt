@@ -559,7 +559,7 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
                 }.getOrNull()
             }
 
-            private inline fun mirrorOnUiThread(crossinline action: () -> Unit) {
+            private fun mirrorOnUiThread(action: () -> Unit) {
                 if (!cachedMirrorToGecko) return
                 if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
                     if (shouldMirrorToGecko()) runCatching { action() }

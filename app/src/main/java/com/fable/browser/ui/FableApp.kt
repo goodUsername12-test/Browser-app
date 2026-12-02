@@ -80,11 +80,18 @@ fun FableApp() {
     val navController = rememberNavController()
 
     FableTheme(themeMode = themeMode, incognito = incognito) {
+        val activeViewerDoc by com.fable.browser.ui.viewer.NativeDocumentViewerState.activeDoc.collectAsStateWithLifecycle()
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = MaterialTheme.colorScheme.background
         ) {
             FableNavHost(navController = navController, viewModel = viewModel)
+            activeViewerDoc?.let { doc ->
+                com.fable.browser.ui.viewer.NativeDocumentViewerOverlay(
+                    request = doc,
+                    onClose = { com.fable.browser.ui.viewer.NativeDocumentViewerState.close() }
+                )
+            }
         }
     }
 }

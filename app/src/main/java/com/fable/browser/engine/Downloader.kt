@@ -513,6 +513,31 @@ class Downloader @Inject constructor(
     }
 
     suspend fun open(entry: DownloadEntry) {
+        val kind = com.fable.browser.ui.viewer.NativeDocumentViewerState.classifyKind(entry.fileName, entry.mimeType)
+        if (kind != null) {
+            val localFile = withContext(Dispatchers.IO) {
+                if (!entry.filePath.startsWith("content://")) {
+                    File(entry.filePath).takeIf { it.isFile && it.canRead() }
+                } else {
+                    runCatching {
+                        val safe = entry.fileName.replace(Regex("[^A-Za-z0-9._ -]"), "_").take(120).ifBlank { "doc" }
+                        val dir = File(context.cacheDir, "opened_docs/" + System.currentTimeMillis()).apply { mkdirs() }
+                        val out = File(dir, safe)
+                        context.contentResolver.openInputStream(Uri.parse(entry.filePath))?.use { src ->
+                            out.outputStream().use { dst -> src.copyTo(dst, 64 * 1024) }
+                        }
+                        File(context.cacheDir, "opened_docs").listFiles()?.sortedByDescending { it.lastModified() }?.drop(12)?.forEach { it.deleteRecursively() }
+                        out.takeIf { it.isFile && it.length() > 0L }
+                    }.getOrNull()
+                }
+            }
+            if (localFile != null) {
+                com.fable.browser.ui.viewer.NativeDocumentViewerState.open(
+                    com.fable.browser.ui.viewer.ViewerDocumentRequest(localFile.absolutePath, entry.fileName, kind)
+                )
+                return
+            }
+        }
         val uri = withContext(Dispatchers.IO) { resolveUri(entry) } ?: run {
             activityBridge.toast(context.getString(R.string.cannot_open_file))
             return

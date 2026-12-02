@@ -38,6 +38,9 @@ object NativeFastEngine {
     private external fun nativeSetGameBoost(enable: Boolean): Boolean
 
     @JvmStatic
+    private external fun nativeTuneGeckoForeground(): Boolean
+
+    @JvmStatic
     private external fun nativeNotifyHeavyLoadBurst(): Boolean
 
     @JvmStatic
@@ -140,6 +143,19 @@ object NativeFastEngine {
         lastBoostChangeMs.set(now)
         boostExecutor.execute {
             runCatching { nativeSetGameBoost(enable) }
+        }
+    }
+
+    private val lastGeckoTuneAt = AtomicLong(0L)
+
+    fun tuneGeckoForeground() {
+        if (!isNativeAvailable) return
+        val now = SystemClock.uptimeMillis()
+        val prev = lastGeckoTuneAt.get()
+        if (now - prev < 1_500L) return
+        if (!lastGeckoTuneAt.compareAndSet(prev, now)) return
+        boostExecutor.execute {
+            runCatching { nativeTuneGeckoForeground() }
         }
     }
 

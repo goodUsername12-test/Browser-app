@@ -658,6 +658,8 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
             settings.allowFileAccess = false
             settings.allowContentAccess = false
             settings.loadsImagesAutomatically = true
+            settings.setNeedInitialFocus(false)
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             settings.blockNetworkImage = false
             settings.setSupportZoom(true)
             settings.builtInZoomControls = true
@@ -754,6 +756,13 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
                                 "webp" -> "image/webp"
                                 "mp4" -> "video/mp4"
                                 "webm" -> "video/webm"
+                                "mkv" -> "video/x-matroska"
+                                "m4a" -> "audio/mp4"
+                                "pdf" -> "application/pdf"
+                                "txt", "log", "md", "csv" -> "text/plain"
+                                "xml" -> "application/xml"
+                                "avif" -> "image/avif"
+                                "gif" -> "image/gif"
                                 else -> android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "text/html"
                             }
                             WebResourceResponse(
@@ -840,6 +849,10 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
                 }
 
                 override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                    if (!url.isNullOrBlank()) {
+                        FableUnifiedEngine.preconnectOriginAsync(url)
+                        NativeFastEngine.notifyHeavyLoadBurst()
+                    }
                     super.onPageStarted(view, url, favicon)
                     evaluatedInPageStart = false
                     if (!url.isNullOrBlank()) {

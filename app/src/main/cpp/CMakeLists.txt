@@ -17,10 +17,14 @@ target_compile_options(fable_fast PRIVATE
     -fno-exceptions
     -fno-rtti
     -fvisibility=hidden
+    -ffunction-sections
+    -fdata-sections
+    -fomit-frame-pointer
 )
 
 target_link_options(fable_fast PRIVATE
     -Wl,-z,max-page-size=16384
+    -Wl,--gc-sections
 )
 
 find_library(log-lib log)

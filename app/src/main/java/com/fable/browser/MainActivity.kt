@@ -52,10 +52,15 @@ class MainActivity : FragmentActivity() {
     @Inject lateinit var tabManager: TabManager
     @Inject lateinit var activityBridge: ActivityBridge
     @Inject lateinit var settingsStore: SettingsStore
-    @Inject lateinit var cacheCleaner: CacheCleaner
-    @Inject lateinit var memoryEngineManager: com.fable.browser.engine.MemoryEngineManager
-    @Inject lateinit var devToolsManager: com.fable.browser.engine.DevToolsManager
-    @Inject lateinit var backupManager: com.fable.browser.data.backup.BackupManager
+    @Inject lateinit var cacheCleanerLazy: dagger.Lazy<CacheCleaner>
+    @Inject lateinit var memoryEngineManagerLazy: dagger.Lazy<com.fable.browser.engine.MemoryEngineManager>
+    @Inject lateinit var devToolsManagerLazy: dagger.Lazy<com.fable.browser.engine.DevToolsManager>
+    @Inject lateinit var backupManagerLazy: dagger.Lazy<com.fable.browser.data.backup.BackupManager>
+
+    private val cacheCleaner: CacheCleaner get() = cacheCleanerLazy.get()
+    private val memoryEngineManager: com.fable.browser.engine.MemoryEngineManager get() = memoryEngineManagerLazy.get()
+    private val devToolsManager: com.fable.browser.engine.DevToolsManager get() = devToolsManagerLazy.get()
+    private val backupManager: com.fable.browser.data.backup.BackupManager get() = backupManagerLazy.get()
 
     private var displayListener: DisplayManager.DisplayListener? = null
     @Volatile private var currentHighRefresh: Boolean = true
@@ -109,19 +114,7 @@ class MainActivity : FragmentActivity() {
 
         observeFullScreen()
         observeRefreshRate()
-        runCatching {
-            val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-            if (dm != null) {
-                val listener = object : DisplayManager.DisplayListener {
-                    override fun onDisplayAdded(displayId: Int) = checkScreenRecordingState()
-                    override fun onDisplayRemoved(displayId: Int) = checkScreenRecordingState()
-                    override fun onDisplayChanged(displayId: Int) = checkScreenRecordingState()
-                }
-                displayListener = listener
-                dm.registerDisplayListener(listener, null)
-                checkScreenRecordingState()
-            }
-        }
+
         lifecycleScope.launch {
             settingsStore.settings
                 .map { it.freezeDetector }
@@ -137,6 +130,20 @@ class MainActivity : FragmentActivity() {
             val hz = HighRefreshRateEnforcer.resolveMaxRefreshRate(this@MainActivity)
             com.fable.browser.engine.PerformanceTelemetry.markFirstFrame(hz)
             runCatching { reportFullyDrawn() }
+            runCatching {
+                val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+                if (dm != null && displayListener == null) {
+                    val listener = object : DisplayManager.DisplayListener {
+                        override fun onDisplayAdded(displayId: Int) = checkScreenRecordingState()
+                        override fun onDisplayRemoved(displayId: Int) = checkScreenRecordingState()
+                        override fun onDisplayChanged(displayId: Int) = checkScreenRecordingState()
+                    }
+                    displayListener = listener
+                    dm.registerDisplayListener(listener, null)
+                    checkScreenRecordingState()
+                }
+            }
+            com.fable.browser.engine.NativeFastEngine.tuneGeckoForeground()
             if (!com.fable.browser.engine.MemoryPolicy.isWeakDevice(applicationContext)) {
                 com.fable.browser.engine.FableUnifiedEngine.prewarmBlinkPostFrame(applicationContext)
             }
@@ -1465,6 +1472,32 @@ class MainActivity : FragmentActivity() {
 
     private fun openLocalHtml(uri: Uri, type: String?) {
         lifecycleScope.launch {
+            val rawName = withContext(Dispatchers.IO) {
+                runCatching {
+                    contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) c.getString(0) else null
+                    }
+                }.getOrNull() ?: uri.lastPathSegment?.substringAfterLast('/') ?: "document"
+            }
+            val nativeKind = com.fable.browser.ui.viewer.NativeDocumentViewerState.classifyKind(rawName, type)
+            if (nativeKind != null) {
+                val copied = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val safe = rawName.replace(Regex("[^A-Za-z0-9._ -]"), "_").take(120).ifBlank { "doc" }
+                        val dir = File(cacheDir, "opened_docs/" + System.currentTimeMillis()).apply { mkdirs() }
+                        val out = File(dir, safe)
+                        contentResolver.openInputStream(uri)?.use { src -> out.outputStream().use { dst -> src.copyTo(dst, 64 * 1024) } }
+                        File(cacheDir, "opened_docs").listFiles()?.sortedByDescending { it.lastModified() }?.drop(12)?.forEach { it.deleteRecursively() }
+                        out
+                    }.getOrNull()
+                }
+                if (copied != null && copied.isFile) {
+                    com.fable.browser.ui.viewer.NativeDocumentViewerState.open(
+                        com.fable.browser.ui.viewer.ViewerDocumentRequest(copied.absolutePath, rawName, nativeKind)
+                    )
+                    return@launch
+                }
+            }
             val local = withContext(Dispatchers.IO) { copyLocalHtml(uri, type) }
             if (local != null) {
                 val root = File(cacheDir, "opened_html").canonicalPath

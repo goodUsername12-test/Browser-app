@@ -162,7 +162,7 @@ constexpr std::array<std::string_view, 16> FAST_SAFE_CDNS = {
     "1v1.lol"
 };
 
-constexpr std::array<std::string_view, 24> FAST_GAME_EXTENSIONS = {
+constexpr std::array<std::string_view, 34> FAST_GAME_EXTENSIONS = {
     ".wasm",
     ".wat",
     ".unityweb",
@@ -186,7 +186,17 @@ constexpr std::array<std::string_view, 24> FAST_GAME_EXTENSIONS = {
     ".mp3",
     ".wgsl",
     ".vert",
-    ".frag"
+    ".frag",
+    ".mp4",
+    ".m4s",
+    ".webm",
+    ".m3u8",
+    ".mpd",
+    ".pdf",
+    ".mkv",
+    ".flac",
+    ".aac",
+    ".m4a"
 };
 
 std::string_view extract_host(std::string_view url) noexcept {
@@ -430,12 +440,25 @@ void boost_critical_engine_threads(bool enabled, bool heavy_burst = false) noexc
         }
 
         if (!enabled) {
-            if (starts_with_ci(comm, "Gecko") || starts_with_ci(comm, "WR") ||
-                starts_with_ci(comm, "CrRendererMain") || starts_with_ci(comm, "CrGpuMain") ||
+            // Foreground GeckoView Hyper Mode: elevate GeckoMain/WebRender/JS/Network/MediaDecoder threads while parking background I/O!
+            if (starts_with_ci(comm, "GeckoMain") || starts_with_ci(comm, "WRRender") ||
+                starts_with_ci(comm, "WRScene") || starts_with_ci(comm, "CanvasRenderer") ||
+                starts_with_ci(comm, "Socket Thread") || starts_with_ci(comm, "JS Helper") ||
+                starts_with_ci(comm, "DOM Worker") || starts_with_ci(comm, "MediaDecoder") ||
+                starts_with_ci(comm, "MediaPDecoder")) {
+                setpriority(PRIO_PROCESS, static_cast<id_t>(tid), -6);
+                pin_tid_to_mask(static_cast<pid_t>(tid), all_mask);
+            } else if (starts_with_ci(comm, "Cache2 I/O") || starts_with_ci(comm, "BgIOThreadPool") ||
+                starts_with_ci(comm, "Telemetry") || starts_with_ci(comm, "DiskCache")) {
+                setpriority(PRIO_PROCESS, static_cast<id_t>(tid), 6);
+                pin_tid_to_mask(static_cast<pid_t>(tid), little_mask);
+            } else if (starts_with_ci(comm, "CrRendererMain") || starts_with_ci(comm, "CrGpuMain") ||
                 starts_with_ci(comm, "VizCompositor") || starts_with_ci(comm, "Compositor")) {
                 setpriority(PRIO_PROCESS, static_cast<id_t>(tid), 0);
+                pin_tid_to_mask(static_cast<pid_t>(tid), all_mask);
+            } else {
+                pin_tid_to_mask(static_cast<pid_t>(tid), all_mask);
             }
-            pin_tid_to_mask(static_cast<pid_t>(tid), all_mask);
             continue;
         }
 

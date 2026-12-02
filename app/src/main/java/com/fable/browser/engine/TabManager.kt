@@ -1391,6 +1391,17 @@ class TabManager @Inject constructor(
     fun retainedBlinkCount(): Int = _tabs.value.count { it.retainedBlinkView != null }
 
     fun onTrimMemory(level: Int) {
+        if (level >= TRIM_RUNNING_LOW) {
+            val activeId = _activeTabId.value
+            _tabs.value.forEach { t ->
+                if (t.id != activeId) {
+                    val wv = t.retainedBlinkView
+                    if (wv != null) {
+                        mainLooperHandler.post { runCatching { wv.clearCache(false) } }
+                    }
+                }
+            }
+        }
         if (level == TRIM_UI_HIDDEN) return
         val gaming = settings.gameMode && (_manualFullScreen.value || activeTab?.isFullScreen?.value == true)
         if (gaming && level >= TRIM_RUNNING_LOW) {

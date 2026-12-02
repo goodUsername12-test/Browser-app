@@ -656,6 +656,12 @@ class EngineManager @Inject constructor(
             "gfx.webrender.max-shared-surface-size" to 2048,
             "image.mem.shared" to true,
             "javascript.options.mem.gc_ParallelMarkingEnabled" to true,
+            "browser.cache.memory.max_entry_size" to 16384,
+            "javascript.options.baselinejit.threshold" to 10,
+            "media.av1.enabled" to true,
+            "media.ffmpeg.enabled" to true,
+            "image.decode-immediately.enabled" to false,
+            "content.notify.backoffcount" to 5,
             "dom.gamepad.enabled" to true
         )
     }

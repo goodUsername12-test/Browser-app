@@ -829,7 +829,40 @@ object HybridEngineBridge {
                     if (type === "webgl" || type === "webgl2" || type === "experimental-webgl") {
                         const nextAttrs = buildOptimalGlAttrs(this, attrs);
                         const ctx = origGetContext.call(this, type, nextAttrs) || origGetContext.call(this, type, attrs);
-                        if (ctx && CFG.isGame) warmGlExtensions(ctx);
+                        if (ctx && CFG.isGame) {
+                            warmGlExtensions(ctx);
+                            if (CFG.highPerfWebGl !== false && !ctx.__fableStateDedup) {
+                                ctx.__fableStateDedup = true;
+                                try {
+                                    let _lastProg = undefined;
+                                    const _origUseProg = ctx.useProgram && ctx.useProgram.bind(ctx);
+                                    const _origLinkProg = ctx.linkProgram && ctx.linkProgram.bind(ctx);
+                                    const _origDelProg = ctx.deleteProgram && ctx.deleteProgram.bind(ctx);
+                                    if (_origUseProg) {
+                                        ctx.useProgram = markNativeFn(function(p) {
+                                            if (p === _lastProg) return;
+                                            _lastProg = p;
+                                            return _origUseProg(p);
+                                        }, "useProgram");
+                                    }
+                                    if (_origLinkProg) {
+                                        ctx.linkProgram = markNativeFn(function(p) {
+                                            _lastProg = undefined;
+                                            return _origLinkProg(p);
+                                        }, "linkProgram");
+                                    }
+                                    if (_origDelProg) {
+                                        ctx.deleteProgram = markNativeFn(function(p) {
+                                            if (p === _lastProg) _lastProg = undefined;
+                                            return _origDelProg(p);
+                                        }, "deleteProgram");
+                                    }
+                                    if (this && typeof this.addEventListener === "function") {
+                                        this.addEventListener("webglcontextlost", function() { _lastProg = undefined; }, { passive: true });
+                                    }
+                                } catch (_) {}
+                            }
+                        }
                         if (this && !this.__fableCtxLostHooked && typeof this.addEventListener === "function") {
                             this.__fableCtxLostHooked = true;
                             this.addEventListener("webglcontextlost", function() {
@@ -915,7 +948,7 @@ object HybridEngineBridge {
                     VideoDecoder.prototype.configure = markNativeFn(function(cfg) {
                         if (cfg && typeof cfg === "object" && !cfg.hardwareAcceleration) {
                             try {
-                                const hwCfg = Object.assign({ hardwareAcceleration: "prefer-hardware" }, cfg);
+                                const hwCfg = Object.assign({ hardwareAcceleration: "prefer-hardware", optimizeForLatency: true }, cfg);
                                 if (window.FableHybridBridge && window.FableHybridBridge.onHeavyBurst) {
                                     window.FableHybridBridge.onHeavyBurst();
                                 }
@@ -938,6 +971,76 @@ object HybridEngineBridge {
                         } catch (_) {}
                         return origMediaPlay.apply(this, arguments);
                     }, "play");
+                }
+                // Auto-Enabled Fast Element & Media Loading Accelerator (skipped on benchmarks & CAPTCHA hosts)
+                if (!CFG.isBenchmark && !CFG.isGame) {
+                    const accelerateElements = function() {
+                        try {
+                            const vh = window.innerHeight || 800;
+                            const imgs = document.querySelectorAll("img");
+                            for (let i = 0; i < imgs.length && i < 200; i++) {
+                                const im = imgs[i];
+                                if (!im.decoding) im.decoding = "async";
+                                if (!im.getAttribute("loading") && !im.complete) {
+                                    const r = im.getBoundingClientRect ? im.getBoundingClientRect() : null;
+                                    if (r && r.top > vh * 1.8) {
+                                        im.loading = "lazy";
+                                    } else if (r && r.top >= -50 && r.top < vh && (r.width >= 180 || r.height >= 140)) {
+                                        try { if (!im.fetchPriority) im.fetchPriority = "high"; } catch (_) {}
+                                    }
+                                }
+                            }
+                            const head = document.head;
+                            if (head && !head.__fablePreconnected) {
+                                head.__fablePreconnected = true;
+                                const seenOrig = new Set([location.origin]);
+                                const srcs = document.querySelectorAll("script[src],link[rel='stylesheet'][href],img[src]");
+                                let added = 0;
+                                for (let j = 0; j < srcs.length && added < 3; j++) {
+                                    const rawU = srcs[j].src || srcs[j].href || "";
+                                    if (!rawU || rawU.indexOf("http") !== 0) continue;
+                                    try {
+                                        const orig = new URL(rawU).origin;
+                                        if (orig && !seenOrig.has(orig)) {
+                                            seenOrig.add(orig);
+                                            const lk = document.createElement("link");
+                                            lk.rel = "preconnect";
+                                            lk.href = orig;
+                                            head.appendChild(lk);
+                                            added++;
+                                        }
+                                    } catch (_) {}
+                                }
+                            }
+                        } catch (_) {}
+                    };
+                    if (document.readyState === "loading") {
+                        document.addEventListener("DOMContentLoaded", accelerateElements, { once: true, passive: true });
+                    } else {
+                        accelerateElements();
+                    }
+                }
+                // WebAssembly Compiled Module Reuse LRU Cache (skips bytecode recompile on repeat loads!)
+                if (typeof WebAssembly === "object" && typeof WebAssembly.compileStreaming === "function" && !WebAssembly.__fableCacheInstalled) {
+                    WebAssembly.__fableCacheInstalled = true;
+                    const wasmLru = new Map();
+                    const origCompileStream = WebAssembly.compileStreaming.bind(WebAssembly);
+                    WebAssembly.compileStreaming = markNativeFn(function(sourcePromise) {
+                        return Promise.resolve(sourcePromise).then(function(resp) {
+                            try {
+                                if (resp && resp.ok && resp.url && resp.headers) {
+                                    const key = resp.url + "|" + (resp.headers.get("etag") || resp.headers.get("content-length") || "");
+                                    if (wasmLru.has(key)) return wasmLru.get(key);
+                                    return origCompileStream(Promise.resolve(resp)).then(function(mod) {
+                                        if (wasmLru.size >= 4) wasmLru.delete(wasmLru.keys().next().value);
+                                        wasmLru.set(key, mod);
+                                        return mod;
+                                    });
+                                }
+                            } catch (_) {}
+                            return origCompileStream(Promise.resolve(resp));
+                        });
+                    }, "compileStreaming");
                 }
             } catch (_) {}
 

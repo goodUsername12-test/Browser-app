@@ -16,7 +16,7 @@ interface HybridBlinkController {
     fun findInPage(query: String, forward: Boolean)
     fun clearFind()
     fun savePageCode(mode: String, reqId: String, continuous: Boolean = false): Boolean
-    fun applyTimeScale(enabled: Boolean, rate: Float, css: Boolean, media: Boolean, workers: Boolean)
+    fun applyTimeScale(enabled: Boolean, rate: Float, css: Boolean, media: Boolean, workers: Boolean, paused: Boolean = false, stepMs: Double = 0.0, smooth: Boolean = false, frameThrottle: Boolean = false)
     suspend fun runMemoryCommand(cmdJson: String): String
     suspend fun runDevToolsCommand(cmdJson: String): String = "{\"ok\":false,\"error\":\"unsupported\"}"
     fun resetMemoryEngine()

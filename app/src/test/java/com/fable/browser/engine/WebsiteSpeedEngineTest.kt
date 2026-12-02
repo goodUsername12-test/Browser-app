@@ -122,4 +122,25 @@ class WebsiteSpeedEngineTest {
         assertFalse(offScript.contains("installIn"))
         assertFalse(offScript.contains("scheduleTimeout"))
     }
+
+    @Test
+    fun pauseStepSmoothAndFrameThrottleEmitExpectedControlPayloads() {
+        val pausedStep = WebsiteSpeedEngine.buildLiveUpdateScript(
+            enabled = true,
+            rate = 0.5f,
+            applyCss = true,
+            applyMedia = true,
+            applyWorkers = true,
+            paused = true,
+            stepMs = 16.667,
+            smooth = true,
+            frameThrottle = true
+        )
+        assertTrue(pausedStep.contains("p: true"))
+        assertTrue(pausedStep.contains("step: 16.667"))
+        assertTrue(pausedStep.contains("sm: true"))
+        assertTrue(pausedStep.contains("ft: true"))
+        assertTrue(pausedStep.contains("DocumentTimeline"))
+        assertTrue(pausedStep.contains("BaseAudioContext"))
+    }
 }

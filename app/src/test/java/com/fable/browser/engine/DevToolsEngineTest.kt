@@ -104,4 +104,20 @@ class DevToolsEngineTest {
         assertTrue(boot.contains(WebsiteDevToolsEngine.CHANNEL_ID))
         assertFalse(boot.contains("__DT_CH_ARG__"))
     }
+
+    @Test
+    fun `console risk classifier flags classList style and array mutations for safe rebuild`() {
+        val cls = WebsiteDevToolsEngine.analyzeCommandRisk("""document.querySelector('#b').classList.add('x')""")
+        assertTrue(cls.mutatesPage)
+        assertTrue(cls.rollbackSupported)
+
+        val arr = WebsiteDevToolsEngine.analyzeCommandRisk("dtLab.items.push(999)")
+        assertTrue(arr.mutatesPage)
+
+        val boot = WebsiteDevToolsEngine.buildBootstrapScript()
+        assertTrue(boot.contains("console_rollback_all"))
+        assertTrue(boot.contains("console_preserve_log"))
+        assertTrue(boot.contains("ShadowXHR"))
+        assertTrue(boot.contains("ShadowWS"))
+    }
 }

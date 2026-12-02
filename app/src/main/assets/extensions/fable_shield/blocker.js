@@ -193,6 +193,10 @@ async function broadcastTimeScaleLive(msg) {
     css: msg.css !== false,
     media: msg.media !== false,
     workers: msg.workers !== false,
+    paused: enabled && msg.paused === true,
+    stepMs: enabled && msg.paused === true ? Math.max(0, Math.min(2000, Number(msg.stepMs) || 0)) : 0,
+    smooth: enabled && msg.smooth === true,
+    frameThrottle: enabled && msg.frameThrottle === true,
     ch: timeScaleChannel,
   };
   config.timeScaleEnabled = enabled;

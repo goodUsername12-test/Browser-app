@@ -75,7 +75,14 @@ fun WebsiteSpeedPanel(
     modifier: Modifier = Modifier,
     dragHandleModifier: Modifier = Modifier,
     maxWidthDp: Dp = 360.dp,
-    previewMode: Boolean = false
+    previewMode: Boolean = false,
+    paused: Boolean = false,
+    smooth: Boolean = false,
+    frameThrottle: Boolean = false,
+    onTogglePaused: (() -> Unit)? = null,
+    onStepFrame: (() -> Unit)? = null,
+    onToggleSmooth: (() -> Unit)? = null,
+    onToggleFrameThrottle: (() -> Unit)? = null
 ) {
     val s = WebsiteSpeedEngine.clampPanelScalePct(scalePct) / 100f
     var localTenths by remember { mutableIntStateOf(WebsiteSpeedEngine.clampTenths(tenths)) }
@@ -88,7 +95,7 @@ fun WebsiteSpeedPanel(
     }
 
     val activeTenths = if (isDraggingSlider) localTenths else WebsiteSpeedEngine.clampTenths(tenths)
-    val label = WebsiteSpeedEngine.formatTenths(activeTenths)
+    val label = if (paused) "PAUSED" else WebsiteSpeedEngine.formatTenths(activeTenths)
     val corner = (14f * s).coerceIn(8f, 22f).dp
     val borderColor = Color(0xFF38BDF8)
     val bgColor = Color(0xEE0F172A)
@@ -426,6 +433,84 @@ fun WebsiteSpeedPanel(
                     }
                 }
             }
+
+            if (onTogglePaused != null || onStepFrame != null || onToggleSmooth != null || onToggleFrameThrottle != null) {
+                Spacer(Modifier.height((4f * s).dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy((3f * s).coerceIn(2f, 6f).dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (onTogglePaused != null) {
+                        Surface(
+                            shape = RoundedCornerShape((6f * s).coerceIn(4f, 10f).dp),
+                            color = if (paused) Color(0xFFD97706) else Color(0xFF1E293B),
+                            modifier = Modifier.weight(1.1f).clickable(enabled = !previewMode, onClick = onTogglePaused)
+                        ) {
+                            Text(
+                                text = if (paused) "Resume" else "Pause",
+                                color = Color.White,
+                                fontSize = (8.6f * s).coerceIn(6.5f, 13.5f).sp,
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                modifier = Modifier.padding(vertical = (3f * s).coerceIn(2f, 6f).dp)
+                            )
+                        }
+                    }
+                    if (onStepFrame != null) {
+                        Surface(
+                            shape = RoundedCornerShape((6f * s).coerceIn(4f, 10f).dp),
+                            color = if (paused) Color(0xFF0284C7) else Color(0xFF1E293B),
+                            modifier = Modifier.weight(1f).clickable(enabled = !previewMode, onClick = onStepFrame)
+                        ) {
+                            Text(
+                                text = "+1f",
+                                color = Color.White,
+                                fontSize = (8.6f * s).coerceIn(6.5f, 13.5f).sp,
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                modifier = Modifier.padding(vertical = (3f * s).coerceIn(2f, 6f).dp)
+                            )
+                        }
+                    }
+                    if (onToggleSmooth != null) {
+                        Surface(
+                            shape = RoundedCornerShape((6f * s).coerceIn(4f, 10f).dp),
+                            color = if (smooth) Color(0xFF059669) else Color(0xFF1E293B),
+                            modifier = Modifier.weight(1.1f).clickable(enabled = !previewMode, onClick = onToggleSmooth)
+                        ) {
+                            Text(
+                                text = "Smooth",
+                                color = Color.White,
+                                fontSize = (8.6f * s).coerceIn(6.5f, 13.5f).sp,
+                                fontWeight = if (smooth) FontWeight.Bold else FontWeight.Normal,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                modifier = Modifier.padding(vertical = (3f * s).coerceIn(2f, 6f).dp)
+                            )
+                        }
+                    }
+                    if (onToggleFrameThrottle != null) {
+                        Surface(
+                            shape = RoundedCornerShape((6f * s).coerceIn(4f, 10f).dp),
+                            color = if (frameThrottle) Color(0xFF7C3AED) else Color(0xFF1E293B),
+                            modifier = Modifier.weight(1.1f).clickable(enabled = !previewMode, onClick = onToggleFrameThrottle)
+                        ) {
+                            Text(
+                                text = if (frameThrottle) "StepRAF" else "AutoRAF",
+                                color = Color.White,
+                                fontSize = (8.6f * s).coerceIn(6.5f, 13.5f).sp,
+                                fontWeight = if (frameThrottle) FontWeight.Bold else FontWeight.Normal,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                modifier = Modifier.padding(vertical = (3f * s).coerceIn(2f, 6f).dp)
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -448,6 +533,13 @@ fun DraggableWebsiteSpeedPanel(
     onPositionChangeFinished: (Float, Float) -> Unit,
     onToggleExpanded: () -> Unit,
     onTurnOff: () -> Unit,
+    paused: Boolean = false,
+    smooth: Boolean = false,
+    frameThrottle: Boolean = false,
+    onTogglePaused: (() -> Unit)? = null,
+    onStepFrame: (() -> Unit)? = null,
+    onToggleSmooth: (() -> Unit)? = null,
+    onToggleFrameThrottle: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
@@ -513,6 +605,13 @@ fun DraggableWebsiteSpeedPanel(
             onCommitTenths = onCommitTenths,
             onToggleExpanded = onToggleExpanded,
             onTurnOff = onTurnOff,
+            paused = paused,
+            smooth = smooth,
+            frameThrottle = frameThrottle,
+            onTogglePaused = onTogglePaused,
+            onStepFrame = onStepFrame,
+            onToggleSmooth = onToggleSmooth,
+            onToggleFrameThrottle = onToggleFrameThrottle,
             dragHandleModifier = dragModifier,
             maxWidthDp = (maxWidth - 16.dp).coerceAtLeast(140.dp),
             modifier = Modifier

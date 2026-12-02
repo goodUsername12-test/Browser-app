@@ -828,6 +828,7 @@ private fun ConsolePanel(state: DevToolsUiState, manager: DevToolsManager) {
                 }
                 DtPill(m.label, col, state.consoleMode == m) { manager.setConsoleMode(m) }
             }
+            DtPill(if (state.preserveLog) "Preserve ✓" else "Preserve", DtTeal, state.preserveLog) { manager.togglePreserveLog() }
             Spacer(Modifier.width(4.dp))
             listOf("\$0" to "\$0", "Title" to "document.title", "Keys" to "keys(window).slice(-12)", "Async" to "await Promise.resolve(1+1)").forEach { (lbl, sn) ->
                 DtPill(lbl, DtPurple, false) { input = sn }
@@ -839,9 +840,16 @@ private fun ConsolePanel(state: DevToolsUiState, manager: DevToolsManager) {
             ConsoleRiskCard(risk, state.lastPreviewResult, state.previewShadowLogs, state.previewDiffs, { manager.dismissPendingRisk() }, { manager.previewPendingCommand() }, { manager.approveAndRunPendingCommand() })
         }
 
-        val activeTx = state.transactions.filterNot { it.rolledBack }.take(2)
+        val allActiveTx = state.transactions.filterNot { it.rolledBack }
+        val activeTx = allActiveTx.take(2)
         if (activeTx.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(3.dp), modifier = Modifier.fillMaxWidth().background(Color(0xFF1A202C)).padding(horizontal = 8.dp, vertical = 4.dp)) {
+                if (allActiveTx.size >= 2) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text("${allActiveTx.size} active console transactions", color = DtSub, fontSize = 10.sp, modifier = Modifier.weight(1f))
+                        DtPill("Undo All", DtRed, true) { manager.rollbackAllTransactions() }
+                    }
+                }
                 activeTx.forEach { tx ->
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                         Text("${tx.txId} (${tx.diffs.size} diff) · ${tx.code.take(36)}", color = DtAmber, fontSize = 10.sp, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))

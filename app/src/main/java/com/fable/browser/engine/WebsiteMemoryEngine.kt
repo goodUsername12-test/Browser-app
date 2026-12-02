@@ -209,7 +209,7 @@ object WebsiteMemoryEngine {
                 .put("freezeStats", mergedStats)
                 .toString()
         }
-        if (op == "unfreeze" || op == "unfreezeBatch" || op == "unfreezeAll" || op == "clearTrace" || op == "setFreezeStrength") {
+        if (op == "unfreeze" || op == "unfreezeBatch" || op == "unfreezeAll" || op == "clearTrace" || op == "setFreezeStrength" || op == "undoLastWrite") {
             return JSONObject().put("ok", true).toString()
         }
         if (op == "write" || op == "hexDump" || op == "writeHex" || op == "setFreeze" ||
@@ -604,6 +604,12 @@ var DOC_GEN = "d_" + Math.random().toString(36).slice(2, 10);
 var HOOKED_EARLY = false;
 try { HOOKED_EARLY = (typeof document !== "undefined" && document && document.readyState === "loading"); } catch (_) {}
 var freezeStrength = 1; // 0=Normal, 1=Strong, 2=Max (Titan)
+var _ceWriteHistory = [];
+function pushCeWriteHistory(entries) {
+if (!entries || !entries.length) return;
+if (_ceWriteHistory.length >= 48) _ceWriteHistory.shift();
+_ceWriteHistory.push({ ts: Date.now(), entries: entries });
+}
 var internalOpDepth = 0;
 var burstChannel = null;
 var burstPending = false;
@@ -2587,6 +2593,22 @@ return;
 }
 var isStorage = (h.kind === "ls" || h.kind === "ss" || h.kind === "lsjson" || h.kind === "ssjson" || h.kind === "lsb64" || h.kind === "ssb64");
 if (fe.trapInstalled && !isStorage) {
+if (h.kind === "js" && fe.origObj && fe.trapGetFn) {
+try {
+var liveDesc = Object.getOwnPropertyDescriptor(fe.origObj, h.key);
+if (!liveDesc || liveDesc.get !== fe.trapGetFn) {
+if (!liveDesc || liveDesc.configurable !== false) {
+fe.trapInstalled = false;
+if (fe.rule === "eq" || fe.rule === "unlimited_max") writeHitValue(h, fe.valStr, true);
+if (installJsPropertyHook(fe.localId, fe.origObj, h.key, fe)) {
+fe.rebinds = (fe.rebinds || 0) + 1;
+fe.blocked++;
+fe.recentBlocked++;
+}
+}
+}
+} catch (_) {}
+}
 if (fe.origGet && fe.origSet && fe.origObj) {
 try {
 var liveAcc = fe.origGet.call(fe.origObj);
@@ -2695,17 +2717,40 @@ if (evG.violated) writeHitValue(h, String(evG.nextVal), true);
 }
 });
 }
+var burstFrameCpuMs = 0;
 function tryRebindFrozenJs(fe) {
-if (!fe || !fe.rec || fe.rec.kind !== "js") return false;
+if (!fe || !fe.rec) return false;
+if (fe.rec.kind === "dom") {
+var curEl = fe.rec.elRef ? fe.rec.elRef.deref() : null;
+if (curEl && curEl.isConnected !== false) return false;
+if (fe.rec.domSelector && typeof document !== "undefined" && document.querySelector) {
+try {
+var nextEl = document.querySelector(fe.rec.domSelector);
+if (nextEl && nextEl !== curEl) {
+fe.rec.elRef = mkRef(nextEl);
+if (fe.rule === "eq" || fe.rule === "unlimited_max") writeHitValue(fe.rec, fe.valStr, true);
+fe.rebinds = (fe.rebinds || 0) + 1;
+fe.status = "enforcing";
+return true;
+}
+} catch (_) {}
+}
+return false;
+}
+if (fe.rec.kind !== "js") return false;
 var curObj = fe.rec.objRef ? fe.rec.objRef.deref() : null;
 var resolved = resolveJsPathFromWindow(fe.localId);
 if (!resolved || !resolved.obj) return false;
 if (curObj && curObj === resolved.obj) return false;
+if (fe.trapInstalled && curObj) {
+try { restoreJsPropertyHook(fe); } catch (_) {}
+}
 fe.rec.objRef = mkRef(resolved.obj);
 fe.rec.key = resolved.key;
 fe.trapInstalled = false;
-if (fe.rule === "eq") writeHitValue(fe.rec, fe.valStr, true);
+if (fe.rule === "eq" || fe.rule === "unlimited_max") writeHitValue(fe.rec, fe.valStr, true);
 installJsPropertyHook(fe.localId, resolved.obj, resolved.key, fe);
+fe.rebinds = (fe.rebinds || 0) + 1;
 fe.status = "enforcing";
 return true;
 }
@@ -2715,8 +2760,9 @@ var nowB = origDateNow();
 if (nowB - burstFrameStart >= 16) {
 burstFrameStart = nowB;
 burstFrameCount = 0;
+burstFrameCpuMs = 0;
 }
-if (burstFrameCount >= 6) return;
+if (burstFrameCount >= 6 || burstFrameCpuMs >= 2.5) return;
 burstFrameCount++;
 if (typeof MessageChannel === "function") {
 if (!burstChannel) {
@@ -2725,8 +2771,10 @@ burstChannel = new MessageChannel();
 burstChannel.port1.onmessage = function() {
 burstPending = false;
 if (frozenMap.size > 0) {
+var t0b = origDateNow();
 var stillFight = enforceSingleBinaryPass();
-if (stillFight && freezeStrength >= 2) scheduleBurstPass();
+burstFrameCpuMs += Math.max(0.2, origDateNow() - t0b);
+if (stillFight && freezeStrength >= 2 && burstFrameCpuMs < 2.5) scheduleBurstPass();
 }
 };
 } catch (_) { burstChannel = null; }
@@ -2745,16 +2793,24 @@ if (frozenMap.size > 0) enforceSingleBinaryPass();
 }
 }
 function enforceBinaryFreezes() {
-lastEnforceTickMs = origDateNow();
+var nowE = origDateNow();
+lastEnforceTickMs = nowE;
 if (frozenMap.size === 0) {
 stopFreezeLoops();
 return;
 }
 if (freezeStrength >= 1) {
 frozenMap.forEach(function(fe) {
-if (fe.rec && fe.rec.kind === "js" && fe.rec.id && fe.rec.id.indexOf("js:") === 0) {
+if (!fe.rec) return;
+if (fe.rec.kind === "js" && fe.rec.id && fe.rec.id.indexOf("js:") === 0) {
 var liveO = fe.rec.objRef ? fe.rec.objRef.deref() : null;
-if (!liveO) tryRebindFrozenJs(fe);
+if (!liveO || (nowE - (fe.lastRebindCheckMs || 0)) >= 250) {
+fe.lastRebindCheckMs = nowE;
+tryRebindFrozenJs(fe);
+}
+} else if (fe.rec.kind === "dom" && (nowE - (fe.lastRebindCheckMs || 0)) >= 250) {
+fe.lastRebindCheckMs = nowE;
+tryRebindFrozenJs(fe);
 }
 });
 }
@@ -2843,10 +2899,7 @@ var lk0 = readLiveXorKey(rec, null);
 if (lk0.ok) curInit = ((curInit | 0) ^ (lk0.key | 0)) | 0;
 }
 ownerEntry.backingVal = (ownerEntry.rule === "eq") ? ownerEntry.parsedVal : curInit;
-Object.defineProperty(obj, key, {
-configurable: true,
-enumerable: chainDesc ? (chainDesc.enumerable !== false) : true,
-get: function() {
+var trapGetFn = function() {
 var feNow = frozenMap.get(localId);
 var teNow = traceMap.get(localId);
 var holder = feNow || teNow || ownerEntry;
@@ -2883,8 +2936,8 @@ var lkG3 = readLiveXorKey(rec, null);
 if (lkG3.ok) return ((valOut | 0) ^ (lkG3.key | 0)) | 0;
 }
 return valOut;
-},
-set: function(attemptedRaw) {
+};
+var trapSetFn = function(attemptedRaw) {
 var feNow = frozenMap.get(localId);
 var teNow = traceMap.get(localId);
 var holder = feNow || teNow || ownerEntry;
@@ -2922,8 +2975,15 @@ if (teNow) teNow.backingVal = attempted;
 if (holder.origSet) {
 try { holder.origSet.call(this, attemptedRaw); } catch (_) {}
 }
-}
+};
+Object.defineProperty(obj, key, {
+configurable: true,
+enumerable: chainDesc ? (chainDesc.enumerable !== false) : true,
+get: trapGetFn,
+set: trapSetFn
 });
+ownerEntry.trapGetFn = trapGetFn;
+ownerEntry.trapSetFn = trapSetFn;
 ownerEntry.trapInstalled = true;
 ownerEntry.mode = isAccessor ? "accessor-trap" : "trap";
 return true;
@@ -3193,7 +3253,9 @@ mode: fe.mode,
 rule: fe.rule || "eq",
 blocked: fe.blocked,
 rate: fe.ratePerSec || 0,
-status: fe.status
+rebinds: fe.rebinds || 0,
+status: fe.status,
+authorityHint: fe.status === "externally_restored" ? "externally_restored" : (fe.status === "fighting" ? "local_loop_fighting" : (fe.status === "detached" ? "detached" : "local_locked"))
 };
 });
 return out;
@@ -5754,10 +5816,23 @@ if (!isForThisFrame(cmd.id)) return { ok: false, skippedFrame: true };
 var localW = stripOwnFramePrefix(cmd.id);
 var recW = watchRefs.get(localW);
 if (!recW) return { ok: false, error: "Entry not found in frame" };
+var prevRdW = readHitCurrent(recW);
 lastWriteOverflowWarn = "";
 var okW = writeHitValue(recW, cmd.val);
 var rdW = readHitCurrent(recW);
-return { ok: okW, frameId: FRAME_ID, val: formatVal(rdW.val, recW.dt), overflowWarn: lastWriteOverflowWarn };
+if (okW && prevRdW.ok) pushCeWriteHistory([{ id: localW, prevVal: String(prevRdW.val), newVal: String(cmd.val) }]);
+return { ok: okW, frameId: FRAME_ID, val: formatVal(rdW.val, recW.dt), undoDepth: _ceWriteHistory.length, overflowWarn: lastWriteOverflowWarn };
+}
+if (cmd.op === "undoLastWrite") {
+if (!_ceWriteHistory.length) return { ok: false, frameId: FRAME_ID, error: "No write history to undo" };
+var lastTx = _ceWriteHistory.pop();
+var restoredCnt = 0;
+for (var ui = lastTx.entries.length - 1; ui >= 0; ui--) {
+var ue = lastTx.entries[ui];
+var uRec = watchRefs.get(ue.id);
+if (uRec && writeHitValue(uRec, ue.prevVal, true)) restoredCnt++;
+}
+return { ok: restoredCnt > 0, frameId: FRAME_ID, restored: restoredCnt, undoDepth: _ceWriteHistory.length };
 }
 if (cmd.op === "hexDump") {
 if (!isForThisFrame(cmd.id)) return { ok: false, skippedFrame: true };

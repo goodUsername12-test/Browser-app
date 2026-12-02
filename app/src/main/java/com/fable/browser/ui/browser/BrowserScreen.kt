@@ -546,6 +546,9 @@ fun BrowserScreen(
         }
 
         if (settings.timeScaleEnabled && settings.timeScaleShowHud) {
+            val speedPaused by viewModel.timeScalePaused.collectAsStateWithLifecycle()
+            val speedSmooth by viewModel.timeScaleSmooth.collectAsStateWithLifecycle()
+            val speedFrameThrottle by viewModel.timeScaleFrameThrottle.collectAsStateWithLifecycle()
             com.fable.browser.ui.components.DraggableWebsiteSpeedPanel(
                 tenths = settings.timeScaleMultiplierTenths,
                 scalePct = settings.timeScalePanelScalePct,
@@ -559,6 +562,13 @@ fun BrowserScreen(
                 onPositionChangeFinished = viewModel::setTimeScalePanelPosition,
                 onToggleExpanded = { viewModel.setTimeScalePanelExpanded(!settings.timeScalePanelExpanded) },
                 onTurnOff = { viewModel.setTimeScaleEnabled(false) },
+                paused = speedPaused,
+                smooth = speedSmooth,
+                frameThrottle = speedFrameThrottle,
+                onTogglePaused = viewModel::toggleTimeScalePaused,
+                onStepFrame = { viewModel.stepTimeScaleFrame(16.667) },
+                onToggleSmooth = viewModel::toggleTimeScaleSmooth,
+                onToggleFrameThrottle = viewModel::toggleTimeScaleFrameThrottle,
                 modifier = Modifier
                     .fillMaxSize()
                     .statusBarsPadding()

@@ -1198,13 +1198,17 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
                 return true
             }
 
-            override fun applyTimeScale(enabled: Boolean, rate: Float, css: Boolean, media: Boolean, workers: Boolean) {
+            override fun applyTimeScale(enabled: Boolean, rate: Float, css: Boolean, media: Boolean, workers: Boolean, paused: Boolean, stepMs: Double, smooth: Boolean, frameThrottle: Boolean) {
                 val script = com.fable.browser.engine.WebsiteSpeedEngine.buildLiveUpdateScript(
                     enabled = enabled,
                     rate = rate,
                     applyCss = css,
                     applyMedia = media,
-                    applyWorkers = workers
+                    applyWorkers = workers,
+                    paused = paused,
+                    stepMs = stepMs,
+                    smooth = smooth,
+                    frameThrottle = frameThrottle
                 )
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     runCatching {

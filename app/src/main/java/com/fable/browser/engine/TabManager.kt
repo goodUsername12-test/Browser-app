@@ -219,7 +219,11 @@ class TabManager @Inject constructor(
         tenths: Int,
         css: Boolean = settings.timeScaleCssAnimations,
         media: Boolean = settings.timeScaleMedia,
-        workers: Boolean = settings.timeScaleWorkers
+        workers: Boolean = settings.timeScaleWorkers,
+        paused: Boolean = false,
+        stepMs: Double = 0.0,
+        smooth: Boolean = false,
+        frameThrottle: Boolean = false
     ) {
         val clampedTenths = WebsiteSpeedEngine.clampTenths(tenths)
         val next = settings.copy(
@@ -230,15 +234,39 @@ class TabManager @Inject constructor(
             timeScaleWorkers = workers
         )
         settings = next
-        pushTimeScaleToAllTabs(next, force = true)
+        pushTimeScaleToAllTabs(
+            updated = next,
+            force = true,
+            paused = enabled && paused,
+            stepMs = if (enabled && paused) stepMs else 0.0,
+            smooth = enabled && smooth,
+            frameThrottle = enabled && frameThrottle
+        )
     }
 
-    private fun pushTimeScaleToAllTabs(updated: Settings, force: Boolean = false) {
-        val key = "${updated.timeScaleEnabled}:${updated.timeScaleMultiplierTenths}:${updated.timeScaleCssAnimations}:${updated.timeScaleMedia}:${updated.timeScaleWorkers}"
-        if (!force && key == lastAppliedTimeScaleKey) return
+    private fun pushTimeScaleToAllTabs(
+        updated: Settings,
+        force: Boolean = false,
+        paused: Boolean = false,
+        stepMs: Double = 0.0,
+        smooth: Boolean = false,
+        frameThrottle: Boolean = false
+    ) {
+        val key = "${updated.timeScaleEnabled}:${updated.timeScaleMultiplierTenths}:${updated.timeScaleCssAnimations}:${updated.timeScaleMedia}:${updated.timeScaleWorkers}:$paused:$smooth:$frameThrottle"
+        if (!force && stepMs <= 0.0 && key == lastAppliedTimeScaleKey) return
         lastAppliedTimeScaleKey = key
         if (updated.timeScaleEnabled) timeScaleEverEnabled = true
-        proxyConfig.broadcastTimeScaleUpdate(updated)
+        proxyConfig.broadcastTimeScaleLiveValues(
+            enabled = updated.timeScaleEnabled,
+            tenths = updated.timeScaleMultiplierTenths,
+            css = updated.timeScaleCssAnimations,
+            media = updated.timeScaleMedia,
+            workers = updated.timeScaleWorkers,
+            paused = paused,
+            stepMs = stepMs,
+            smooth = smooth,
+            frameThrottle = frameThrottle
+        )
         val rate = updated.timeScaleRate
         _tabs.value.forEach { t ->
             if (t.isHybridBlink.value || t.retainedBlinkView != null) {
@@ -249,7 +277,11 @@ class TabManager @Inject constructor(
                         rate = rate,
                         css = updated.timeScaleCssAnimations,
                         media = updated.timeScaleMedia,
-                        workers = updated.timeScaleWorkers
+                        workers = updated.timeScaleWorkers,
+                        paused = paused,
+                        stepMs = stepMs,
+                        smooth = smooth,
+                        frameThrottle = frameThrottle
                     )
                 } else {
                     t.retainedBlinkView?.let { wv ->
@@ -258,7 +290,11 @@ class TabManager @Inject constructor(
                             rate = rate,
                             applyCss = updated.timeScaleCssAnimations,
                             applyMedia = updated.timeScaleMedia,
-                            applyWorkers = updated.timeScaleWorkers
+                            applyWorkers = updated.timeScaleWorkers,
+                            paused = paused,
+                            stepMs = stepMs,
+                            smooth = smooth,
+                            frameThrottle = frameThrottle
                         )
                         if (script.isNotBlank()) {
                             mainLooperHandler.post { runCatching { wv.evaluateJavascript(script, null) } }

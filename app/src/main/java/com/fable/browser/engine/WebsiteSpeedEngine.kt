@@ -131,42 +131,53 @@ object WebsiteSpeedEngine {
         rate: Float,
         applyCss: Boolean = true,
         applyMedia: Boolean = true,
-        applyWorkers: Boolean = true
+        applyWorkers: Boolean = true,
+        paused: Boolean = false,
+        smooth: Boolean = false,
+        frameThrottle: Boolean = false
     ): String {
         val safeRate = formatDecimal(clampRate(rate))
         val ch = CHANNEL_ID
         return """
         (function() {
             var ch = "$ch";
-            function dispatchCtrl(win, r, c, m, k) {
+            function dispatchCtrl(win, r, c, m, k, p, step, sm, ft) {
                 var ack = { ok: false };
+                var payload = { r: r, c: c, m: m, k: k, p: !!p, step: Number(step) || 0, sm: !!sm, ft: !!ft, a: ack };
                 try {
-                    var ev = new win.CustomEvent(ch, { detail: { r: r, c: c, m: m, k: k, a: ack } });
+                    var ev = new win.CustomEvent(ch, { detail: payload });
                     win.dispatchEvent(ev);
                 } catch (_) {
                     try {
                         var ev2 = win.document.createEvent("CustomEvent");
-                        ev2.initCustomEvent(ch, false, false, { r: r, c: c, m: m, k: k, a: ack });
+                        ev2.initCustomEvent(ch, false, false, payload);
                         win.dispatchEvent(ev2);
                     } catch (__) {}
                 }
                 return ack.ok;
             }
-            if (dispatchCtrl(window, $safeRate, $applyCss, $applyMedia, $applyWorkers)) {
+            if (dispatchCtrl(window, $safeRate, $applyCss, $applyMedia, $applyWorkers, $paused, 0, $smooth, $frameThrottle)) {
                 return;
             }
             function installIn(win) {
                 if (!win) return;
-                if (dispatchCtrl(win, $safeRate, $applyCss, $applyMedia, $applyWorkers)) return;
+                if (dispatchCtrl(win, $safeRate, $applyCss, $applyMedia, $applyWorkers, $paused, 0, $smooth, $frameThrottle)) return;
                 var clamp = function(v) {
                     var n = Number(v);
                     if (!Number.isFinite(n)) return 1.0;
                     return Math.max(0.1, Math.min(300.0, n));
                 };
                 var curRate = clamp($safeRate);
+                var targetRate = curRate;
+                var rampStartRate = curRate;
+                var rampStartReal = 0;
+                var rampDurMs = 180.0;
                 var optCss = $applyCss;
                 var optMedia = $applyMedia;
                 var optWorkers = $applyWorkers;
+                var isPaused = $paused;
+                var optSmooth = $smooth;
+                var optFrameThrottle = $frameThrottle;
 
                 var origFnToStr = win.Function.prototype.toString;
                 var sigMap = new win.WeakMap();
@@ -234,11 +245,30 @@ object WebsiteSpeedEngine {
                 var stepDate = null;
                 var clockReadInTick = false;
 
+                function advanceSmoothRamp(nowP, nowD) {
+                    if (!optSmooth || isPaused || curRate === targetRate) return;
+                    var elapsed = nowP - rampStartReal;
+                    var t = Math.max(0, Math.min(1, elapsed / rampDurMs));
+                    var eased = 1 - Math.pow(1 - t, 3);
+                    var nextRate = clamp(rampStartRate + (targetRate - rampStartRate) * eased);
+                    virtPerfAnchor = virtPerfAnchor + (nowP - realPerfAnchor) * curRate;
+                    realPerfAnchor = nowP;
+                    virtDateAnchor = virtDateAnchor + (nowD - realDateAnchor) * curRate;
+                    realDateAnchor = nowD;
+                    curRate = t >= 1 ? targetRate : nextRate;
+                }
+
                 function rawVirtPerf() {
-                    return virtPerfAnchor + (origPerfNow() - realPerfAnchor) * curRate;
+                    if (isPaused) return virtPerfAnchor;
+                    var nowP = origPerfNow();
+                    if (optSmooth && curRate !== targetRate) advanceSmoothRamp(nowP, origDateNow());
+                    return virtPerfAnchor + (nowP - realPerfAnchor) * curRate;
                 }
                 function rawVirtDate() {
-                    return Math.floor(virtDateAnchor + (origDateNow() - realDateAnchor) * curRate);
+                    if (isPaused) return Math.floor(virtDateAnchor);
+                    var nowD = origDateNow();
+                    if (optSmooth && curRate !== targetRate) advanceSmoothRamp(origPerfNow(), nowD);
+                    return Math.floor(virtDateAnchor + (nowD - realDateAnchor) * curRate);
                 }
                 function virtPerf() {
                     clockReadInTick = true;
@@ -253,7 +283,7 @@ object WebsiteSpeedEngine {
                     return lastExposedDate;
                 }
 
-                // 1. Performance.prototype.now (preserves prototype placement so performance has no suspicious own property)
+                // 1. Performance.prototype.now
                 var wrappedPerfNow = mask(function now() { return virtPerf(); }, origPerfNowRaw, "now");
                 try {
                     if (perfProto && typeof perfProto.now === "function") {
@@ -281,7 +311,27 @@ object WebsiteSpeedEngine {
                     } catch (__) {}
                 }
 
-                // 2. Date & Date.now (full Proxy preserving instanceof, constructor parity, Date.parse/UTC, native toString)
+                // 1b. DocumentTimeline.prototype.currentTime consistency
+                try {
+                    if (win.DocumentTimeline && win.DocumentTimeline.prototype) {
+                        var tlDesc = win.Object.getOwnPropertyDescriptor(win.DocumentTimeline.prototype, "currentTime");
+                        if (tlDesc && typeof tlDesc.get === "function" && tlDesc.configurable) {
+                            var origTlGet = tlDesc.get;
+                            var wrappedTlGet = mask(function currentTime() {
+                                var raw = origTlGet.call(this);
+                                if (typeof raw !== "number" || !Number.isFinite(raw)) return raw;
+                                return virtPerf();
+                            }, origTlGet, "get currentTime");
+                            win.Object.defineProperty(win.DocumentTimeline.prototype, "currentTime", {
+                                get: wrappedTlGet,
+                                enumerable: tlDesc.enumerable,
+                                configurable: true
+                            });
+                        }
+                    }
+                } catch (_) {}
+
+                // 2. Date & Date.now (Proxy preserving instanceof, constructor parity, Date.parse/UTC, native toString)
                 var wrappedDateNow = mask(function now() { return virtDate(); }, OrigDate.now, "now");
                 try {
                     var WrappedDate = new win.Proxy(OrigDate, {
@@ -313,7 +363,7 @@ object WebsiteSpeedEngine {
                     try { OrigDate.now = wrappedDateNow; } catch (__) {}
                 }
 
-                // 3. Event.prototype.timeStamp consistency (low-overhead getter)
+                // 3. Event.prototype.timeStamp consistency
                 try {
                     if (win.Event && win.Event.prototype) {
                         var tsDesc = win.Object.getOwnPropertyDescriptor(win.Event.prototype, "timeStamp");
@@ -326,7 +376,7 @@ object WebsiteSpeedEngine {
                                 if (typeof raw !== "number" || !Number.isFinite(raw)) return raw;
                                 var nowReal = origPerfNow();
                                 var out = (Math.abs(nowReal - raw) < 60000)
-                                    ? Math.max(0, virtPerfAnchor + (raw - realPerfAnchor) * curRate)
+                                    ? Math.max(0, virtPerfAnchor + (raw - realPerfAnchor) * (isPaused ? 0 : curRate))
                                     : raw;
                                 evTsCache.set(this, out);
                                 return out;
@@ -340,7 +390,43 @@ object WebsiteSpeedEngine {
                     }
                 } catch (_) {}
 
-                // 4. Live-rescheduling setTimeout / setInterval (0.1x to 300x, frame-budgeted bursts)
+                // 3b. BaseAudioContext.prototype.currentTime monotonic scaling (when optMedia enabled)
+                try {
+                    var AudioCtxProto = (win.BaseAudioContext && win.BaseAudioContext.prototype)
+                        ? win.BaseAudioContext.prototype
+                        : ((win.AudioContext && win.AudioContext.prototype) ? win.AudioContext.prototype : null);
+                    if (AudioCtxProto) {
+                        var acDesc = win.Object.getOwnPropertyDescriptor(AudioCtxProto, "currentTime");
+                        if (acDesc && typeof acDesc.get === "function" && acDesc.configurable) {
+                            var origAcGet = acDesc.get;
+                            var acStates = new win.WeakMap();
+                            var wrappedAcGet = mask(function currentTime() {
+                                var raw = origAcGet.call(this);
+                                if (typeof raw !== "number" || !Number.isFinite(raw)) return raw;
+                                var st = acStates.get(this);
+                                if (!st) {
+                                    st = { r: raw, v: raw };
+                                    acStates.set(this, st);
+                                    return raw;
+                                }
+                                var dt = raw - st.r;
+                                if (dt > 0) {
+                                    var mult = isPaused ? 0 : (optMedia ? curRate : 1.0);
+                                    st.v += dt * mult;
+                                    st.r = raw;
+                                }
+                                return st.v;
+                            }, origAcGet, "get currentTime");
+                            win.Object.defineProperty(AudioCtxProto, "currentTime", {
+                                get: wrappedAcGet,
+                                enumerable: acDesc.enumerable,
+                                configurable: true
+                            });
+                        }
+                    }
+                } catch (_) {}
+
+                // 4. Live-rescheduling & pause/step-aware setTimeout / setInterval (0.1x to 300x, frame-budgeted bursts)
                 var nextTid = 1;
                 var timeouts = new win.Map();
                 var intervals = new win.Map();
@@ -358,10 +444,11 @@ object WebsiteSpeedEngine {
                         origCT(entry.nid);
                         entry.nid = null;
                     }
+                    if (isPaused) return;
                     var remVirt = entry.virtFire - rawVirtPerf();
                     var realDelay = remVirt <= 0 ? 0 : Math.min(2147483000, Math.max(0, Math.round(remVirt / curRate)));
                     entry.nid = origST(function() {
-                        if (!timeouts.has(entry.id)) return;
+                        if (!timeouts.has(entry.id) || isPaused) return;
                         var left = entry.virtFire - rawVirtPerf();
                         if (left > 1.5 && curRate < 1.0) {
                             scheduleTimeout(entry);
@@ -377,14 +464,15 @@ object WebsiteSpeedEngine {
                         origCT(entry.nid);
                         entry.nid = null;
                     }
+                    if (isPaused) return;
                     var remVirt = entry.virtNext - rawVirtPerf();
                     var realDelay = remVirt <= 0 ? 0 : Math.min(2147483000, Math.max(0, Math.round(remVirt / curRate)));
                     entry.nid = origST(function() {
-                        if (!intervals.has(entry.id)) return;
+                        if (!intervals.has(entry.id) || isPaused) return;
                         var t0 = origPerfNow();
                         var steps = 0;
                         var maxSteps = curRate > 1.0 ? Math.min(64, Math.ceil(curRate)) : 1;
-                        while (intervals.has(entry.id) && steps < maxSteps) {
+                        while (intervals.has(entry.id) && !isPaused && steps < maxSteps) {
                             var nowV = rawVirtPerf();
                             if (nowV + 0.5 < entry.virtNext) break;
                             entry.virtNext += entry.ivVirt;
@@ -392,7 +480,7 @@ object WebsiteSpeedEngine {
                             invokeCb(entry.fn, entry.args);
                             if (origPerfNow() - t0 > 9.0) break;
                         }
-                        if (intervals.has(entry.id)) {
+                        if (intervals.has(entry.id) && !isPaused) {
                             var nowV2 = rawVirtPerf();
                             if (entry.virtNext < nowV2 - entry.ivVirt * 16) {
                                 entry.virtNext = nowV2 + entry.ivVirt;
@@ -400,6 +488,25 @@ object WebsiteSpeedEngine {
                             scheduleInterval(entry);
                         }
                     }, realDelay);
+                }
+
+                function flushDueTimersForStep(nowV) {
+                    var dueT = [];
+                    timeouts.forEach(function(e) { if (e.virtFire <= nowV + 0.5) dueT.push(e); });
+                    for (var i = 0; i < dueT.length; i++) {
+                        var te = dueT[i];
+                        if (!timeouts.has(te.id)) continue;
+                        timeouts.delete(te.id);
+                        try { invokeCb(te.fn, te.args); } catch (_) {}
+                    }
+                    var dueI = [];
+                    intervals.forEach(function(e) { if (e.virtNext <= nowV + 0.5) dueI.push(e); });
+                    for (var j = 0; j < dueI.length; j++) {
+                        var ie = dueI[j];
+                        if (!intervals.has(ie.id)) continue;
+                        ie.virtNext = nowV + ie.ivVirt;
+                        try { invokeCb(ie.fn, ie.args); } catch (_) {}
+                    }
                 }
 
                 win.setTimeout = mask(function setTimeout(fn, delay) {
@@ -456,29 +563,65 @@ object WebsiteSpeedEngine {
                     }, origCICRaw, "cancelIdleCallback");
                 }
 
-                // 6. Smart requestAnimationFrame (budgeted virtual sub-stepping for >1x + smooth dt / frame-counter throttle for <1x)
+                // 6. Smart requestAnimationFrame (budgeted virtual sub-stepping for >1x + strict frame-throttle for <1x + Pause/Single-Step)
+                var dispatchSingleRafStep = null;
+                var resumeRafPump = null;
                 if (origRAF && origCAF) {
                     var nextRafId = 1;
                     var rafQueue = new win.Map();
                     var cancelledInFrame = new win.Set();
                     var pumpId = null;
-                    var lastRealRaf = origPerfNow();
                     var slowCarry = 0;
                     var cbUsesClockHint = true;
 
                     function ensurePump() {
-                        if (pumpId === null && rafQueue.size > 0) {
+                        if (!isPaused && pumpId === null && rafQueue.size > 0) {
                             pumpId = origRAF(onVsync);
                         }
                     }
+                    resumeRafPump = ensurePump;
+
+                    function runRafBatch(sp, sd) {
+                        if (rafQueue.size === 0) return { anyClock: false, anyArg: false };
+                        var batch = Array.from(rafQueue.entries());
+                        rafQueue.clear();
+                        cancelledInFrame.clear();
+                        stepPerf = Math.max(lastExposedPerf, sp);
+                        stepDate = Math.max(lastExposedDate, sd);
+                        var anyClock = false;
+                        var anyArg = false;
+                        try {
+                            var ts = virtPerf();
+                            for (var i = 0; i < batch.length; i++) {
+                                var bid = batch[i][0];
+                                var cb = batch[i][1];
+                                if (cancelledInFrame.has(bid)) continue;
+                                if (cb.length > 0) anyArg = true;
+                                clockReadInTick = false;
+                                try {
+                                    cb(ts);
+                                } catch (err) {
+                                    origST(function() { throw err; }, 0);
+                                }
+                                if (clockReadInTick) anyClock = true;
+                            }
+                        } finally {
+                            stepPerf = null;
+                            stepDate = null;
+                            cancelledInFrame.clear();
+                        }
+                        return { anyClock: anyClock, anyArg: anyArg };
+                    }
+
+                    dispatchSingleRafStep = function(sp, sd) {
+                        runRafBatch(sp, sd);
+                    };
 
                     function onVsync() {
                         pumpId = null;
-                        if (rafQueue.size === 0) return;
-                        var realNow = origPerfNow();
-                        lastRealRaf = realNow;
+                        if (isPaused || rafQueue.size === 0) return;
 
-                        if (curRate < 1.0 && !cbUsesClockHint) {
+                        if (curRate < 1.0 && (optFrameThrottle || !cbUsesClockHint)) {
                             slowCarry += curRate;
                             if (slowCarry < 1.0) {
                                 ensurePump();
@@ -502,39 +645,17 @@ object WebsiteSpeedEngine {
                         var anyArg = false;
 
                         for (var step = 1; step <= targetSteps; step++) {
-                            if (rafQueue.size === 0) break;
-                            var batch = Array.from(rafQueue.entries());
-                            rafQueue.clear();
-                            cancelledInFrame.clear();
+                            if (isPaused || rafQueue.size === 0) break;
                             var frac = step / targetSteps;
                             var sp = step === targetSteps ? endP : (startP + (endP - startP) * frac);
                             var sd = step === targetSteps ? endD : Math.floor(startD + (endD - startD) * frac);
-                            stepPerf = Math.max(lastExposedPerf, sp);
-                            stepDate = Math.max(lastExposedDate, sd);
-                            try {
-                                var ts = virtPerf();
-                                for (var i = 0; i < batch.length; i++) {
-                                    var bid = batch[i][0];
-                                    var cb = batch[i][1];
-                                    if (cancelledInFrame.has(bid)) continue;
-                                    if (cb.length > 0) anyArg = true;
-                                    clockReadInTick = false;
-                                    try {
-                                        cb(ts);
-                                    } catch (err) {
-                                        origST(function() { throw err; }, 0);
-                                    }
-                                    if (clockReadInTick) anyClock = true;
-                                }
-                            } finally {
-                                stepPerf = null;
-                                stepDate = null;
-                                cancelledInFrame.clear();
-                            }
+                            var stInfo = runRafBatch(sp, sd);
+                            if (stInfo.anyClock) anyClock = true;
+                            if (stInfo.anyArg) anyArg = true;
                             if (step < targetSteps && (origPerfNow() - cpuStart) > 9.5) break;
                         }
-                        cbUsesClockHint = anyArg || anyClock;
-                        if (rafQueue.size > 0) ensurePump();
+                        cbUsesClockHint = anyClock || (!optFrameThrottle && anyArg);
+                        if (!isPaused && rafQueue.size > 0) ensurePump();
                     }
 
                     win.requestAnimationFrame = mask(function requestAnimationFrame(cb) {
@@ -555,8 +676,9 @@ object WebsiteSpeedEngine {
                     }, origCAFRaw, "cancelAnimationFrame");
                 }
 
-                // 7. CSS Animations, Transitions & Web Animations API (private WeakMap, zero DOM properties)
+                // 7. CSS Animations, Transitions & Web Animations API (pause/step aware, private WeakMaps)
                 var animBase = new win.WeakMap();
+                var pausedAnims = new win.WeakSet();
                 function syncAnim(anim) {
                     if (!anim) return;
                     try {
@@ -564,6 +686,16 @@ object WebsiteSpeedEngine {
                         if (typeof base !== "number") {
                             base = (typeof anim.playbackRate === "number" && anim.playbackRate !== 0) ? anim.playbackRate : 1.0;
                             animBase.set(anim, base);
+                        }
+                        if (isPaused && optCss) {
+                            if (anim.playState === "running") {
+                                try { anim.pause(); pausedAnims.add(anim); } catch (_) {}
+                            }
+                            return;
+                        }
+                        if (!isPaused && pausedAnims.has(anim)) {
+                            pausedAnims.delete(anim);
+                            try { anim.play(); } catch (_) {}
                         }
                         var target = optCss ? (base * curRate) : base;
                         if (anim.playbackRate !== target) {
@@ -580,6 +712,18 @@ object WebsiteSpeedEngine {
                         if (win.document && typeof win.document.getAnimations === "function") {
                             var list = win.document.getAnimations();
                             for (var i = 0; i < list.length; i++) syncAnim(list[i]);
+                        }
+                    } catch (_) {}
+                }
+                function stepAllAnims(deltaMs) {
+                    try {
+                        if (!optCss || !win.document || typeof win.document.getAnimations !== "function") return;
+                        var list = win.document.getAnimations();
+                        for (var i = 0; i < list.length; i++) {
+                            var a = list[i];
+                            if (a && typeof a.currentTime === "number") {
+                                try { a.currentTime = a.currentTime + deltaMs; } catch (_) {}
+                            }
                         }
                     } catch (_) {}
                 }
@@ -601,9 +745,10 @@ object WebsiteSpeedEngine {
                     }
                 } catch (_) {}
 
-                // 8. HTML5 Video & Audio + Web Audio AudioBufferSourceNode (private WeakMaps)
+                // 8. HTML5 Video & Audio + Web Audio AudioBufferSourceNode (pause aware, private WeakMaps)
                 var mediaBase = new win.WeakMap();
                 var syncingMedia = new win.WeakSet();
+                var pausedMedia = new win.WeakSet();
                 function syncMedia(el) {
                     if (!el) return;
                     try {
@@ -611,6 +756,16 @@ object WebsiteSpeedEngine {
                         if (typeof base !== "number") {
                             base = (typeof el.playbackRate === "number" && el.playbackRate > 0) ? el.playbackRate : 1.0;
                             mediaBase.set(el, base);
+                        }
+                        if (isPaused && optMedia) {
+                            if (!el.paused) {
+                                try { el.pause(); pausedMedia.add(el); } catch (_) {}
+                            }
+                            return;
+                        }
+                        if (!isPaused && pausedMedia.has(el)) {
+                            pausedMedia.delete(el);
+                            try { var pr = el.play(); if (pr && pr.catch) pr.catch(function(){}); } catch (_) {}
                         }
                         var rawTarget = optMedia ? (base * curRate) : base;
                         var clamped = Math.max(0.0625, Math.min(16.0, rawTarget));
@@ -638,7 +793,7 @@ object WebsiteSpeedEngine {
                             base = (typeof node.playbackRate.value === "number" && node.playbackRate.value > 0) ? node.playbackRate.value : 1.0;
                             audioBase.set(node, base);
                         }
-                        var target = Math.max(0.1, Math.min(16.0, optMedia ? (base * curRate) : base));
+                        var target = isPaused ? 0.0001 : Math.max(0.1, Math.min(16.0, optMedia ? (base * curRate) : base));
                         node.playbackRate.value = target;
                     } catch (_) {}
                 }
@@ -726,7 +881,7 @@ object WebsiteSpeedEngine {
                     }, true);
                 } catch (_) {}
 
-                // 9. Stealth Classic Web Worker propagation (up to 300x, private token key, stops message leak)
+                // 9. Stealth Classic Web Worker propagation (reschedulable timers, pause/step, OffscreenCanvas rAF, terminate cleanup)
                 var activeWorkers = new win.Set();
                 try {
                     if (typeof win.Worker === "function") {
@@ -739,24 +894,40 @@ object WebsiteSpeedEngine {
                                 var absUrl = new win.URL(String(scriptURL), win.location.href).href;
                                 var wkKey = JSON.stringify(ch);
                                 var shim =
-                                    "(function(){var K=" + wkKey + ",R=" + curRate +
+                                    "(function(){var K=" + wkKey + ",R=" + curRate + ",P=" + (isPaused ? "true" : "false") +
                                     ",ots=Function.prototype.toString,sm=new WeakMap();" +
                                     "function mk(f,o){if(typeof o==='function'){try{sm.set(f,ots.call(o));}catch(_){}try{Object.defineProperty(f,'name',{value:o.name,configurable:true});}catch(_){}}return f;}" +
                                     "try{var wt=function toString(){return sm.has(this)?sm.get(this):ots.call(this);};mk(wt,ots);Object.defineProperty(Function.prototype,'toString',{value:wt,configurable:true,writable:true});}catch(_){}" +
-                                    "var op=performance.now.bind(performance),OD=Date,od=OD.now.bind(OD),ra=op(),va=ra,da=od(),vda=da," +
-                                    "ost=setTimeout.bind(self),oct=clearTimeout.bind(self),osi=setInterval.bind(self),oci=clearInterval.bind(self)," +
-                                    "ostR=setTimeout,osiR=setInterval;" +
-                                    "function vp(){return va+(op()-ra)*R;}function vd(){return Math.floor(vda+(od()-da)*R);}" +
+                                    "var op=performance.now.bind(performance),OD=Date,od=OD.now.bind(OD),ra=op(),va=ra,da=od(),vda=da,lp=ra,ld=da," +
+                                    "ost=setTimeout.bind(self),oct=clearTimeout.bind(self),oci=clearInterval.bind(self)," +
+                                    "ostR=setTimeout,osiR=setInterval,tid=1,tmap=new Map(),imap=new Map();" +
+                                    "function rvp(){return P?va:(va+(op()-ra)*R);}function rvd(){return P?Math.floor(vda):Math.floor(vda+(od()-da)*R);}" +
+                                    "function vp(){var v=rvp();if(v>lp)lp=v;return lp;}function vd(){var v=rvd();if(v>ld)ld=v;return ld;}" +
                                     "try{performance.now=mk(function now(){return vp();},performance.now);}catch(_){}" +
                                     "var wdn=mk(function now(){return vd();},OD.now);" +
                                     "try{var wd=new Proxy(OD,{construct:function(t,a,nt){return Reflect.construct(t,(!a||!a.length)?[vd()]:a,nt);},apply:function(){return new OD(vd()).toString();},get:function(t,p){return p==='now'?wdn:Reflect.get(t,p,t);}});sm.set(wd,ots.call(OD));self.Date=wd;}catch(_){}" +
-                                    "self.setTimeout=mk(function setTimeout(f,d){var a=Array.prototype.slice.call(arguments,2);return ost(function(){if(typeof f==='function')f.apply(self,a);},Math.max(0,Math.round((Number(d)||0)/R)));},ostR);" +
-                                    "self.setInterval=mk(function setInterval(f,d){var a=Array.prototype.slice.call(arguments,2);return osi(function(){if(typeof f==='function')f.apply(self,a);},Math.max(4,Math.round((Number(d)||4)/R)));},osiR);" +
-                                    "self.addEventListener('message',function(e){if(e&&e.data&&typeof e.data==='object'&&e.data[K]!==undefined){e.stopImmediatePropagation();va=vp();ra=op();vda=vd();da=od();R=Math.max(0.1,Math.min(300,Number(e.data[K])||1));}},true);" +
+                                    "function sT(e){if(e.n!==null){oct(e.n);e.n=null;}if(P)return;var rem=e.f-rvp();e.n=ost(function(){if(!tmap.has(e.id)||P)return;tmap.delete(e.id);if(typeof e.fn==='function')e.fn.apply(self,e.a);},rem<=0?0:Math.max(0,Math.round(rem/R)));}" +
+                                    "function sI(e){if(e.n!==null){oct(e.n);e.n=null;}if(P)return;var rem=e.nx-rvp();e.n=ost(function(){if(!imap.has(e.id)||P)return;e.nx+=e.iv;if(typeof e.fn==='function')e.fn.apply(self,e.a);if(imap.has(e.id)&&!P)sI(e);},rem<=0?0:Math.max(0,Math.round(rem/R)));}" +
+                                    "self.setTimeout=mk(function setTimeout(f,d){var a=Array.prototype.slice.call(arguments,2);var id=tid++;var e={id:id,fn:f,a:a,f:rvp()+Math.max(0,Number(d)||0),n:null};tmap.set(id,e);sT(e);return id;},ostR);" +
+                                    "self.clearTimeout=mk(function clearTimeout(id){var e=tmap.get(id);if(e){if(e.n!==null)oct(e.n);tmap.delete(id);}else oct(id);},clearTimeout);" +
+                                    "self.setInterval=mk(function setInterval(f,d){var a=Array.prototype.slice.call(arguments,2);var iv=Math.max(4,Number(d)||4);var id=tid++;var e={id:id,fn:f,a:a,iv:iv,nx:rvp()+iv,n:null};imap.set(id,e);sI(e);return id;},osiR);" +
+                                    "self.clearInterval=mk(function clearInterval(id){var e=imap.get(id);if(e){if(e.n!==null)oct(e.n);imap.delete(id);}else oci(id);},clearInterval);" +
+                                    "if(typeof self.requestAnimationFrame==='function'){var oWraf=self.requestAnimationFrame.bind(self);self.requestAnimationFrame=mk(function requestAnimationFrame(cb){return oWraf(function(){if(!P&&typeof cb==='function')cb(vp());});},self.requestAnimationFrame);}" +
+                                    "self.addEventListener('message',function(e){if(e&&e.data&&typeof e.data==='object'&&e.data[K]!==undefined){e.stopImmediatePropagation();var cfg=e.data[K];va=rvp();ra=op();vda=rvd();da=od();if(typeof cfg==='object'&&cfg){R=Math.max(0.1,Math.min(300,Number(cfg.r)||1));P=!!cfg.p;if(P&&cfg.step>0){va+=cfg.step;vda+=cfg.step;}}else{R=Math.max(0.1,Math.min(300,Number(cfg)||1));P=false;}tmap.forEach(sT);imap.forEach(sI);}},true);" +
                                     "importScripts(" + JSON.stringify(absUrl) + ");})();";
                                 var blobUrl = win.URL.createObjectURL(new win.Blob([shim], { type: "application/javascript" }));
                                 var w = new OrigWorker(blobUrl, options);
                                 activeWorkers.add(w);
+                                try {
+                                    var origTerm = w.terminate;
+                                    if (typeof origTerm === "function") {
+                                        w.terminate = mask(function terminate() {
+                                            activeWorkers.delete(w);
+                                            try { win.URL.revokeObjectURL(blobUrl); } catch (_) {}
+                                            return origTerm.apply(this, arguments);
+                                        }, origTerm, "terminate");
+                                    }
+                                } catch (_) {}
                                 return w;
                             } catch (_) {
                                 return new OrigWorker(scriptURL, options);
@@ -767,34 +938,70 @@ object WebsiteSpeedEngine {
                     }
                 } catch (_) {}
 
-                function setConfig(newRate, css, media, workers) {
-                    var nowP = origPerfNow();
-                    var nowD = origDateNow();
-                    virtPerfAnchor = virtPerfAnchor + (nowP - realPerfAnchor) * curRate;
-                    realPerfAnchor = nowP;
-                    virtDateAnchor = virtDateAnchor + (nowD - realDateAnchor) * curRate;
-                    realDateAnchor = nowD;
-                    curRate = clamp(newRate);
-                    if (typeof css === "boolean") optCss = css;
-                    if (typeof media === "boolean") optMedia = media;
-                    if (typeof workers === "boolean") optWorkers = workers;
-
-                    timeouts.forEach(function(e) { scheduleTimeout(e); });
-                    intervals.forEach(function(e) { scheduleInterval(e); });
-                    syncAllAnims();
-                    syncAllMedia();
-                    syncAllAudio();
+                function postWorkerState(stepMs) {
                     var wkMsg = {};
-                    wkMsg[ch] = curRate;
+                    wkMsg[ch] = { r: targetRate, p: isPaused, step: stepMs || 0 };
                     activeWorkers.forEach(function(w) {
                         try { w.postMessage(wkMsg); } catch (_) {}
                     });
+                }
+
+                function setConfig(newRate, css, media, workers, pausedArg, stepArg, smoothArg, ftArg) {
+                    var nowP = origPerfNow();
+                    var nowD = origDateNow();
+                    if (!isPaused) {
+                        if (optSmooth && curRate !== targetRate) advanceSmoothRamp(nowP, nowD);
+                        virtPerfAnchor = virtPerfAnchor + (nowP - realPerfAnchor) * curRate;
+                        virtDateAnchor = virtDateAnchor + (nowD - realDateAnchor) * curRate;
+                    }
+                    realPerfAnchor = nowP;
+                    realDateAnchor = nowD;
+
+                    var nextRate = clamp(newRate);
+                    if (typeof css === "boolean") optCss = css;
+                    if (typeof media === "boolean") optMedia = media;
+                    if (typeof workers === "boolean") optWorkers = workers;
+                    if (typeof smoothArg === "boolean") optSmooth = smoothArg;
+                    if (typeof ftArg === "boolean") optFrameThrottle = ftArg;
+                    var wasPaused = isPaused;
+                    if (typeof pausedArg === "boolean") isPaused = pausedArg;
+
+                    if (optSmooth && !isPaused && nextRate !== curRate && nextRate !== 1.0) {
+                        rampStartRate = curRate;
+                        targetRate = nextRate;
+                        rampStartReal = nowP;
+                    } else {
+                        curRate = nextRate;
+                        targetRate = nextRate;
+                    }
+
+                    var stepMs = Number(stepArg) || 0;
+                    if (isPaused && stepMs > 0) {
+                        var safeStep = Math.max(1, Math.min(2000, stepMs));
+                        virtPerfAnchor += safeStep;
+                        virtDateAnchor += safeStep;
+                        flushDueTimersForStep(virtPerfAnchor);
+                        stepAllAnims(safeStep);
+                        if (dispatchSingleRafStep) {
+                            dispatchSingleRafStep(virtPerfAnchor, Math.floor(virtDateAnchor));
+                        }
+                        postWorkerState(safeStep);
+                    } else {
+                        timeouts.forEach(function(e) { scheduleTimeout(e); });
+                        intervals.forEach(function(e) { scheduleInterval(e); });
+                        syncAllAnims();
+                        syncAllMedia();
+                        syncAllAudio();
+                        if (wasPaused && !isPaused && resumeRafPump) resumeRafPump();
+                        postWorkerState(0);
+                    }
+
                     // Propagate live changes to same-origin child frames
                     try {
                         for (var i = 0; i < win.frames.length; i++) {
                             try {
                                 var fw = win.frames[i];
-                                if (fw && fw !== win) dispatchCtrl(fw, curRate, optCss, optMedia, optWorkers);
+                                if (fw && fw !== win) dispatchCtrl(fw, nextRate, optCss, optMedia, optWorkers, isPaused, stepMs, optSmooth, optFrameThrottle);
                             } catch (_) {}
                         }
                     } catch (_) {}
@@ -805,7 +1012,7 @@ object WebsiteSpeedEngine {
                     var d = ev && ev.detail;
                     if (!d || typeof d !== "object") return;
                     if (d.a && typeof d.a === "object") d.a.ok = true;
-                    setConfig(d.r, d.c, d.m, d.k);
+                    setConfig(d.r, d.c, d.m, d.k, d.p, d.step, d.sm, d.ft);
                 }, false);
 
                 // Initial immediate sync for pages where engine was installed live without refresh
@@ -831,23 +1038,33 @@ object WebsiteSpeedEngine {
         rate: Float,
         applyCss: Boolean,
         applyMedia: Boolean,
-        applyWorkers: Boolean
+        applyWorkers: Boolean,
+        paused: Boolean = false,
+        stepMs: Double = 0.0,
+        smooth: Boolean = false,
+        frameThrottle: Boolean = false
     ): String {
         val effectiveRate = if (enabled) clampRate(rate) else 1.0f
         val safeRate = formatDecimal(effectiveRate)
+        val safeStep = if (enabled && paused && stepMs.isFinite() && stepMs > 0.0) {
+            String.format(Locale.US, "%.3f", stepMs.coerceIn(1.0, 2000.0))
+        } else {
+            "0"
+        }
         val ch = CHANNEL_ID
-        val bootstrap = if (enabled) buildBootstrapScript(effectiveRate, applyCss, applyMedia, applyWorkers) else ""
+        val bootstrap = if (enabled) buildBootstrapScript(effectiveRate, applyCss, applyMedia, applyWorkers, paused, smooth, frameThrottle) else ""
         return if (enabled) {
             """
             (function() {
                 var ch = "$ch";
                 var ack = { ok: false };
+                var payload = { r: $safeRate, c: $applyCss, m: $applyMedia, k: $applyWorkers, p: $paused, step: $safeStep, sm: $smooth, ft: $frameThrottle, a: ack };
                 try {
-                    window.dispatchEvent(new CustomEvent(ch, { detail: { r: $safeRate, c: $applyCss, m: $applyMedia, k: $applyWorkers, a: ack } }));
+                    window.dispatchEvent(new CustomEvent(ch, { detail: payload }));
                 } catch (_) {
                     try {
                         var ev = document.createEvent("CustomEvent");
-                        ev.initCustomEvent(ch, false, false, { r: $safeRate, c: $applyCss, m: $applyMedia, k: $applyWorkers, a: ack });
+                        ev.initCustomEvent(ch, false, false, payload);
                         window.dispatchEvent(ev);
                     } catch (__) {}
                 }
@@ -862,12 +1079,13 @@ object WebsiteSpeedEngine {
             (function() {
                 var ch = "$ch";
                 var ack = { ok: false };
+                var payload = { r: 1.0, c: false, m: false, k: false, p: false, step: 0, sm: false, ft: false, a: ack };
                 try {
-                    window.dispatchEvent(new CustomEvent(ch, { detail: { r: 1.0, c: false, m: false, k: false, a: ack } }));
+                    window.dispatchEvent(new CustomEvent(ch, { detail: payload }));
                 } catch (_) {
                     try {
                         var ev = document.createEvent("CustomEvent");
-                        ev.initCustomEvent(ch, false, false, { r: 1.0, c: false, m: false, k: false, a: ack });
+                        ev.initCustomEvent(ch, false, false, payload);
                         window.dispatchEvent(ev);
                     } catch (__) {}
                 }

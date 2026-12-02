@@ -96,7 +96,11 @@ class ProxyConfig @Inject constructor(
         tenths: Int,
         css: Boolean,
         media: Boolean,
-        workers: Boolean
+        workers: Boolean,
+        paused: Boolean = false,
+        stepMs: Double = 0.0,
+        smooth: Boolean = false,
+        frameThrottle: Boolean = false
     ) {
         val p = port ?: return
         val exactRate = WebsiteSpeedEngine.exactRateDoubleFromTenths(tenths)
@@ -109,6 +113,10 @@ class ProxyConfig @Inject constructor(
                     put("css", css)
                     put("media", media)
                     put("workers", workers)
+                    put("paused", enabled && paused)
+                    put("stepMs", if (enabled && paused && stepMs > 0.0) stepMs else 0.0)
+                    put("smooth", enabled && smooth)
+                    put("frameThrottle", enabled && frameThrottle)
                 })
             }
         }

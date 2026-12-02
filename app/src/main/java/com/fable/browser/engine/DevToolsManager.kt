@@ -329,6 +329,7 @@ data class DevToolsUiState(
     // Console + Safe Rebuild / Shadow Preview / Approve & Run / Rollback
     val consoleMode: DevToolsConsoleMode = DevToolsConsoleMode.OBSERVE,
     val consoleLevelFilter: String = "all",
+    val preserveLog: Boolean = true,
     val consoleLogs: List<DevToolsConsoleEntry> = emptyList(),
     val consoleHistory: List<String> = emptyList(),
     val pendingRisk: ConsoleRiskAssessment? = null,
@@ -539,6 +540,31 @@ class DevToolsManager @Inject constructor(
         scope.launch {
             runPageCmd(JSONObject().put("op", "console_clear"))
             _state.update { it.copy(consoleLogs = emptyList(), statusLine = "Console cleared") }
+        }
+    }
+
+    fun togglePreserveLog() {
+        val next = !_state.value.preserveLog
+        _state.update { it.copy(preserveLog = next, statusLine = if (next) "Preserve Log ON (guards against page console.clear)" else "Preserve Log OFF") }
+        scope.launch {
+            runPageCmd(JSONObject().put("op", "console_preserve_log").put("enabled", next))
+        }
+    }
+
+    fun rollbackAllTransactions() {
+        scope.launch {
+            val raw = runPageCmd(JSONObject().put("op", "console_rollback_all"))
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+            val ok = obj?.optBoolean("ok", false) == true
+            val cnt = obj?.optInt("rolledBackCount", 0) ?: 0
+            val restored = obj?.optInt("restored", 0) ?: 0
+            _state.update { st ->
+                st.copy(
+                    transactions = if (ok) st.transactions.map { it.copy(rolledBack = true) } else st.transactions,
+                    statusLine = if (ok) "Rolled back $cnt transaction(s) ($restored change(s) restored)" else "Rollback all failed"
+                )
+            }
+            refreshCurrentPanel()
         }
     }
 
@@ -1646,17 +1672,36 @@ class DevToolsManager @Inject constructor(
         val l4Ok = l4DiagObj?.optBoolean("ok", false) == true && (l4DiagObj.optLong("threads", 0L) > 0L) &&
             l4FlameObj?.optBoolean("ok", false) == true && l4FlameObj.optLong("totalMs", 0L) == 40L
 
+        // v81 checks: Console Guard (page console.clear preserved), Safe Rebuild v2 (style/classList/cookie zero-mutation), Rollback All
+        runPageCmd(JSONObject().put("op", "console_exec").put("mode", "observe").put("code", "console.log('v81_guard_probe'); 1"))
+        runPageCmd(JSONObject().put("op", "console_exec").put("mode", "commit").put("code", "window.console.clear()"))
+        val guardDrain = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "console_drain"))) }.getOrNull()
+        val consoleGuardOk = guardDrain?.toString()?.contains("v81_guard_probe") == true
+
+        val shadowV2Code = """document.body.style.opacity = "0.25"; document.querySelector("#dt-badge").classList.add("v81-shadow"); dtLab.score = 77777; "v81-ok";"""
+        val shadowV2 = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "console_exec").put("mode", "preview").put("code", shadowV2Code))) }.getOrNull()
+        val shadowV2Check = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "console_exec").put("mode", "observe").put("code", "(!document.querySelector('#dt-badge').classList.contains('v81-shadow') && dtLab.score === 100)"))) }.getOrNull()
+        val shadowV2Ok = shadowV2?.optBoolean("ok", false) == true &&
+            (shadowV2.optJSONArray("diffs")?.length() ?: 0) >= 3 &&
+            shadowV2Check?.optString("result") == "true"
+
+        runPageCmd(JSONObject().put("op", "console_exec").put("mode", "commit").put("code", "dtLab.score = 555"))
+        runPageCmd(JSONObject().put("op", "console_exec").put("mode", "commit").put("code", """localStorage.setItem("dt_lab_key", "v81")"""))
+        val rbaObj = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "console_rollback_all"))) }.getOrNull()
+        val afterRba = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "console_exec").put("mode", "observe").put("code", "dtLab.score + ':' + localStorage.getItem('dt_lab_key')"))) }.getOrNull()
+        val rollbackAllOk = rbaObj?.optBoolean("ok", false) == true && afterRba?.optString("result") == "100:orig"
+
         val destObj = runCatching { JSONObject(runPageCmd(JSONObject().put("op", "destroy"))) }.getOrNull()
         val destroyOk = destObj?.optBoolean("destroyed", false) == true
 
         val allOk = attachOk && fpClean && riskOk && obsBlockOk && fullJsOk && previewOk && commitOk && rollbackOk &&
             domOk && heapOk && netOk && netBlockOk && srcOk && stoOk && perfOk && gfxOk && secOk && audOk &&
-            insOk && issOk && capOk && captchaProtoOk && recOk && l3DbgOk && l4Ok && destroyOk
+            insOk && issOk && capOk && captchaProtoOk && recOk && l3DbgOk && l4Ok && consoleGuardOk && shadowV2Ok && rollbackAllOk && destroyOk
 
         return "scope=$scopeName engine=$engLabel dtOk=$allOk attach=$attachOk fpClean=$fpClean " +
             "risk=$riskOk fullJs=$fullJsOk obsBlk=$obsBlockOk preview=$previewOk(diffs=$prevDiffs) commit=$commitOk rollback=$rollbackOk " +
             "dom=$domOk heapCpp=$heapOk(dObj=${diff?.optLong("deltaObjects") ?: 0},det=${idxS2?.optLong("detachedDom") ?: 0},leak=${diff?.optInt("leakScore") ?: 0}) " +
-            "netBlk=$netBlockOk rec=$recOk l3Dbg=$l3DbgOk l4Native=$l4Ok captchaProto=$captchaProtoOk panels=${netOk && srcOk && stoOk && perfOk && gfxOk && secOk && audOk && insOk && issOk && capOk} destroy=$destroyOk"
+            "netBlk=$netBlockOk rec=$recOk l3Dbg=$l3DbgOk l4Native=$l4Ok guard=$consoleGuardOk shadowV2=$shadowV2Ok rbAll=$rollbackAllOk captchaProto=$captchaProtoOk panels=${netOk && srcOk && stoOk && perfOk && gfxOk && secOk && audOk && insOk && issOk && capOk} destroy=$destroyOk"
     }
 
     private fun parseDiffs(arr: JSONArray?): List<DevToolsDiffRow> {

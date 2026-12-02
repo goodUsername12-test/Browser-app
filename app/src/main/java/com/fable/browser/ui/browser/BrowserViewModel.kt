@@ -287,14 +287,25 @@ class BrowserViewModel @Inject constructor(
     fun stopAndSaveCapture() = tabManager.stopAndSaveCapture()
     fun cancelCapture() = tabManager.cancelCapture()
 
+    private val _timeScalePaused = MutableStateFlow(false)
+    val timeScalePaused: StateFlow<Boolean> = _timeScalePaused.asStateFlow()
+    private val _timeScaleSmooth = MutableStateFlow(false)
+    val timeScaleSmooth: StateFlow<Boolean> = _timeScaleSmooth.asStateFlow()
+    private val _timeScaleFrameThrottle = MutableStateFlow(false)
+    val timeScaleFrameThrottle: StateFlow<Boolean> = _timeScaleFrameThrottle.asStateFlow()
+
     fun setTimeScaleEnabled(enabled: Boolean) {
+        if (!enabled) _timeScalePaused.value = false
         val cur = settings.value
         tabManager.applyTimeScaleLive(
             enabled = enabled,
             tenths = cur.timeScaleMultiplierTenths,
             css = cur.timeScaleCssAnimations,
             media = cur.timeScaleMedia,
-            workers = cur.timeScaleWorkers
+            workers = cur.timeScaleWorkers,
+            paused = enabled && _timeScalePaused.value,
+            smooth = enabled && _timeScaleSmooth.value,
+            frameThrottle = enabled && _timeScaleFrameThrottle.value
         )
         viewModelScope.launch {
             settingsStore.setTimeScaleEnabled(enabled)
@@ -310,7 +321,10 @@ class BrowserViewModel @Inject constructor(
             tenths = clamped,
             css = cur.timeScaleCssAnimations,
             media = cur.timeScaleMedia,
-            workers = cur.timeScaleWorkers
+            workers = cur.timeScaleWorkers,
+            paused = _timeScalePaused.value,
+            smooth = _timeScaleSmooth.value,
+            frameThrottle = _timeScaleFrameThrottle.value
         )
     }
 
@@ -322,12 +336,79 @@ class BrowserViewModel @Inject constructor(
             tenths = clamped,
             css = cur.timeScaleCssAnimations,
             media = cur.timeScaleMedia,
-            workers = cur.timeScaleWorkers
+            workers = cur.timeScaleWorkers,
+            paused = _timeScalePaused.value,
+            smooth = _timeScaleSmooth.value,
+            frameThrottle = _timeScaleFrameThrottle.value
         )
         viewModelScope.launch {
             settingsStore.setTimeScaleMultiplierTenths(clamped)
             if (!cur.timeScaleEnabled) settingsStore.setTimeScaleEnabled(true)
         }
+    }
+
+    fun toggleTimeScalePaused() {
+        val nextPaused = !_timeScalePaused.value
+        _timeScalePaused.value = nextPaused
+        val cur = settings.value
+        tabManager.applyTimeScaleLive(
+            enabled = true,
+            tenths = cur.timeScaleMultiplierTenths,
+            css = cur.timeScaleCssAnimations,
+            media = cur.timeScaleMedia,
+            workers = cur.timeScaleWorkers,
+            paused = nextPaused,
+            smooth = _timeScaleSmooth.value,
+            frameThrottle = _timeScaleFrameThrottle.value
+        )
+    }
+
+    fun stepTimeScaleFrame(stepMs: Double = 16.667) {
+        _timeScalePaused.value = true
+        val cur = settings.value
+        tabManager.applyTimeScaleLive(
+            enabled = true,
+            tenths = cur.timeScaleMultiplierTenths,
+            css = cur.timeScaleCssAnimations,
+            media = cur.timeScaleMedia,
+            workers = cur.timeScaleWorkers,
+            paused = true,
+            stepMs = stepMs,
+            smooth = _timeScaleSmooth.value,
+            frameThrottle = _timeScaleFrameThrottle.value
+        )
+    }
+
+    fun toggleTimeScaleSmooth() {
+        val nextSmooth = !_timeScaleSmooth.value
+        _timeScaleSmooth.value = nextSmooth
+        val cur = settings.value
+        tabManager.applyTimeScaleLive(
+            enabled = cur.timeScaleEnabled,
+            tenths = cur.timeScaleMultiplierTenths,
+            css = cur.timeScaleCssAnimations,
+            media = cur.timeScaleMedia,
+            workers = cur.timeScaleWorkers,
+            paused = _timeScalePaused.value,
+            smooth = nextSmooth,
+            frameThrottle = _timeScaleFrameThrottle.value
+        )
+    }
+
+    fun toggleTimeScaleFrameThrottle() {
+        val nextFt = !_timeScaleFrameThrottle.value
+        _timeScaleFrameThrottle.value = nextFt
+        val cur = settings.value
+        tabManager.applyTimeScaleLive(
+            enabled = cur.timeScaleEnabled,
+            tenths = cur.timeScaleMultiplierTenths,
+            css = cur.timeScaleCssAnimations,
+            media = cur.timeScaleMedia,
+            workers = cur.timeScaleWorkers,
+            paused = _timeScalePaused.value,
+            smooth = _timeScaleSmooth.value,
+            frameThrottle = nextFt
+        )
     }
 
     fun setTimeScalePanelPosition(x: Float, y: Float) {

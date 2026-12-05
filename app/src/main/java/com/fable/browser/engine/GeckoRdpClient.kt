@@ -482,8 +482,7 @@ class GeckoRdpClient(private val packageName: String) {
                 if (b == ':'.code) break
                 if (b in '0'.code..'9'.code) {
                     lenBuf.write(b)
-                } else if (b != ' '.code && b != '
-'.code && b != ''.code) {
+                } else if (b != 32 && b != 10 && b != 13) {
                     throw IllegalStateException("Unexpected RDP header byte: $b")
                 }
                 if (lenBuf.size() > 12) throw IllegalStateException("Malformed RDP packet header")

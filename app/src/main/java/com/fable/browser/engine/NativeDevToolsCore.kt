@@ -28,6 +28,7 @@ object NativeDevToolsCore {
     private external fun nativeDiffHeapSnapshots(baseId: String, targetId: String): String
     private external fun nativeReadProcessMemStats(): String
     private external fun nativeReadEngineDiagnostics(): String
+    private external fun nativeReadLevel11ProcessSnapshot(): String
     private external fun nativeAggregateFlameProfile(rawJson: String): String
     private external fun nativeClearHeapSnapshots()
 
@@ -87,6 +88,118 @@ object NativeDevToolsCore {
             put("minflt", 0L)
             put("majflt", 0L)
             put("threadGroups", JSONArray().put(JSONObject().put("n", "jvm-main").put("c", Thread.activeCount())))
+        }.toString()
+    }
+
+
+    fun readLevel11ProcessSnapshot(): String {
+        if (nativeReady) {
+            val out = runCatching { nativeReadLevel11ProcessSnapshot() }.getOrNull()
+            if (!out.isNullOrBlank()) return out
+        }
+        return fallbackLevel11ProcessSnapshot()
+    }
+
+    private fun fallbackLevel11ProcessSnapshot(): String {
+        val rt = Runtime.getRuntime()
+        val usedKb = (rt.totalMemory() - rt.freeMemory()) / 1024L
+        var vmRssKb = usedKb
+        var vmSizeKb = rt.maxMemory() / 1024L
+        var threads = Thread.activeCount().toLong()
+        runCatching {
+            val f = java.io.File("/proc/self/status")
+            if (f.isFile) {
+                f.forEachLine { line ->
+                    when {
+                        line.startsWith("VmRSS:") -> vmRssKb = line.filter { it.isDigit() }.toLongOrNull() ?: vmRssKb
+                        line.startsWith("VmSize:") -> vmSizeKb = line.filter { it.isDigit() }.toLongOrNull() ?: vmSizeKb
+                        line.startsWith("Threads:") -> threads = line.filter { it.isDigit() }.toLongOrNull() ?: threads
+                    }
+                }
+            }
+        }
+        var pssKb = vmRssKb
+        var privDirtyKb = usedKb
+        runCatching {
+            val f = java.io.File("/proc/self/smaps_rollup")
+            if (f.isFile) {
+                f.forEachLine { line ->
+                    when {
+                        line.startsWith("Pss:") -> pssKb = line.filter { it.isDigit() }.toLongOrNull() ?: pssKb
+                        line.startsWith("Private_Dirty:") -> privDirtyKb = line.filter { it.isDigit() }.toLongOrNull() ?: privDirtyKb
+                    }
+                }
+            }
+        }
+        var vmaRegions = 0L
+        var vmaKb = 0L
+        var rwxRegions = 0L
+        var rwxKb = 0L
+        runCatching {
+            val f = java.io.File("/proc/self/maps")
+            if (f.isFile) {
+                f.forEachLine { line ->
+                    val sp = line.indexOf(' ')
+                    if (sp > 0) {
+                        val dash = line.indexOf('-')
+                        if (dash in 1 until sp) {
+                            val s = line.substring(0, dash).toLongOrNull(16)
+                            val e = line.substring(dash + 1, sp).toLongOrNull(16)
+                            if (s != null && e != null && e > s) {
+                                val kb = (e - s) ushr 10
+                                vmaRegions++
+                                vmaKb += kb
+                                val perms = line.substring(sp + 1).take(4)
+                                if (perms.length >= 3 && perms[1] == 'w' && perms[2] == 'x') {
+                                    rwxRegions++
+                                    rwxKb += kb
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return JSONObject().apply {
+            put("ok", true)
+            put("level", 11)
+            put("source", "jvm-procfs-fallback")
+            put("process", JSONObject().apply {
+                put("name", "jvm-fallback")
+                put("pid", runCatching { android.os.Process.myPid() }.getOrDefault(0))
+                put("threads", threads)
+                put("fdCount", runCatching { java.io.File("/proc/self/fd").list()?.size ?: 0 }.getOrDefault(0))
+                put("utimeTicks", 0L)
+                put("stimeTicks", 0L)
+                put("minflt", 0L)
+                put("majflt", 0L)
+            })
+            put("statusKb", JSONObject().apply {
+                put("vmRss", vmRssKb)
+                put("vmSize", vmSizeKb)
+                put("vmData", usedKb)
+                put("vmSwap", 0L)
+            })
+            put("smapsRollupKb", JSONObject().apply {
+                put("rss", vmRssKb)
+                put("pss", pssKb)
+                put("privateDirty", privDirtyKb)
+                put("swapPss", 0L)
+                put("anonymous", usedKb)
+            })
+            put("vmaSummary", JSONObject().apply {
+                put("totalRegions", vmaRegions)
+                put("totalKb", vmaKb)
+                put("rwxRegions", rwxRegions)
+                put("rwxKb", rwxKb)
+            })
+            put("vmaCategories", JSONArray())
+            put("topMappings", JSONArray())
+            put("threadGroups", JSONArray().put(JSONObject().put("name", "jvm-main").put("count", threads)))
+            put("topThreads", JSONArray())
+            put("fdCategories", JSONObject())
+            put("systemMemKb", JSONObject())
+            put("loadAvg", JSONArray())
         }.toString()
     }
 

@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <unistd.h>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -587,6 +588,566 @@ static std::string aggregate_flame_profile_impl(const std::string& raw_json) {
     return out;
 }
 
+
+// Level 11 Native Browser-Process, Memory Maps (VMA), JIT/RWX, Threads, FDs, I/O & System Snapshot
+static bool contains_ci(const std::string& hay, const char* needle) {
+    const size_t nlen = std::strlen(needle);
+    if (nlen == 0 || hay.size() < nlen) return false;
+    for (size_t i = 0; i + nlen <= hay.size(); i++) {
+        size_t j = 0;
+        while (j < nlen &&
+               std::tolower(static_cast<unsigned char>(hay[i + j])) ==
+               std::tolower(static_cast<unsigned char>(needle[j]))) {
+            j++;
+        }
+        if (j == nlen) return true;
+    }
+    return false;
+}
+
+static std::string classify_vma_category(const std::string& path, bool is_rwx) {
+    if (is_rwx || contains_ci(path, "jit-cache") || contains_ci(path, "jit_code")) {
+        return "jit_code_rwx";
+    }
+    if (contains_ci(path, "libxul") || contains_ci(path, "libmozglue") ||
+        contains_ci(path, "libnss3") || contains_ci(path, "liblgpllibs") ||
+        contains_ci(path, "libsoftokn") || contains_ci(path, "libfreebl") ||
+        contains_ci(path, "gecko")) {
+        return "gecko_xul";
+    }
+    if (contains_ci(path, "webview") || contains_ci(path, "monochrome") ||
+        contains_ci(path, "trichrome") || contains_ci(path, "chromium") ||
+        contains_ci(path, "libv8")) {
+        return "chromium_webview";
+    }
+    if (contains_ci(path, "libfable_fast") || contains_ci(path, "libfable_rust")) {
+        return "fable_native";
+    }
+    if (contains_ci(path, "dalvik") || contains_ci(path, "art-heap")) {
+        return "art_dalvik_heap";
+    }
+    if (contains_ci(path, "dmabuf") || contains_ci(path, "kgsl") ||
+        contains_ci(path, "mali") || contains_ci(path, "adreno") ||
+        contains_ci(path, "gralloc") || contains_ci(path, "libgles") ||
+        contains_ci(path, "libegl") || contains_ci(path, "libvulkan") ||
+        contains_ci(path, "swiftshader") || contains_ci(path, "goldfish") ||
+        contains_ci(path, "gpu")) {
+        return "gpu_graphics_dmabuf";
+    }
+    if (contains_ci(path, "scudo") || contains_ci(path, "jemalloc") ||
+        contains_ci(path, "malloc") || path == "[heap]") {
+        return "native_heap_malloc";
+    }
+    if (contains_ci(path, "ashmem") || contains_ci(path, "memfd") ||
+        contains_ci(path, "/dev/shm")) {
+        return "shared_ashmem";
+    }
+    if (contains_ci(path, "[stack") || contains_ci(path, "stack_and_tls")) {
+        return "stack";
+    }
+    if (contains_ci(path, ".apk") || contains_ci(path, ".dex") ||
+        contains_ci(path, ".vdex") || contains_ci(path, ".odex") ||
+        contains_ci(path, ".oat") || contains_ci(path, ".art")) {
+        return "dex_oat_apk";
+    }
+    if (contains_ci(path, ".ttf") || contains_ci(path, ".otf") ||
+        contains_ci(path, "/fonts/")) {
+        return "fonts";
+    }
+    if (!path.empty() && path[0] == '/') {
+        return "system_libs";
+    }
+    return "anonymous_other";
+}
+
+static std::string read_level11_process_snapshot_impl() {
+    std::string procName;
+    int64_t pid = 0, ppid = 0, uid = 0, gid = 0;
+    int64_t vmPeakKb = 0, vmSizeKb = 0, vmLckKb = 0, vmHwmKb = 0, vmRssKb = 0;
+    int64_t rssAnonKb = 0, rssFileKb = 0, rssShmemKb = 0;
+    int64_t vmDataKb = 0, vmStkKb = 0, vmExeKb = 0, vmLibKb = 0, vmPteKb = 0, vmSwapKb = 0;
+    int64_t threads = 0, volCtx = 0, nonVolCtx = 0;
+
+    if (FILE* f = std::fopen("/proc/self/status", "r")) {
+        char line[384];
+        while (std::fgets(line, sizeof(line), f)) {
+            long long v = 0;
+            if (std::strncmp(line, "Name:", 5) == 0) {
+                const char* p = line + 5;
+                while (*p == ' ' || *p == '\t') p++;
+                procName.assign(p);
+                while (!procName.empty() && (procName.back() == '\n' || procName.back() == '\r')) procName.pop_back();
+            } else if (std::sscanf(line, "Pid: %lld", &v) == 1) pid = v;
+            else if (std::sscanf(line, "PPid: %lld", &v) == 1) ppid = v;
+            else if (std::sscanf(line, "Uid: %lld", &v) == 1) uid = v;
+            else if (std::sscanf(line, "Gid: %lld", &v) == 1) gid = v;
+            else if (std::sscanf(line, "VmPeak: %lld kB", &v) == 1) vmPeakKb = v;
+            else if (std::sscanf(line, "VmSize: %lld kB", &v) == 1) vmSizeKb = v;
+            else if (std::sscanf(line, "VmLck: %lld kB", &v) == 1) vmLckKb = v;
+            else if (std::sscanf(line, "VmHWM: %lld kB", &v) == 1) vmHwmKb = v;
+            else if (std::sscanf(line, "VmRSS: %lld kB", &v) == 1) vmRssKb = v;
+            else if (std::sscanf(line, "RssAnon: %lld kB", &v) == 1) rssAnonKb = v;
+            else if (std::sscanf(line, "RssFile: %lld kB", &v) == 1) rssFileKb = v;
+            else if (std::sscanf(line, "RssShmem: %lld kB", &v) == 1) rssShmemKb = v;
+            else if (std::sscanf(line, "VmData: %lld kB", &v) == 1) vmDataKb = v;
+            else if (std::sscanf(line, "VmStk: %lld kB", &v) == 1) vmStkKb = v;
+            else if (std::sscanf(line, "VmExe: %lld kB", &v) == 1) vmExeKb = v;
+            else if (std::sscanf(line, "VmLib: %lld kB", &v) == 1) vmLibKb = v;
+            else if (std::sscanf(line, "VmPTE: %lld kB", &v) == 1) vmPteKb = v;
+            else if (std::sscanf(line, "VmSwap: %lld kB", &v) == 1) vmSwapKb = v;
+            else if (std::sscanf(line, "Threads: %lld", &v) == 1) threads = v;
+            else if (std::sscanf(line, "voluntary_ctxt_switches: %lld", &v) == 1) volCtx = v;
+            else if (std::sscanf(line, "nonvoluntary_ctxt_switches: %lld", &v) == 1) nonVolCtx = v;
+        }
+        std::fclose(f);
+    }
+
+    int64_t smRss = 0, smPss = 0, smPssAnon = 0, smPssFile = 0, smPssShmem = 0;
+    int64_t smShClean = 0, smShDirty = 0, smPrClean = 0, smPrDirty = 0;
+    int64_t smRef = 0, smAnon = 0, smAnonHuge = 0, smSwap = 0, smSwapPss = 0, smLocked = 0;
+    if (FILE* f = std::fopen("/proc/self/smaps_rollup", "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+            long long v = 0;
+            if (std::sscanf(line, "Rss: %lld kB", &v) == 1) smRss = v;
+            else if (std::sscanf(line, "Pss: %lld kB", &v) == 1) smPss = v;
+            else if (std::sscanf(line, "Pss_Anon: %lld kB", &v) == 1) smPssAnon = v;
+            else if (std::sscanf(line, "Pss_File: %lld kB", &v) == 1) smPssFile = v;
+            else if (std::sscanf(line, "Pss_Shmem: %lld kB", &v) == 1) smPssShmem = v;
+            else if (std::sscanf(line, "Shared_Clean: %lld kB", &v) == 1) smShClean = v;
+            else if (std::sscanf(line, "Shared_Dirty: %lld kB", &v) == 1) smShDirty = v;
+            else if (std::sscanf(line, "Private_Clean: %lld kB", &v) == 1) smPrClean = v;
+            else if (std::sscanf(line, "Private_Dirty: %lld kB", &v) == 1) smPrDirty = v;
+            else if (std::sscanf(line, "Referenced: %lld kB", &v) == 1) smRef = v;
+            else if (std::sscanf(line, "Anonymous: %lld kB", &v) == 1) smAnon = v;
+            else if (std::sscanf(line, "AnonHugePages: %lld kB", &v) == 1) smAnonHuge = v;
+            else if (std::sscanf(line, "Swap: %lld kB", &v) == 1) smSwap = v;
+            else if (std::sscanf(line, "SwapPss: %lld kB", &v) == 1) smSwapPss = v;
+            else if (std::sscanf(line, "Locked: %lld kB", &v) == 1) smLocked = v;
+        }
+        std::fclose(f);
+    }
+
+    int64_t utimeTicks = 0, stimeTicks = 0, minflt = 0, majflt = 0;
+    if (FILE* f = std::fopen("/proc/self/stat", "r")) {
+        char line[1024];
+        if (std::fgets(line, sizeof(line), f)) {
+            const char* rp = std::strrchr(line, ')');
+            if (rp && rp[1] == ' ') {
+                char st = 0;
+                long long pp = 0, pg = 0, se = 0, ty = 0, tp = 0;
+                unsigned long long fl = 0, mnf = 0, cmnf = 0, mjf = 0, cmjf = 0, ut = 0, stt = 0;
+                if (std::sscanf(rp + 2, "%c %lld %lld %lld %lld %lld %llu %llu %llu %llu %llu %llu %llu",
+                                &st, &pp, &pg, &se, &ty, &tp, &fl, &mnf, &cmnf, &mjf, &cmjf, &ut, &stt) >= 13) {
+                    minflt = static_cast<int64_t>(mnf);
+                    majflt = static_cast<int64_t>(mjf);
+                    utimeTicks = static_cast<int64_t>(ut);
+                    stimeTicks = static_cast<int64_t>(stt);
+                }
+            }
+        }
+        std::fclose(f);
+    }
+
+    long pageSize = sysconf(_SC_PAGESIZE);
+    if (pageSize <= 0) pageSize = 4096;
+    long clkTck = sysconf(_SC_CLK_TCK);
+    if (clkTck <= 0) clkTck = 100;
+
+    int64_t statmSize = 0, statmRes = 0, statmShared = 0, statmText = 0, statmData = 0;
+    if (FILE* f = std::fopen("/proc/self/statm", "r")) {
+        long long s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0;
+        if (std::fscanf(f, "%lld %lld %lld %lld %lld %lld", &s0, &s1, &s2, &s3, &s4, &s5) >= 6) {
+            statmSize = s0; statmRes = s1; statmShared = s2; statmText = s3; statmData = s5;
+        }
+        std::fclose(f);
+    }
+
+    int64_t ioRchar = -1, ioWchar = -1, ioSyscr = -1, ioSyscw = -1, ioReadB = -1, ioWriteB = -1;
+    if (FILE* f = std::fopen("/proc/self/io", "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+            long long v = 0;
+            if (std::sscanf(line, "rchar: %lld", &v) == 1) ioRchar = v;
+            else if (std::sscanf(line, "wchar: %lld", &v) == 1) ioWchar = v;
+            else if (std::sscanf(line, "syscr: %lld", &v) == 1) ioSyscr = v;
+            else if (std::sscanf(line, "syscw: %lld", &v) == 1) ioSyscw = v;
+            else if (std::sscanf(line, "read_bytes: %lld", &v) == 1) ioReadB = v;
+            else if (std::sscanf(line, "write_bytes: %lld", &v) == 1) ioWriteB = v;
+        }
+        std::fclose(f);
+    }
+
+    int64_t oomScore = -1, oomScoreAdj = -1001;
+    if (FILE* f = std::fopen("/proc/self/oom_score", "r")) {
+        long long v = 0;
+        if (std::fscanf(f, "%lld", &v) == 1) oomScore = v;
+        std::fclose(f);
+    }
+    if (FILE* f = std::fopen("/proc/self/oom_score_adj", "r")) {
+        long long v = 0;
+        if (std::fscanf(f, "%lld", &v) == 1) oomScoreAdj = v;
+        std::fclose(f);
+    }
+
+    // Parse /proc/self/maps into category + module-level VMA summary (including RWX JIT regions)
+    struct VmaCat {
+        int64_t count = 0;
+        int64_t kb = 0;
+        int64_t rwxCount = 0;
+        int64_t rwxKb = 0;
+    };
+    struct VmaPathAgg {
+        std::string path;
+        std::string category;
+        int64_t regions = 0;
+        int64_t totalKb = 0;
+        int64_t rxKb = 0;
+        int64_t rwKb = 0;
+        int64_t rwxKb = 0;
+        uint64_t lowAddr = ~uint64_t{0};
+        uint64_t highAddr = 0;
+    };
+    std::unordered_map<std::string, VmaCat> vmaCats;
+    std::unordered_map<std::string, VmaPathAgg> vmaPaths;
+    int64_t totalVmaCount = 0, totalVmaKb = 0, totalRxKb = 0, totalRwKb = 0, totalRwxKb = 0, totalRwxCount = 0;
+    int64_t anonVmaCount = 0, anonVmaKb = 0, fileVmaCount = 0, fileVmaKb = 0;
+
+    if (FILE* f = std::fopen("/proc/self/maps", "r")) {
+        char line[1024];
+        while (std::fgets(line, sizeof(line), f)) {
+            unsigned long long start = 0, end = 0, offset = 0, inode = 0;
+            char perms[8] = {0};
+            char dev[32] = {0};
+            int consumed = 0;
+            if (std::sscanf(line, "%llx-%llx %7s %llx %31s %llu%n",
+                            &start, &end, perms, &offset, dev, &inode, &consumed) < 6) {
+                continue;
+            }
+            if (end <= start) continue;
+            int64_t kb = static_cast<int64_t>((end - start) >> 10);
+            const char* pp = line + consumed;
+            while (*pp == ' ' || *pp == '\t') pp++;
+            std::string mpath(pp);
+            while (!mpath.empty() && (mpath.back() == '\n' || mpath.back() == '\r')) mpath.pop_back();
+            if (mpath.empty()) mpath = "[anon]";
+
+            bool isR = perms[0] == 'r';
+            bool isW = perms[1] == 'w';
+            bool isX = perms[2] == 'x';
+            bool isRwx = isW && isX;
+
+            totalVmaCount++;
+            totalVmaKb += kb;
+            if (isR && isX && !isW) totalRxKb += kb;
+            if (isR && isW && !isX) totalRwKb += kb;
+            if (isRwx) { totalRwxCount++; totalRwxKb += kb; }
+            if (mpath[0] == '/') { fileVmaCount++; fileVmaKb += kb; }
+            else { anonVmaCount++; anonVmaKb += kb; }
+
+            std::string cat = classify_vma_category(mpath, isRwx);
+            auto& c = vmaCats[cat];
+            c.count++;
+            c.kb += kb;
+            if (isRwx) { c.rwxCount++; c.rwxKb += kb; }
+
+            if (vmaPaths.size() < 2048 || vmaPaths.find(mpath) != vmaPaths.end()) {
+                auto& pa = vmaPaths[mpath];
+                if (pa.path.empty()) { pa.path = mpath; pa.category = cat; }
+                pa.regions++;
+                pa.totalKb += kb;
+                if (isR && isX && !isW) pa.rxKb += kb;
+                if (isR && isW && !isX) pa.rwKb += kb;
+                if (isRwx) pa.rwxKb += kb;
+                if (start < pa.lowAddr) pa.lowAddr = start;
+                if (end > pa.highAddr) pa.highAddr = end;
+            }
+        }
+        std::fclose(f);
+    }
+
+    // Per-thread snapshot (/proc/self/task)
+    struct ThreadRow {
+        int64_t tid = 0;
+        std::string comm;
+        char state = '?';
+        int64_t utime = 0;
+        int64_t stime = 0;
+    };
+    std::vector<ThreadRow> threadRows;
+    std::unordered_map<std::string, int> threadGroups;
+    if (DIR* d = opendir("/proc/self/task")) {
+        int scanned = 0;
+        while (struct dirent* ent = readdir(d)) {
+            if (ent->d_name[0] == '.' || scanned >= 256) continue;
+            scanned++;
+            ThreadRow tr;
+            tr.tid = std::strtoll(ent->d_name, nullptr, 10);
+            char path[320];
+            std::snprintf(path, sizeof(path), "/proc/self/task/%s/comm", ent->d_name);
+            if (FILE* tf = std::fopen(path, "r")) {
+                char comm[80];
+                if (std::fgets(comm, sizeof(comm), tf)) {
+                    size_t len = std::strlen(comm);
+                    while (len > 0 && (comm[len - 1] == '\n' || comm[len - 1] == '\r')) comm[--len] = '\0';
+                    tr.comm.assign(comm, len);
+                }
+                std::fclose(tf);
+            }
+            std::snprintf(path, sizeof(path), "/proc/self/task/%s/stat", ent->d_name);
+            if (FILE* sf = std::fopen(path, "r")) {
+                char line[512];
+                if (std::fgets(line, sizeof(line), sf)) {
+                    const char* rp = std::strrchr(line, ')');
+                    if (rp && rp[1] == ' ') {
+                        char st = '?';
+                        long long pp = 0, pg = 0, se = 0, ty = 0, tp = 0;
+                        unsigned long long fl = 0, mnf = 0, cmnf = 0, mjf = 0, cmjf = 0, ut = 0, stt = 0;
+                        if (std::sscanf(rp + 2, "%c %lld %lld %lld %lld %lld %llu %llu %llu %llu %llu %llu %llu",
+                                        &st, &pp, &pg, &se, &ty, &tp, &fl, &mnf, &cmnf, &mjf, &cmjf, &ut, &stt) >= 13) {
+                            tr.state = st;
+                            tr.utime = static_cast<int64_t>(ut);
+                            tr.stime = static_cast<int64_t>(stt);
+                        }
+                    }
+                }
+                std::fclose(sf);
+            }
+            if (!tr.comm.empty()) threadGroups[tr.comm]++;
+            if (threadRows.size() < 160) threadRows.push_back(std::move(tr));
+        }
+        closedir(d);
+    }
+
+    // Open FD classifier (/proc/self/fd)
+    int64_t fdCount = 0;
+    std::unordered_map<std::string, int64_t> fdCats;
+    std::vector<std::string> fdSamples;
+    if (DIR* d = opendir("/proc/self/fd")) {
+        char linkBuf[384];
+        while (struct dirent* ent = readdir(d)) {
+            if (ent->d_name[0] == '.') continue;
+            fdCount++;
+            if (fdCount <= 512) {
+                char fpath[320];
+                std::snprintf(fpath, sizeof(fpath), "/proc/self/fd/%s", ent->d_name);
+                ssize_t n = readlink(fpath, linkBuf, sizeof(linkBuf) - 1);
+                if (n > 0) {
+                    linkBuf[n] = '\0';
+                    std::string target(linkBuf, static_cast<size_t>(n));
+                    std::string cat = "other";
+                    if (target.rfind("socket:", 0) == 0) cat = "socket";
+                    else if (target.rfind("pipe:", 0) == 0) cat = "pipe";
+                    else if (contains_ci(target, "eventfd")) cat = "eventfd";
+                    else if (contains_ci(target, "eventpoll")) cat = "epoll";
+                    else if (contains_ci(target, "dmabuf")) cat = "dmabuf";
+                    else if (contains_ci(target, "sync_file")) cat = "sync_file";
+                    else if (contains_ci(target, "memfd") || contains_ci(target, "ashmem")) cat = "memfd_ashmem";
+                    else if (contains_ci(target, "timerfd")) cat = "timerfd";
+                    else if (!target.empty() && target[0] == '/') cat = "file";
+                    fdCats[cat]++;
+                    if (cat == "file" && fdSamples.size() < 32) fdSamples.push_back(target.size() > 320 ? target.substr(0, 320) : target);
+                } else {
+                    fdCats["unreadable"]++;
+                }
+            }
+        }
+        closedir(d);
+    }
+
+    // System /proc/meminfo & /proc/loadavg
+    int64_t sysMemTotalKb = 0, sysMemFreeKb = 0, sysMemAvailKb = 0, sysBuffersKb = 0;
+    int64_t sysCachedKb = 0, sysSwapTotalKb = 0, sysSwapFreeKb = 0, sysActiveKb = 0, sysInactiveKb = 0, sysDirtyKb = 0;
+    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+            long long v = 0;
+            if (std::sscanf(line, "MemTotal: %lld kB", &v) == 1) sysMemTotalKb = v;
+            else if (std::sscanf(line, "MemFree: %lld kB", &v) == 1) sysMemFreeKb = v;
+            else if (std::sscanf(line, "MemAvailable: %lld kB", &v) == 1) sysMemAvailKb = v;
+            else if (std::sscanf(line, "Buffers: %lld kB", &v) == 1) sysBuffersKb = v;
+            else if (std::sscanf(line, "Cached: %lld kB", &v) == 1) sysCachedKb = v;
+            else if (std::sscanf(line, "SwapTotal: %lld kB", &v) == 1) sysSwapTotalKb = v;
+            else if (std::sscanf(line, "SwapFree: %lld kB", &v) == 1) sysSwapFreeKb = v;
+            else if (std::sscanf(line, "Active: %lld kB", &v) == 1) sysActiveKb = v;
+            else if (std::sscanf(line, "Inactive: %lld kB", &v) == 1) sysInactiveKb = v;
+            else if (std::sscanf(line, "Dirty: %lld kB", &v) == 1) sysDirtyKb = v;
+        }
+        std::fclose(f);
+    }
+
+    double load1 = 0.0, load5 = 0.0, load15 = 0.0;
+    if (FILE* f = std::fopen("/proc/loadavg", "r")) {
+        if (std::fscanf(f, "%lf %lf %lf", &load1, &load5, &load15) < 3) { load1 = 0.0; load5 = 0.0; load15 = 0.0; }
+        std::fclose(f);
+    }
+
+    // Sort category + path summaries
+    std::vector<std::pair<std::string, VmaCat>> sortedCats(vmaCats.begin(), vmaCats.end());
+    std::sort(sortedCats.begin(), sortedCats.end(), [](const auto& a, const auto& b) {
+        return a.second.kb > b.second.kb;
+    });
+
+    std::vector<VmaPathAgg> sortedPaths;
+    sortedPaths.reserve(vmaPaths.size());
+    for (auto& kv : vmaPaths) sortedPaths.push_back(std::move(kv.second));
+    std::sort(sortedPaths.begin(), sortedPaths.end(), [](const VmaPathAgg& a, const VmaPathAgg& b) {
+        if (a.totalKb != b.totalKb) return a.totalKb > b.totalKb;
+        return a.regions > b.regions;
+    });
+
+    std::sort(threadRows.begin(), threadRows.end(), [](const ThreadRow& a, const ThreadRow& b) {
+        return (a.utime + a.stime) > (b.utime + b.stime);
+    });
+
+    std::vector<std::pair<std::string, int>> sortedGroups(threadGroups.begin(), threadGroups.end());
+    std::sort(sortedGroups.begin(), sortedGroups.end(), [](const auto& a, const auto& b) {
+        if (a.second != b.second) return a.second > b.second;
+        return a.first < b.first;
+    });
+
+    std::string out;
+    out.reserve(24576);
+    char b[1024];
+    std::snprintf(
+        b, sizeof(b),
+        "{\"ok\":true,\"level\":11,\"source\":\"cpp20-procfs\","
+        "\"process\":{\"name\":\"%s\",\"pid\":%lld,\"ppid\":%lld,\"uid\":%lld,\"gid\":%lld,"
+        "\"pageSizeBytes\":%ld,\"clkTck\":%ld,\"oomScore\":%lld,\"oomScoreAdj\":%lld,"
+        "\"threads\":%lld,\"fdCount\":%lld,\"utimeTicks\":%lld,\"stimeTicks\":%lld,"
+        "\"minflt\":%lld,\"majflt\":%lld,\"voluntaryCtxtSwitches\":%lld,\"nonvoluntaryCtxtSwitches\":%lld},",
+        json_escape(procName).c_str(),
+        static_cast<long long>(pid), static_cast<long long>(ppid),
+        static_cast<long long>(uid), static_cast<long long>(gid),
+        pageSize, clkTck,
+        static_cast<long long>(oomScore), static_cast<long long>(oomScoreAdj),
+        static_cast<long long>(threads), static_cast<long long>(fdCount),
+        static_cast<long long>(utimeTicks), static_cast<long long>(stimeTicks),
+        static_cast<long long>(minflt), static_cast<long long>(majflt),
+        static_cast<long long>(volCtx), static_cast<long long>(nonVolCtx));
+    out += b;
+
+    std::snprintf(
+        b, sizeof(b),
+        "\"statusKb\":{\"vmPeak\":%lld,\"vmSize\":%lld,\"vmLck\":%lld,\"vmHwm\":%lld,\"vmRss\":%lld,"
+        "\"rssAnon\":%lld,\"rssFile\":%lld,\"rssShmem\":%lld,\"vmData\":%lld,\"vmStk\":%lld,"
+        "\"vmExe\":%lld,\"vmLib\":%lld,\"vmPte\":%lld,\"vmSwap\":%lld},"
+        "\"smapsRollupKb\":{\"rss\":%lld,\"pss\":%lld,\"pssAnon\":%lld,\"pssFile\":%lld,\"pssShmem\":%lld,"
+        "\"sharedClean\":%lld,\"sharedDirty\":%lld,\"privateClean\":%lld,\"privateDirty\":%lld,"
+        "\"referenced\":%lld,\"anonymous\":%lld,\"anonHugePages\":%lld,\"swap\":%lld,\"swapPss\":%lld,\"locked\":%lld},"
+        "\"statmPages\":{\"size\":%lld,\"resident\":%lld,\"shared\":%lld,\"text\":%lld,\"data\":%lld},"
+        "\"io\":{\"rchar\":%lld,\"wchar\":%lld,\"syscr\":%lld,\"syscw\":%lld,\"readBytes\":%lld,\"writeBytes\":%lld},",
+        static_cast<long long>(vmPeakKb), static_cast<long long>(vmSizeKb),
+        static_cast<long long>(vmLckKb), static_cast<long long>(vmHwmKb), static_cast<long long>(vmRssKb),
+        static_cast<long long>(rssAnonKb), static_cast<long long>(rssFileKb), static_cast<long long>(rssShmemKb),
+        static_cast<long long>(vmDataKb), static_cast<long long>(vmStkKb),
+        static_cast<long long>(vmExeKb), static_cast<long long>(vmLibKb),
+        static_cast<long long>(vmPteKb), static_cast<long long>(vmSwapKb),
+        static_cast<long long>(smRss), static_cast<long long>(smPss),
+        static_cast<long long>(smPssAnon), static_cast<long long>(smPssFile), static_cast<long long>(smPssShmem),
+        static_cast<long long>(smShClean), static_cast<long long>(smShDirty),
+        static_cast<long long>(smPrClean), static_cast<long long>(smPrDirty),
+        static_cast<long long>(smRef), static_cast<long long>(smAnon), static_cast<long long>(smAnonHuge),
+        static_cast<long long>(smSwap), static_cast<long long>(smSwapPss), static_cast<long long>(smLocked),
+        static_cast<long long>(statmSize), static_cast<long long>(statmRes),
+        static_cast<long long>(statmShared), static_cast<long long>(statmText), static_cast<long long>(statmData),
+        static_cast<long long>(ioRchar), static_cast<long long>(ioWchar),
+        static_cast<long long>(ioSyscr), static_cast<long long>(ioSyscw),
+        static_cast<long long>(ioReadB), static_cast<long long>(ioWriteB));
+    out += b;
+
+    std::snprintf(
+        b, sizeof(b),
+        "\"vmaSummary\":{\"totalRegions\":%lld,\"totalKb\":%lld,\"rxKb\":%lld,\"rwKb\":%lld,"
+        "\"rwxRegions\":%lld,\"rwxKb\":%lld,\"anonRegions\":%lld,\"anonKb\":%lld,"
+        "\"fileRegions\":%lld,\"fileKb\":%lld},\"vmaCategories\":[",
+        static_cast<long long>(totalVmaCount), static_cast<long long>(totalVmaKb),
+        static_cast<long long>(totalRxKb), static_cast<long long>(totalRwKb),
+        static_cast<long long>(totalRwxCount), static_cast<long long>(totalRwxKb),
+        static_cast<long long>(anonVmaCount), static_cast<long long>(anonVmaKb),
+        static_cast<long long>(fileVmaCount), static_cast<long long>(fileVmaKb));
+    out += b;
+
+    for (size_t i = 0; i < sortedCats.size(); i++) {
+        if (i > 0) out.push_back(',');
+        std::snprintf(b, sizeof(b),
+                      "{\"category\":\"%s\",\"regions\":%lld,\"kb\":%lld,\"rwxRegions\":%lld,\"rwxKb\":%lld}",
+                      json_escape(sortedCats[i].first).c_str(),
+                      static_cast<long long>(sortedCats[i].second.count),
+                      static_cast<long long>(sortedCats[i].second.kb),
+                      static_cast<long long>(sortedCats[i].second.rwxCount),
+                      static_cast<long long>(sortedCats[i].second.rwxKb));
+        out += b;
+    }
+
+    out += "],\"topMappings\":[";
+    const size_t pLim = std::min<size_t>(sortedPaths.size(), 80);
+    for (size_t i = 0; i < pLim; i++) {
+        if (i > 0) out.push_back(',');
+        const auto& m = sortedPaths[i];
+        std::snprintf(
+            b, sizeof(b),
+            "{\"path\":\"%s\",\"category\":\"%s\",\"regions\":%lld,\"totalKb\":%lld,"
+            "\"rxKb\":%lld,\"rwKb\":%lld,\"rwxKb\":%lld,\"low\":\"0x%llx\",\"high\":\"0x%llx\"}",
+            json_escape(m.path.size() > 320 ? m.path.substr(0, 320) : m.path).c_str(), json_escape(m.category).c_str(),
+            static_cast<long long>(m.regions), static_cast<long long>(m.totalKb),
+            static_cast<long long>(m.rxKb), static_cast<long long>(m.rwKb), static_cast<long long>(m.rwxKb),
+            static_cast<unsigned long long>(m.lowAddr), static_cast<unsigned long long>(m.highAddr));
+        out += b;
+    }
+
+    out += "],\"threadGroups\":[";
+    const size_t gLim = std::min<size_t>(sortedGroups.size(), 32);
+    for (size_t i = 0; i < gLim; i++) {
+        if (i > 0) out.push_back(',');
+        std::snprintf(b, sizeof(b), "{\"name\":\"%s\",\"count\":%d}",
+                      json_escape(sortedGroups[i].first).c_str(), sortedGroups[i].second);
+        out += b;
+    }
+
+    out += "],\"topThreads\":[";
+    const size_t tLim = std::min<size_t>(threadRows.size(), 80);
+    for (size_t i = 0; i < tLim; i++) {
+        if (i > 0) out.push_back(',');
+        const auto& t = threadRows[i];
+        std::snprintf(b, sizeof(b), "{\"tid\":%lld,\"comm\":\"%s\",\"state\":\"%c\",\"utime\":%lld,\"stime\":%lld}",
+                      static_cast<long long>(t.tid), json_escape(t.comm).c_str(), t.state,
+                      static_cast<long long>(t.utime), static_cast<long long>(t.stime));
+        out += b;
+    }
+
+    out += "],\"fdCategories\":{";
+    bool firstFd = true;
+    for (const auto& kv : fdCats) {
+        if (!firstFd) out.push_back(',');
+        firstFd = false;
+        std::snprintf(b, sizeof(b), "\"%s\":%lld", json_escape(kv.first).c_str(), static_cast<long long>(kv.second));
+        out += b;
+    }
+
+    out += "},\"fdFileSamples\":[";
+    for (size_t i = 0; i < fdSamples.size(); i++) {
+        if (i > 0) out.push_back(',');
+        out += "\"";
+        out += json_escape(fdSamples[i]);
+        out += "\"";
+    }
+
+    std::snprintf(
+        b, sizeof(b),
+        "],\"systemMemKb\":{\"memTotal\":%lld,\"memFree\":%lld,\"memAvailable\":%lld,\"buffers\":%lld,"
+        "\"cached\":%lld,\"swapTotal\":%lld,\"swapFree\":%lld,\"active\":%lld,\"inactive\":%lld,\"dirty\":%lld},"
+        "\"loadAvg\":[%.2f,%.2f,%.2f]}",
+        static_cast<long long>(sysMemTotalKb), static_cast<long long>(sysMemFreeKb),
+        static_cast<long long>(sysMemAvailKb), static_cast<long long>(sysBuffersKb),
+        static_cast<long long>(sysCachedKb), static_cast<long long>(sysSwapTotalKb),
+        static_cast<long long>(sysSwapFreeKb), static_cast<long long>(sysActiveKb),
+        static_cast<long long>(sysInactiveKb), static_cast<long long>(sysDirtyKb),
+        load1, load5, load15);
+    out += b;
+    return out;
+}
+
 static void clear_snapshots_impl() {
     std::lock_guard<std::mutex> lk(g_snap_mtx);
     g_snapshots.clear();
@@ -646,6 +1207,14 @@ JNIEXPORT void JNICALL
 Java_com_fable_browser_engine_NativeDevToolsCore_nativeClearHeapSnapshots(
     JNIEnv* /*env*/, jobject /*thiz*/) {
     fable_devtools::clear_snapshots_impl();
+}
+
+
+JNIEXPORT jstring JNICALL
+Java_com_fable_browser_engine_NativeDevToolsCore_nativeReadLevel11ProcessSnapshot(
+    JNIEnv* env, jobject /*thiz*/) {
+    std::string res = fable_devtools::read_level11_process_snapshot_impl();
+    return env->NewStringUTF(res.c_str());
 }
 
 } // extern "C"

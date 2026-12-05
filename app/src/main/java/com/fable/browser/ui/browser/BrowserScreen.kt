@@ -956,7 +956,7 @@ private fun CaptureControlHud(
                 val label = when {
                     isFinalizing -> "Saving ZIP..."
                     isPaused -> "Capture Paused"
-                    state.continuous -> "Live Snapshot"
+                    state.continuous -> "Live L11 Snapshot"
                     else -> "Capturing Page ZIP"
                 }
                 Text(

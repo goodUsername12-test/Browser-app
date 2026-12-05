@@ -211,7 +211,261 @@ class GeckoRdpClient(private val packageName: String) {
         return null
     }
 
+
+    /**
+     * Level 11 Non-Invasive SpiderMonkey / GeckoView Native RDP Snapshot.
+     * Queries GeckoView's own debugger socket strictly read-only without pausing page execution
+     * or editing a single byte of website code:
+     *  - root: getRoot, listTabs, listProcesses, listWorkers, listServiceWorkerRegistrations
+     *  - deviceActor: getDescription (Gecko/SpiderMonkey build, hardware, arch, RAM)
+     *  - memoryActor: attach, getState, measure, residentUnique, takeCensus (C++ GC coarseType/objectClass/scripts/strings/internalType), detach
+     *  - threadActor: attach, sources (all JS/WASM scripts including eval/dynamic/sourceMaps), detach
+     *  - styleSheetsActor: getStyleSheets (cross-origin CSS rule counts)
+     */
+    @Synchronized
+    fun captureLevel11Snapshot(activePageUrl: String = ""): JSONObject {
+        val t0 = System.currentTimeMillis()
+        val result = JSONObject().apply {
+            put("ok", false)
+            put("level", 11)
+            put("source", "geckoview-spidermonkey-rdp")
+            put("activePageUrl", activePageUrl)
+            put("zeroPageCodeMutation", true)
+        }
+        val candidates = listOf(
+            "$packageName/firefox-debugger-socket",
+            "firefox-debugger-socket"
+        )
+        var s: LocalSocket? = null
+        var ins: BufferedInputStream? = null
+        var outs: OutputStream? = null
+        var lastErr = "GeckoView RDP socket unavailable"
+        var connectedAddr = ""
+
+        for (addrName in candidates) {
+            val cand = LocalSocket()
+            try {
+                cand.connect(LocalSocketAddress(addrName, LocalSocketAddress.Namespace.ABSTRACT))
+                cand.soTimeout = 2_200
+                val bi = BufferedInputStream(cand.inputStream, 16384)
+                val bo = cand.outputStream
+                val greeting = readPacket(bi) ?: throw IllegalStateException("Empty RDP greeting")
+                s = cand
+                ins = bi
+                outs = bo
+                connectedAddr = "@$addrName"
+                result.put("greeting", greeting)
+                break
+            } catch (t: Throwable) {
+                lastErr = t.message ?: t::class.java.simpleName
+                runCatching { cand.close() }
+            }
+        }
+
+        val connSocket = s
+        val connIn = ins
+        val connOut = outs
+        if (connSocket == null || connIn == null || connOut == null) {
+            result.put("error", lastErr)
+            result.put("elapsedMs", System.currentTimeMillis() - t0)
+            return result
+        }
+
+        fun req(toActor: String, payload: JSONObject, expectedKeys: Set<String> = emptySet()): JSONObject? {
+            return runCatching {
+                payload.put("to", toActor)
+                connOut.write(encodeRdpPacket(payload))
+                connOut.flush()
+                repeat(14) {
+                    val pkt = readPacket(connIn) ?: return@runCatching null
+                    val from = pkt.optString("from")
+                    if (from == toActor) {
+                        if (pkt.has("error")) return@runCatching pkt
+                        if (expectedKeys.isEmpty() || expectedKeys.any { pkt.has(it) }) return@runCatching pkt
+                        // Skip unsolicited event packets from same actor (e.g. newSource / frameUpdate)
+                        val evType = pkt.optString("type")
+                        if (evType.isEmpty() || evType !in UNSOLICITED_RDP_EVENTS) return@runCatching pkt
+                    }
+                }
+                null
+            }.getOrNull()
+        }
+
+        try {
+            result.put("ok", true)
+            result.put("socket", connectedAddr)
+
+            val rootInfo = req("root", JSONObject().put("type", "getRoot"), setOf("deviceActor", "preferenceActor", "heapSnapshotFileActor", "performanceActor"))
+            if (rootInfo != null) result.put("root", rootInfo)
+
+            val deviceActor = rootInfo?.optString("deviceActor").orEmpty()
+            if (deviceActor.isNotBlank()) {
+                val devDesc = req(deviceActor, JSONObject().put("type", "getDescription"), setOf("value"))
+                if (devDesc != null) result.put("deviceDescription", devDesc.optJSONObject("value") ?: devDesc)
+            }
+
+            val procs = req("root", JSONObject().put("type", "listProcesses"), setOf("processes"))
+            if (procs != null) result.put("processes", procs.optJSONArray("processes") ?: procs)
+
+            val workers = req("root", JSONObject().put("type", "listWorkers"), setOf("workers"))
+            if (workers != null) result.put("workers", workers.optJSONArray("workers") ?: workers)
+
+            val swRegs = req("root", JSONObject().put("type", "listServiceWorkerRegistrations"), setOf("registrations"))
+            if (swRegs != null) result.put("serviceWorkerRegistrations", swRegs.optJSONArray("registrations") ?: swRegs)
+
+            val tabsResp = req("root", JSONObject().put("type", "listTabs"), setOf("tabs"))
+            val tabs = tabsResp?.optJSONArray("tabs") ?: JSONArray()
+            result.put("tabCount", tabs.length())
+            val tabSummary = JSONArray()
+            var chosenTab: JSONObject? = null
+            val cleanActive = activePageUrl.substringBefore('#').trimEnd('/')
+            for (i in 0 until tabs.length()) {
+                val t = tabs.optJSONObject(i) ?: continue
+                val tUrl = t.optString("url")
+                tabSummary.put(JSONObject().apply {
+                    put("actor", t.optString("actor"))
+                    put("url", tUrl)
+                    put("title", t.optString("title"))
+                    put("outerWindowID", t.optLong("outerWindowID", -1L))
+                    put("browsingContextID", t.optLong("browsingContextID", -1L))
+                })
+                if (chosenTab == null) chosenTab = t
+                if (cleanActive.isNotBlank() && tUrl.substringBefore('#').trimEnd('/') == cleanActive) {
+                    chosenTab = t
+                }
+            }
+            result.put("tabs", tabSummary)
+
+            if (chosenTab != null) {
+                var targetActor = chosenTab.optString("actor")
+                var threadActor = chosenTab.optString("threadActor")
+                var consoleActor = chosenTab.optString("consoleActor")
+                var memoryActor = chosenTab.optString("memoryActor")
+                var styleSheetsActor = chosenTab.optString("styleSheetsActor")
+
+                if (targetActor.isNotBlank() && (memoryActor.isBlank() || threadActor.isBlank())) {
+                    val tgt = req(targetActor, JSONObject().put("type", "getTarget"), setOf("frame", "memoryActor", "threadActor"))
+                    val frame = tgt?.optJSONObject("frame") ?: tgt
+                    if (frame != null) {
+                        if (threadActor.isBlank()) threadActor = frame.optString("threadActor")
+                        if (consoleActor.isBlank()) consoleActor = frame.optString("consoleActor")
+                        if (memoryActor.isBlank()) memoryActor = frame.optString("memoryActor")
+                        if (styleSheetsActor.isBlank()) styleSheetsActor = frame.optString("styleSheetsActor")
+                        result.put("targetFrame", JSONObject().apply {
+                            put("actor", frame.optString("actor"))
+                            put("url", frame.optString("url"))
+                            put("title", frame.optString("title"))
+                            put("browsingContextID", frame.optLong("browsingContextID", -1L))
+                            put("outerWindowID", frame.optLong("outerWindowID", -1L))
+                            put("threadActor", threadActor)
+                            put("consoleActor", consoleActor)
+                            put("memoryActor", memoryActor)
+                            put("styleSheetsActor", styleSheetsActor)
+                        })
+                    }
+                }
+
+                // SpiderMonkey native C++ GC Memory Actor (measure, residentUnique, takeCensus)
+                if (memoryActor.isNotBlank()) {
+                    val memObj = JSONObject().put("actor", memoryActor)
+                    val attachRes = req(memoryActor, JSONObject().put("type", "attach"))
+                    memObj.put("attached", attachRes != null && !attachRes.has("error"))
+                    val stateRes = req(memoryActor, JSONObject().put("type", "getState"), setOf("state"))
+                    if (stateRes != null) memObj.put("state", stateRes.optString("state"))
+                    val measureRes = req(memoryActor, JSONObject().put("type", "measure"), setOf("total", "objects", "strings", "scripts", "other"))
+                    if (measureRes != null) memObj.put("measure", measureRes)
+                    val ussRes = req(memoryActor, JSONObject().put("type", "residentUnique"), setOf("value"))
+                    if (ussRes != null) memObj.put("residentUniqueBytes", ussRes.optLong("value", -1L))
+
+                    // Full SpiderMonkey C++ GC heap census (coarseType -> JSClass / script filename / strings / internalType!)
+                    val breakdown = JSONObject().apply {
+                        put("by", "coarseType")
+                        put("objects", JSONObject().put("by", "objectClass").put("then", JSONObject().put("by", "count").put("count", true).put("bytes", true)))
+                        put("scripts", JSONObject().put("by", "filename").put("then", JSONObject().put("by", "count").put("count", true).put("bytes", true)))
+                        put("strings", JSONObject().put("by", "count").put("count", true).put("bytes", true))
+                        put("other", JSONObject().put("by", "internalType").put("then", JSONObject().put("by", "count").put("count", true).put("bytes", true)))
+                    }
+                    val censusRes = req(
+                        memoryActor,
+                        JSONObject().put("type", "takeCensus").put("breakdown", breakdown),
+                        setOf("objects", "scripts", "strings", "other")
+                    )
+                    if (censusRes != null) {
+                        val censusStr = censusRes.toString()
+                        if (censusStr.length <= 1_500_000) {
+                            memObj.put("census", censusRes)
+                        } else {
+                            memObj.put("censusTruncatedBytes", censusStr.length)
+                            memObj.put("censusStrings", censusRes.optJSONObject("strings") ?: JSONObject())
+                            memObj.put("censusOther", censusRes.optJSONObject("other") ?: JSONObject())
+                        }
+                    }
+                    req(memoryActor, JSONObject().put("type", "detach"))
+                    result.put("spiderMonkeyMemory", memObj)
+                }
+
+                // SpiderMonkey Thread Actor loaded JS/WASM sources (attach -> sources -> immediate detach; never pauses!)
+                if (threadActor.isNotBlank()) {
+                    val attachTh = req(
+                        threadActor,
+                        JSONObject().put("type", "attach").put("options", JSONObject().put("pauseOnExceptions", false))
+                    )
+                    val srcResp = req(threadActor, JSONObject().put("type", "sources"), setOf("sources"))
+                    val srcArr = srcResp?.optJSONArray("sources") ?: JSONArray()
+                    val cleanSources = JSONArray()
+                    for (i in 0 until minOf(srcArr.length(), 300)) {
+                        val so = srcArr.optJSONObject(i) ?: continue
+                        cleanSources.put(JSONObject().apply {
+                            put("url", so.optString("url"))
+                            put("introductionType", so.optString("introductionType"))
+                            put("sourceMapURL", so.optString("sourceMapURL"))
+                            put("isBlackBoxed", so.optBoolean("isBlackBoxed", false))
+                            put("extensionName", so.optString("extensionName"))
+                        })
+                    }
+                    req(threadActor, JSONObject().put("type", "detach"))
+                    result.put("spiderMonkeySourcesCount", srcArr.length())
+                    result.put("spiderMonkeySources", cleanSources)
+                    result.put("threadAttached", attachTh != null && !attachTh.has("error"))
+                }
+
+                // Gecko StyleSheets Actor (includes cross-origin sheets & rule counts)
+                if (styleSheetsActor.isNotBlank()) {
+                    val ssResp = req(styleSheetsActor, JSONObject().put("type", "getStyleSheets"), setOf("styleSheets"))
+                    val ssArr = ssResp?.optJSONArray("styleSheets")
+                    if (ssArr != null) {
+                        val outSs = JSONArray()
+                        for (i in 0 until minOf(ssArr.length(), 120)) {
+                            val st = ssArr.optJSONObject(i) ?: continue
+                            outSs.put(JSONObject().apply {
+                                put("href", st.optString("href"))
+                                put("ruleCount", st.optInt("ruleCount", 0))
+                                put("disabled", st.optBoolean("disabled", false))
+                                put("system", st.optBoolean("system", false))
+                            })
+                        }
+                        result.put("geckoStyleSheets", outSs)
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            result.put("partialError", t.message ?: t::class.java.simpleName)
+        } finally {
+            runCatching { connIn.close() }
+            runCatching { connOut.close() }
+            runCatching { connSocket.close() }
+        }
+        result.put("elapsedMs", System.currentTimeMillis() - t0)
+        return result
+    }
+
     companion object {
+        private val UNSOLICITED_RDP_EVENTS = setOf(
+            "newSource", "tabListChanged", "workerListChanged", "serviceWorkerRegistrationListChanged",
+            "processListChanged", "frameUpdate", "documentEvent", "resource-available-form",
+            "resources-available-array", "networkEvent", "consoleAPICall", "pageError"
+        )
+
         fun encodeRdpPacket(json: JSONObject): ByteArray {
             val body = json.toString().toByteArray(Charsets.UTF_8)
             val prefix = "${body.size}:".toByteArray(Charsets.US_ASCII)

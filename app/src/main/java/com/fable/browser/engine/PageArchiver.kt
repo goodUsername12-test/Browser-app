@@ -13,7 +13,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -110,10 +112,20 @@ class PageArchiver @Inject constructor(
         @Volatile var limitReachedReason: String? = null
         var lastToast: Long = 0L
 
+        val nextDiskSeq = AtomicInteger(0)
         val stagedRecords = ArrayList<StagedRecord>()
         val names = HashSet<String>()
         val failedReasons = ConcurrentLinkedQueue<JSONObject>()
         val writeLock = Any()
+
+        // Level 10/11 Native & C++20 Snapshot state
+        @Volatile var l11ProcStart: JSONObject? = null
+        @Volatile var l11RdpOk: Boolean = false
+        @Volatile var l11RdpJob: Job? = null
+        @Volatile var l11TimelineJob: Job? = null
+        val l10HeapSnapIds = ArrayList<String>()
+        val l10HeapDiffs = JSONArray()
+        val l11ProcSamples = AtomicInteger(0)
 
         // Multi-chunk in-flight staging file
         var openStreamPath: String? = null
@@ -140,6 +152,8 @@ class PageArchiver @Inject constructor(
     @Volatile private var requestedAt: Long = 0L
     @Volatile private var active: Active? = null
     @Volatile var onControlSignal: ((action: String, id: String) -> Unit)? = null
+    @Volatile var onIsRemoteDebuggingEnabled: (() -> Boolean)? = null
+    @Volatile var onSetRemoteDebuggingEnabled: ((Boolean) -> Unit)? = null
 
     init {
         scope.launch {
@@ -299,6 +313,7 @@ class PageArchiver @Inject constructor(
         when (op) {
             "begin" -> begin(id, json)
             "file" -> write(id, json)
+            "heap_raw" -> indexHeapRaw(id, json)
             "fetch_batch" -> fetchBatch(id, json)
             "progress" -> progress(id, json)
             "phase_snapshot_ready" -> {
@@ -352,8 +367,125 @@ class PageArchiver @Inject constructor(
             it.observedResources = json.optInt("observedResources", 0)
         }
         active = a
-        publishUi(a, statusOverride = if (continuous) "Live capture running..." else "Capturing resources...")
+        publishUi(a, statusOverride = if (continuous) "Live L11 snapshot running..." else "Capturing L11 resources...")
         Log.i(TAG, "FABLE-CAPTURE STARTED id=$id mode=${a.mode} continuous=$continuous engine=${a.engine} zeroMutation=${a.readOnlyZeroMutation}")
+        startLevel11NativeCollectors(a)
+    }
+
+    private fun startLevel11NativeCollectors(a: Active) {
+        val isGecko = a.engine.contains("Gecko", ignoreCase = true) && !a.engine.contains("Blink", ignoreCase = true)
+        val wantDeep = a.mode == "memory" || a.mode == "all" || a.mode == "code"
+        if (!wantDeep) return
+
+        // Immediate C++20 procfs + Android process/graphics start snapshot
+        scope.launch {
+            runCatching {
+                val startProc = Level11SnapshotCollector.captureProcfsSnapshot()
+                a.l11ProcStart = startProc
+                stageCompleteBytesLocked(
+                    a,
+                    "native/l11-process-procfs-start.json",
+                    startProc.toString(2).toByteArray(Charsets.UTF_8),
+                    "native://proc/self/start",
+                    "application/json"
+                )
+            }
+            runCatching {
+                val startAndroid = Level11SnapshotCollector.captureAndroidMemoryAndProcesses(context, a.engine)
+                stageCompleteBytesLocked(
+                    a,
+                    "native/l11-android-memory-start.json",
+                    startAndroid.toString(2).toByteArray(Charsets.UTF_8),
+                    "native://android/memory/start",
+                    "application/json"
+                )
+            }
+        }
+
+        // Native GeckoView SpiderMonkey RDP Level 11 census & source registry (async, strictly read-only)
+        if (a.mode == "memory") {
+            a.l11RdpJob = scope.launch {
+                runCatching {
+                    val rdpSnap = Level11SnapshotCollector.captureGeckoSpiderMonkeyRdp(
+                        packageName = context.packageName,
+                        activePageUrl = a.page,
+                        isGeckoTab = isGecko,
+                        isRemoteDebuggingEnabled = onIsRemoteDebuggingEnabled,
+                        setRemoteDebuggingEnabled = onSetRemoteDebuggingEnabled
+                    )
+                    a.l11RdpOk = rdpSnap.optBoolean("ok", false)
+                    stageCompleteBytesLocked(
+                        a,
+                        "native/l11-gecko-rdp-spidermonkey.json",
+                        rdpSnap.toString(2).toByteArray(Charsets.UTF_8),
+                        "native://gecko/rdp/spidermonkey",
+                        "application/json"
+                    )
+                }
+            }
+        }
+
+        // Continuous native process timeline sampling (honors Pause/Resume/Stop/Cancel cleanly)
+        if (a.continuous) {
+            a.l11TimelineJob = scope.launch {
+                var sampleIdx = 0
+                while (!a.stopRequested.get() && !a.cancelled.get() && !a.finalizing.get() && sampleIdx < 40) {
+                    delay(2_500L)
+                    if (a.stopRequested.get() || a.cancelled.get() || a.finalizing.get()) break
+                    if (a.paused.get()) continue
+                    sampleIdx++
+                    runCatching {
+                        val curProc = Level11SnapshotCollector.captureProcfsSnapshot()
+                        val delta = Level11SnapshotCollector.computeProcessDelta(a.l11ProcStart, curProc)
+                        val row = JSONObject().apply {
+                            put("sampleIndex", sampleIdx)
+                            put("capturedAt", java.time.Instant.now().toString())
+                            put("process", curProc.optJSONObject("process") ?: JSONObject())
+                            put("statusKb", curProc.optJSONObject("statusKb") ?: JSONObject())
+                            put("smapsRollupKb", curProc.optJSONObject("smapsRollupKb") ?: JSONObject())
+                            put("vmaSummary", curProc.optJSONObject("vmaSummary") ?: JSONObject())
+                            put("deltaFromStart", delta)
+                        }
+                        if (stageCompleteBytesLocked(
+                                a,
+                                "native/timeline/proc-sample-$sampleIdx.json",
+                                row.toString(2).toByteArray(Charsets.UTF_8),
+                                "native://timeline/$sampleIdx",
+                                "application/json"
+                            )
+                        ) {
+                            a.l11ProcSamples.incrementAndGet()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun indexHeapRaw(id: String, json: JSONObject) {
+        val a = active?.takeIf { it.id == id } ?: return
+        if (a.paused.get() || a.stopRequested.get() || a.cancelled.get() || a.finalizing.get()) return
+        val rawPayload = json.optString("payload")
+        if (rawPayload.isBlank()) return
+        val sampleNum = json.optInt("sampleIdx", a.l10HeapSnapIds.size + 1)
+        val snapId = "arch_${a.id.take(8)}_$sampleNum"
+        runCatching {
+            val indexed = NativeDevToolsCore.indexHeapSnapshot(snapId, rawPayload)
+            val prevId: String?
+            synchronized(a.l10HeapSnapIds) {
+                prevId = a.l10HeapSnapIds.lastOrNull()
+                a.l10HeapSnapIds.add(snapId)
+            }
+            val outPath = if (sampleNum <= 1) "native/l10-heap-index-cpp20.json" else "native/timeline/heap-index-$sampleNum.json"
+            stageCompleteBytesLocked(a, outPath, indexed.toByteArray(Charsets.UTF_8), "native://cpp20/heap/$sampleNum", "application/json")
+            if (prevId != null) {
+                val diffRaw = NativeDevToolsCore.diffHeapSnapshots(prevId, snapId)
+                runCatching {
+                    val diffObj = JSONObject(diffRaw).put("sampleIndex", sampleNum)
+                    synchronized(a.l10HeapDiffs) { a.l10HeapDiffs.put(diffObj) }
+                }
+            }
+        }
     }
 
     private fun hasDiskHeadroom(dir: File): Boolean {
@@ -407,9 +539,8 @@ class PageArchiver @Inject constructor(
                 a.limitReachedReason = "low_disk_space"
                 return false
             }
-            closeOpenStreamLocked(a, commit = false)
             val archiveName = allocateUniqueNameLocked(a, rawPath)
-            val idx = a.stagedRecords.size + 1
+            val idx = a.nextDiskSeq.incrementAndGet()
             val partFile = File(a.stagingDir, "f_${idx}.part")
             val finalFile = File(a.stagingDir, "f_${idx}.dat")
             FileOutputStream(partFile).use { fos ->
@@ -491,7 +622,7 @@ class PageArchiver @Inject constructor(
                     return
                 }
                 val archiveName = allocateUniqueNameLocked(a, path)
-                val idx = a.stagedRecords.size + 1
+                val idx = a.nextDiskSeq.incrementAndGet()
                 val partFile = File(a.stagingDir, "f_${idx}.part")
                 val finalFile = File(a.stagingDir, "f_${idx}.dat")
                 a.openStreamPath = archiveName
@@ -704,10 +835,82 @@ class PageArchiver @Inject constructor(
         }
     }
 
-    private fun finish(id: String, partial: Boolean) {
+    private fun stageFinalRecordUnchecked(a: Active, rawPath: String, bytes: ByteArray, sourceUrl: String) {
+        synchronized(a.writeLock) {
+            if (a.cancelled.get()) return
+            if (!hasDiskHeadroom(a.stagingDir)) return
+            val archiveName = allocateUniqueNameLocked(a, rawPath)
+            val idx = a.nextDiskSeq.incrementAndGet()
+            val partFile = File(a.stagingDir, "f_${idx}.part")
+            val finalFile = File(a.stagingDir, "f_${idx}.dat")
+            FileOutputStream(partFile).use { fos ->
+                if (bytes.isNotEmpty()) fos.write(bytes)
+                fos.flush()
+            }
+            if (!partFile.renameTo(finalFile)) {
+                partFile.copyTo(finalFile, overwrite = true)
+                partFile.delete()
+            }
+            val hashHex = if (bytes.isNotEmpty()) java.lang.Long.toHexString(NativeFastEngine.hash64(bytes)) else "0"
+            val rec = StagedRecord(archiveName, finalFile, bytes.size.toLong(), sourceUrl, "application/json", hashHex)
+            a.stagedRecords.add(rec)
+            a.files++
+            a.bytes += bytes.size.toLong()
+            appendJournalLocked(a, rec)
+        }
+    }
+
+    private fun stageFinalLevel11Records(a: Active) {
+        runCatching {
+            val endProc = Level11SnapshotCollector.captureProcfsSnapshot()
+            stageFinalRecordUnchecked(
+                a,
+                "native/l11-process-procfs-end.json",
+                endProc.toString(2).toByteArray(Charsets.UTF_8),
+                "native://proc/self/end"
+            )
+            val delta = Level11SnapshotCollector.computeProcessDelta(a.l11ProcStart, endProc)
+            stageFinalRecordUnchecked(
+                a,
+                "native/l11-process-delta.json",
+                delta.toString(2).toByteArray(Charsets.UTF_8),
+                "native://proc/self/delta"
+            )
+        }
+        runCatching {
+            val endAndroid = Level11SnapshotCollector.captureAndroidMemoryAndProcesses(context, a.engine)
+            stageFinalRecordUnchecked(
+                a,
+                "native/l11-android-memory-and-processes.json",
+                endAndroid.toString(2).toByteArray(Charsets.UTF_8),
+                "native://android/memory/end"
+            )
+        }
+        runCatching {
+            val diffsCopy = synchronized(a.l10HeapDiffs) { JSONArray(a.l10HeapDiffs.toString()) }
+            if (diffsCopy.length() > 0) {
+                val out = JSONObject().put("ok", true).put("diffCount", diffsCopy.length()).put("diffs", diffsCopy)
+                stageFinalRecordUnchecked(
+                    a,
+                    "native/l10-heap-diffs-cpp20.json",
+                    out.toString(2).toByteArray(Charsets.UTF_8),
+                    "native://cpp20/heap/diffs"
+                )
+            }
+        }
+    }
+
+    private suspend fun finish(id: String, partial: Boolean) {
         val a = active?.takeIf { it.id == id } ?: return
         if (!a.finalizing.compareAndSet(false, true)) return
-        publishUi(a, phaseOverride = CapturePhase.FINALIZING, statusOverride = "Packing ZIP archive...")
+        publishUi(a, phaseOverride = CapturePhase.FINALIZING, statusOverride = "Finalizing Level 11 snapshot & packing ZIP...")
+
+        // Stop continuous native timeline and wait briefly for in-flight RDP collector
+        a.l11TimelineJob?.cancel()
+        withTimeoutOrNull(2_200L) { a.l11RdpJob?.join() }
+
+        // Capture final Level 11 C++20 procfs snapshot, process delta, Android child-process/GPU memory, and C++20 heap diffs
+        stageFinalLevel11Records(a)
 
         val snapshotRecords: List<StagedRecord>
         synchronized(a.writeLock) {
@@ -733,8 +936,40 @@ class PageArchiver @Inject constructor(
             )))
         }
 
+        val paths = snapshotRecords.map { it.archivePath }
+        val layers = JSONArray().apply {
+            if (paths.any { it.contains("l1-js-heap-graph") || it.contains("js-heap-and-webgl") }) put("L1_js_heap_graph")
+            if (paths.any { it.contains("l2-dom-and-ui") || it.contains("rendered-dom") }) put("L2_dom_shadow_ui_cssom")
+            if (paths.any { it.contains("l3-binary-buffers") || it.startsWith("memory/binary/") }) put("L3_binary_arraybuffers_typedarrays")
+            if (paths.any { it.contains("l4-storage-and-origin") || it.contains("local-storage") || it.contains("indexeddb") }) put("L4_storage_idb_cache_opfs")
+            if (paths.any { it.contains("l5-descriptors-and-prototypes") }) put("L5_descriptors_accessors_integrity")
+            if (paths.any { it.contains("l6-wasm-inventory") || it.startsWith("memory/wasm/") || it.endsWith(".wasm") }) put("L6_wasm_linear_memory_modules")
+            if (paths.any { it.contains("l7-workers-and-realms") || it.contains("service-workers") }) put("L7_workers_locks_iframes_realms")
+            if (paths.any { it.contains("l8-graphics-and-media") || it.startsWith("memory/shaders/") || it.startsWith("memory/canvas-") }) put("L8_canvas_webgl_glsl_webgpu_audio")
+            if (paths.any { it.contains("l9-network-and-protocols") || it.endsWith(".har") || it.contains("tls-and-connections") }) put("L9_network_har_tls_websockets_webrtc")
+            if (paths.any { it.contains("l10-provenance-and-timeline") || it.contains("l10-heap-index-cpp20") || it.contains("timeline/") }) put("L10_retainers_cpp20_heap_timeline")
+            if (paths.any { it.startsWith("native/l11-") }) put("L11_native_procfs_vma_jit_child_processes_rdp")
+        }
+        val level11Summary = JSONObject().apply {
+            put("maxLevelReached", 11)
+            put("layersCaptured", layers)
+            put("nativeCpp20Procfs", paths.any { it.contains("l11-process-procfs") })
+            put("nativeCpp20LibraryLoaded", NativeDevToolsCore.isNativeAvailable)
+            put("androidChildProcessesCaptured", paths.any { it.contains("l11-android-memory-and-processes") })
+            put("geckoSpiderMonkeyRdpAttempted", paths.any { it.contains("l11-gecko-rdp-spidermonkey") })
+            put("geckoSpiderMonkeyRdpConnected", a.l11RdpOk)
+            put("cpp20HeapIndexed", paths.any { it.contains("l10-heap-index-cpp20") })
+            put("binaryBuffersDumped", paths.count { it.startsWith("memory/binary/") })
+            put("wasmLinearMemoriesDumped", paths.count { it.startsWith("memory/wasm/") && it.endsWith(".bin") })
+            put("glslShadersDumped", paths.count { it.startsWith("memory/shaders/") })
+            put("canvasesDumped", paths.count { it.startsWith("memory/canvas-") })
+            put("timelineSamples", paths.count { it.contains("timeline/") })
+            put("nativeFilesCount", paths.count { it.startsWith("native/") })
+        }
+
         val manifest = JSONObject().apply {
-            put("schema", "fable-page-archive-v3")
+            put("schema", "fable-page-archive-v4-level11")
+            put("level11", level11Summary)
             put("status", if (partial || a.limitReachedReason != null) "partial" else "complete")
             put("capturedAt", java.time.Instant.now().toString())
             put("durationMs", (System.currentTimeMillis() - a.startedAtMs).coerceAtLeast(0L))
@@ -887,6 +1122,8 @@ class PageArchiver @Inject constructor(
         active = null
         pendingId = null
         if (a != null) {
+            a.l11TimelineJob?.cancel()
+            a.l11RdpJob?.cancel()
             synchronized(a.writeLock) {
                 closeOpenStreamLocked(a, commit = false)
             }

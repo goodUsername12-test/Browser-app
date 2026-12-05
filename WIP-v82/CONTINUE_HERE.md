@@ -1,0 +1,23 @@
+# Fable Browser v82-level11-omni-snapshot-1
+
+- Base: `v81-omega-devtools-ce-speed-1` (`12b0cba`)
+- Version: `v82-level11-omni-snapshot-1` (`v1.82.0`, `versionCode 75`)
+- Upgrade target: `"Download memory snapshot (.zip)"` upgraded to **Level 1 through Level 11** comprehensive read-only capture with **zero page code edits**:
+  - **Levels 1-10 (Page Read-Only Deep Collector in `page_tools.js` & `HybridEngineBridge.kt`)**:
+    - Strict `Object.getOwnPropertyDescriptor` traversal (never invokes arbitrary page getters, never wraps prototypes or mutates page code), plus GeckoView `window.wrappedJSObject` fix and cross-realm safe inspection.
+    - L1: JS object graph, framework/engine roots (Unity, Emscripten, Three, Babylon, Pixi, Phaser, Godot, React Fiber, Vue, Svelte), numeric state index, constructor histogram.
+    - L2: DOM & UI state, open Shadow DOM trees, detached DOM nodes, interactive controls (passwords redacted by default), `:root` CSS vars, active Web Animations, media states.
+    - L3: Raw binary dumps of `ArrayBuffer`, `SharedArrayBuffer`, `TypedArray`, `DataView`, and discovered `Blob`/`File` objects with entropy, hex, and string previews.
+    - L4: `localStorage`, `sessionStorage`, `IndexedDB`, `CacheStorage`, `ServiceWorkers`, `StorageManager.estimate/persisted`, Origin Private File System (OPFS) file dumps, permissions, cookie privacy policy enforcement.
+    - L5: Frozen/sealed containers, accessors, non-writable/non-configurable descriptors, Symbol keys, and read-only native API integrity audit.
+    - L6: `WebAssembly.Memory` full (<4MB) and sparse non-zero 64KB page dumps with exact offset `pagemap.json` (handles 48MB+ Unity heaps cleanly), `Module` exports/imports/custom sections, `Instance` exports, `Table`, `Global`, and extracted WASM strings.
+    - L7: Workers, SharedWorkers, MessagePorts, BroadcastChannels, OffscreenCanvas, Web Locks (`navigator.locks.query`), and iframe realm topology.
+    - L8: Live canvas PNGs, WebGL/WebGL2 limits/state/extensions, live compiled GLSL shader source extraction (`memory/shaders/*.glsl`), active uniforms/attributes, AudioContext, and read-only WebGPU adapter info.
+    - L9: HAR 1.2, resource/paint/mark/measure timings, live `WebSocket` & `RTCPeerConnection.getStats()`, plus GeckoView browser-layer TLS certificates, cipher suites, IPs, and WebSocket handshakes (`devtools/tls-and-connections.json`).
+    - L10: Retainer provenance chains, C++20 `NativeDevToolsCore.indexHeapSnapshot` & `diffHeapSnapshots` leak scoring, and continuous live timeline delta sampling honoring Pause/Resume/Stop/Cancel.
+  - **Level 11 (Native Browser-Process, C++20 Procfs, Android Child Processes & GeckoView SpiderMonkey RDP in `fable_devtools.cpp`, `NativeDevToolsCore.kt`, `GeckoRdpClient.kt`, `Level11SnapshotCollector.kt`, `PageArchiver.kt`, `EngineManager.kt`, `ProxyConfig.kt`)**:
+    - C++20 JNI `/proc/self/*` analyzer (`status`, `smaps_rollup`, full `/proc/self/maps` VMA classifier including Gecko/Blink/ART/GPU/RWX JIT pages, per-thread CPU ticks, open FD classifier, `/proc/self/io`, `/proc/meminfo`, `/proc/loadavg`) at start & end + exact process delta.
+    - Android `Debug.MemoryInfo` (including `summary.graphics` EGL/GPU KB), native heap, and `ActivityManager.getProcessMemoryInfo` across ALL app & child processes (`:tab`, `:gpu`, Blink renderer).
+    - GeckoView native SpiderMonkey RDP collector (`memoryActor.takeCensus` C++ GC breakdown, `measure`, `residentUnique`, `threadActor.sources`, `listProcesses`, `listWorkers`, `listServiceWorkerRegistrations`, `deviceActor.getDescription`, `styleSheetsActor`).
+    - Fixed pre-existing `PageArchiver.stageCompleteBytesLocked` stream clobber / file-sequence collision race bug and `blocker.js` `fable-save` field forwarding bug.
+- `:local-bloxd` untouched (`FABLE-APPLY-APP`).

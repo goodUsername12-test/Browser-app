@@ -1280,16 +1280,104 @@ if [ -n "$SNAP_ZIP" ]; then
 import json, sys, zipfile
 try:
     z = zipfile.ZipFile(sys.argv[1])
-    names = z.namelist()
+    names = set(z.namelist())
     man = json.loads(z.read("capture-manifest.json").decode()) if "capture-manifest.json" in names else {}
+    l11 = man.get("level11", {})
+    req = [
+        "memory/l1-js-heap-graph.json",
+        "memory/l2-dom-and-ui.json",
+        "memory/l3-binary-buffers.json",
+        "memory/l4-storage-and-origin.json",
+        "memory/l5-descriptors-and-prototypes.json",
+        "memory/l6-wasm-inventory.json",
+        "memory/l7-workers-and-realms.json",
+        "memory/l8-graphics-and-media.json",
+        "memory/l9-network-and-protocols.json",
+        "memory/l10-provenance-and-timeline.json",
+        "native/l11-process-procfs-start.json",
+        "native/l11-process-procfs-end.json",
+        "native/l11-process-delta.json",
+        "native/l11-android-memory-and-processes.json",
+        "native/l10-heap-index-cpp20.json",
+        "capture-journal.jsonl",
+    ]
+    missing = [r for r in req if r not in names]
+    l1 = json.loads(z.read("memory/l1-js-heap-graph.json").decode()) if "memory/l1-js-heap-graph.json" in names else {}
+    p_end = json.loads(z.read("native/l11-process-procfs-end.json").decode()) if "native/l11-process-procfs-end.json" in names else {}
+    a_end = json.loads(z.read("native/l11-android-memory-and-processes.json").decode()) if "native/l11-android-memory-and-processes.json" in names else {}
+    integ = l1.get("customGlobals", {}).get("__fableTestIntegrity")
+    vmas = p_end.get("vmaSummary", {}).get("totalRegions", 0)
+    procs = len(a_end.get("appAndChildProcesses", []))
     tot = sum(i.file_size for i in z.infolist())
-    print(f"OK {len(names)} files ({tot//1024}KB) schema={man.get('schema')} status={man.get('status')} continuous={man.get('continuous')} zeroMut={man.get('zeroMutation')} journal={'capture-journal.jsonl' in names}")
+    if missing or integ != "UNTOUCHED_ORIGINAL_CODE" or vmas <= 0:
+        print(f"BAD SNAPSHOT L11 missing={missing} integ={integ} vmas={vmas}")
+    else:
+        print(f"OK {len(names)} files ({tot//1024}KB) schema={man.get('schema')} maxL={l11.get('maxLevelReached')} layers={len(l11.get('layersCaptured', []))} status={man.get('status')} continuous={man.get('continuous')} zeroMut={man.get('zeroMutation')} integ=OK cpp20={l11.get('nativeCpp20LibraryLoaded')} vmas={vmas} procs={procs} timeline={l11.get('timelineSamples')}")
 except Exception as e:
     print(f"BAD SNAPSHOT ZIP: {e}")
 PYSNAP
 )"
 fi
-step "controllable live snapshot Pause/Resume/Stop ($SNAP_ZIP_REPORT)"
+step "controllable live snapshot Pause/Resume/Stop Blink L11 ($SNAP_ZIP_REPORT)"
+
+log "Phase 5B: GeckoView Level 11 Live Memory Snapshot (wrappedJSObject + C++20 Procfs + SpiderMonkey RDP + TLS)"
+adb shell ls /sdcard/Download > "$ART/dl-before-gecko-snap.txt" 2>/dev/null || true
+timeout 90 adb shell am start -W -a android.intent.action.VIEW -d "http://127.0.0.1:18080/index.html" --ez fable_reuse_tab true --ez fable_hybrid false -n "$ACT" >> "$ART/nav.txt" 2>&1
+sleep 10
+adb shell am start -n "$ACT" --ez fable_start_snapshot true >/dev/null 2>&1 || true
+sleep 8
+adb shell am start -n "$ACT" --ez fable_stop_capture true >/dev/null 2>&1 || true
+sleep 14
+adb shell ls /sdcard/Download > "$ART/dl-after-gecko-snap.txt" 2>/dev/null || true
+GECKO_SNAP_ZIP="$(comm -13 <(sort "$ART/dl-before-gecko-snap.txt") <(sort "$ART/dl-after-gecko-snap.txt") | tr -d '\r' | grep -i '\.zip$' | head -n 1)"
+GECKO_SNAP_REPORT="NO GECKO SNAPSHOT ZIP CREATED"
+if [ -n "$GECKO_SNAP_ZIP" ]; then
+  adb pull "/sdcard/Download/$GECKO_SNAP_ZIP" "$ART/gecko-snapshot.zip" >/dev/null 2>&1 || true
+  GECKO_SNAP_REPORT="$(python3 - "$ART/gecko-snapshot.zip" <<'PYGSNAP'
+import json, sys, zipfile
+try:
+    z = zipfile.ZipFile(sys.argv[1])
+    names = set(z.namelist())
+    man = json.loads(z.read("capture-manifest.json").decode()) if "capture-manifest.json" in names else {}
+    l11 = man.get("level11", {})
+    req = [
+        "memory/l1-js-heap-graph.json",
+        "memory/l2-dom-and-ui.json",
+        "memory/l3-binary-buffers.json",
+        "memory/l4-storage-and-origin.json",
+        "memory/l5-descriptors-and-prototypes.json",
+        "memory/l6-wasm-inventory.json",
+        "memory/l7-workers-and-realms.json",
+        "memory/l8-graphics-and-media.json",
+        "memory/l9-network-and-protocols.json",
+        "memory/l10-provenance-and-timeline.json",
+        "native/l11-process-procfs-start.json",
+        "native/l11-process-procfs-end.json",
+        "native/l11-process-delta.json",
+        "native/l11-android-memory-and-processes.json",
+        "native/l11-gecko-rdp-spidermonkey.json",
+        "native/l10-heap-index-cpp20.json",
+    ]
+    missing = [r for r in req if r not in names]
+    l1 = json.loads(z.read("memory/l1-js-heap-graph.json").decode()) if "memory/l1-js-heap-graph.json" in names else {}
+    rdp = json.loads(z.read("native/l11-gecko-rdp-spidermonkey.json").decode()) if "native/l11-gecko-rdp-spidermonkey.json" in names else {}
+    p_end = json.loads(z.read("native/l11-process-procfs-end.json").decode()) if "native/l11-process-procfs-end.json" in names else {}
+    integ = l1.get("customGlobals", {}).get("__fableTestIntegrity")
+    vmas = p_end.get("vmaSummary", {}).get("totalRegions", 0)
+    rdp_ok = rdp.get("ok", False)
+    rdp_src = rdp.get("spiderMonkeySourcesCount", 0)
+    rdp_census = "census" in rdp.get("spiderMonkeyMemory", {})
+    tot = sum(i.file_size for i in z.infolist())
+    if missing or integ != "UNTOUCHED_ORIGINAL_CODE" or vmas <= 0:
+        print(f"BAD GECKO L11 missing={missing} integ={integ} vmas={vmas} rdp_ok={rdp_ok}")
+    else:
+        print(f"OK {len(names)} files ({tot//1024}KB) layers={len(l11.get('layersCaptured', []))} zeroMut={man.get('zeroMutation')} integ=OK vmas={vmas} rdp_ok={rdp_ok} rdp_sources={rdp_src} rdp_census={rdp_census} tls={'devtools/tls-and-connections.json' in names}")
+except Exception as e:
+    print(f"BAD GECKO SNAPSHOT ZIP: {e}")
+PYGSNAP
+)"
+fi
+step "GeckoView Level 11 snapshot ($GECKO_SNAP_REPORT)"
 
 log "Phase 6: Website Speed Control v58 (OFF -> 0.1x -> 3.5x -> Live Blink no-refresh -> 300x -> OFF + stealth)"
 timeout 90 adb shell "am start -W -a android.intent.action.VIEW -d 'http://127.0.0.1:18080/speed.html?tag=off_blink&ms=300' --ez fable_hybrid true -n '$ACT'" >> "$ART/nav.txt" 2>&1
@@ -1527,6 +1615,7 @@ FAIL_REASONS=""
 [ "$LOCAL_BLOXD_OK" != "yes" ] && OVERALL_FAIL=1 && FAIL_REASONS="${FAIL_REASONS} local-bloxd-missing"
 echo "$CODE_ZIP_REPORT" | grep -q "^OK " || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} page-code-zip"; }
 echo "$SNAP_ZIP_REPORT" | grep -q "^OK " || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} snapshot-zip"; }
+echo "$GECKO_SNAP_REPORT" | grep -q "^OK " || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} gecko-l11-snapshot-zip"; }
 grep -q "REQ_COOKIE_CHECK ok=True" "$ART/server.log" || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} cookie-persist"; }
 grep -q "REQ_PRIVACY path=/privacy.html?keep=2 gpc=1" "$ART/server.log" || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} blink-privacy-on-hdr"; }
 grep -q 'FABLE-PRIVACY-PROBE.*"gpc":true.*"hasHybridMarker":false.*"hasBattery":false' "$ART/logcat.txt" || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} blink-privacy-on-js"; }
@@ -1805,6 +1894,7 @@ VERDICT="PASS"
   echo '```'
   echo "Page Code ZIP: $CODE_ZIP_REPORT"
   echo "Snapshot ZIP:  $SNAP_ZIP_REPORT"
+  echo "Gecko L11 ZIP: $GECKO_SNAP_REPORT"
   echo "${CAPTURE_LINES:-(none)}"
   echo '```'
   echo "### Freeze / Crash Check"

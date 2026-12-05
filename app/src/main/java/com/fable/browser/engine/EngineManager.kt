@@ -461,12 +461,21 @@ class EngineManager @Inject constructor(
             )
     }
 
+    @Volatile private var remoteDebuggingActive = false
+
     private fun useShield(ext: WebExtension) {
         shieldExtension = ext
         proxyConfig.attach(ext)
+        proxyConfig.setRemoteDebuggingAccess(
+            isEnabled = { remoteDebuggingActive },
+            setEnabled = { setRemoteDebuggingEnabled(it) }
+        )
     }
 
+    fun isRemoteDebuggingEnabled(): Boolean = remoteDebuggingActive
+
     fun setRemoteDebuggingEnabled(enabled: Boolean) {
+        remoteDebuggingActive = enabled
         runCatching { _runtime?.settings?.setRemoteDebuggingEnabled(enabled) }
     }
 

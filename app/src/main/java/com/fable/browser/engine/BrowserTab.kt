@@ -110,6 +110,7 @@ class BrowserTab(
     @Volatile var hybridExtraHeadersProvider: ((String) -> Map<String, String>)? = null
     @Volatile var hybridArchiveScriptProvider: ((String, String, Boolean) -> String)? = null
     @Volatile var hybridArchiveMessageHandler: ((String) -> Unit)? = null
+    @Volatile var hybridArchiveControlStateProvider: ((String) -> String)? = null
     @Volatile var hybridDownloadHandler: ((String, String?, String?, String?) -> Unit)? = null
     @Volatile var hybridFileSaveHandler: ((java.io.File, String, String) -> Unit)? = null
     @Volatile var hybridScrollHandler: ((Int) -> Unit)? = null

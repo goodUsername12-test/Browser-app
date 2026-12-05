@@ -765,6 +765,15 @@ class TabManager @Inject constructor(
         tab.hybridArchiveMessageHandler = { rawJson ->
             proxyConfig.onHybridArchiveMessage(rawJson)
         }
+        tab.hybridArchiveControlStateProvider = { reqId ->
+            val st = proxyConfig.captureState.value
+            when {
+                st.sessionId != reqId -> "stopped"
+                st.phase == CapturePhase.PAUSED -> "paused"
+                st.phase == CapturePhase.CAPTURING -> "active"
+                else -> "stopped"
+            }
+        }
         tab.hybridDownloadHandler = { url, contentDisposition, mimeType, userAgent ->
             if (url.startsWith("http://", ignoreCase = true) ||
                 url.startsWith("https://", ignoreCase = true) ||

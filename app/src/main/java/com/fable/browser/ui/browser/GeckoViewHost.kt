@@ -123,6 +123,11 @@ private class FableHybridJsBridge(
     }
 
     @JavascriptInterface
+    fun getArchiveControlState(reqId: String): String {
+        return tab.hybridArchiveControlStateProvider?.invoke(reqId) ?: "stopped"
+    }
+
+    @JavascriptInterface
     fun onHeavyBurst() {
         NativeFastEngine.notifyHeavyLoadBurst()
     }

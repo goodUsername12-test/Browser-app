@@ -59,3 +59,7 @@
 
 -keep class com.fable.browser.engine.NativeMemoryScanner { *; }
 -keep class com.fable.browser.engine.WebsiteMemoryEngine { *; }
+
+-keep class com.fable.browser.engine.NativeDevToolsCore { *; }
+-keep class com.fable.browser.engine.GeckoRdpClient { *; }
+-keep class com.fable.browser.engine.Level11SnapshotCollector { *; }

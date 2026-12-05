@@ -73,6 +73,11 @@ class ProxyConfig @Inject constructor(
         port?.postMessage(configJson())
     }
 
+    fun setRemoteDebuggingAccess(isEnabled: () -> Boolean, setEnabled: (Boolean) -> Unit) {
+        pageArchiver.onIsRemoteDebuggingEnabled = isEnabled
+        pageArchiver.onSetRemoteDebuggingEnabled = setEnabled
+    }
+
     fun attach(extension: WebExtension) {
         extension.setMessageDelegate(this, NATIVE_APP)
     }

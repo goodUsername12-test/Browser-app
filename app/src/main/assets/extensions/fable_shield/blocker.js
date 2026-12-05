@@ -994,6 +994,7 @@ function onNativeMessage(msg) {
         flushLiveSessionEnd(targetId, targetUrl);
       }
     }
+    broadcastToActiveTab({ type: "fable-capture-control", action: act, id: cid });
   }
 }
 
@@ -1276,6 +1277,7 @@ function captureStreamIfEnabled(details) {
     }
     if (details.type === "main_frame") {
       tabNetStore.delete(tabId);
+      tabConnStore.delete(tabId);
       while (tabNetStore.size >= 3) {
         const oldestTabId = tabNetStore.keys().next().value;
         tabNetStore.delete(oldestTabId);
@@ -1373,7 +1375,91 @@ function captureStreamIfEnabled(details) {
   }
 }
 
+const tabConnStore = new Map();
+function getTabConnStore(tabId) {
+  let cs = tabConnStore.get(tabId);
+  if (!cs) {
+    while (tabConnStore.size >= 4) {
+      const k = tabConnStore.keys().next().value;
+      tabConnStore.delete(k);
+    }
+    cs = { tlsByHost: new Map(), websockets: [], completed: [] };
+    tabConnStore.set(tabId, cs);
+  }
+  return cs;
+}
+
+function recordCompletedNet(details) {
+  try {
+    if (!details || typeof details.tabId !== "number" || details.tabId < 0) return;
+    const cs = getTabConnStore(details.tabId);
+    if (details.type === "main_frame") {
+      cs.tlsByHost.clear();
+      cs.websockets = [];
+      cs.completed = [];
+    }
+    if (details.type === "websocket" && cs.websockets.length < 100) {
+      cs.websockets.push({
+        url: String(details.url || ""),
+        statusCode: details.statusCode || 0,
+        ip: String(details.ip || ""),
+        fromCache: !!details.fromCache,
+        ts: Date.now()
+      });
+    }
+    if (cs.completed.length < 400) {
+      cs.completed.push({
+        url: String(details.url || "").slice(0, 500),
+        type: String(details.type || ""),
+        method: String(details.method || "GET"),
+        statusCode: details.statusCode || 0,
+        ip: String(details.ip || ""),
+        fromCache: !!details.fromCache,
+        ts: Date.now()
+      });
+    }
+  } catch (_) {}
+}
+
 function onHeadersReceived(details) {
+  try {
+    const wr = browser.webRequest;
+    if (wr && typeof wr.getSecurityInfo === "function" && details && typeof details.tabId === "number" && details.tabId >= 0) {
+      const h = hostOf(details.url || "");
+      const cs = getTabConnStore(details.tabId);
+      if (details.type === "main_frame") {
+        cs.tlsByHost.clear();
+        cs.websockets = [];
+        cs.completed = [];
+      }
+      if (h && !cs.tlsByHost.has(h) && cs.tlsByHost.size < 40) {
+        wr.getSecurityInfo(details.requestId, { certificateChain: true }).then((sec) => {
+          if (!sec) return;
+          const certs = Array.isArray(sec.certificates) ? sec.certificates.slice(0, 6).map((c) => ({
+            subject: String(c.subject || ""),
+            issuer: String(c.issuer || ""),
+            serialNumber: String(c.serialNumber || ""),
+            fingerprintSha256: c.fingerprint && c.fingerprint.sha256 ? String(c.fingerprint.sha256) : "",
+            validity: c.validity ? { start: c.validity.start, end: c.validity.end } : null,
+            isBuiltInRoot: !!c.isBuiltInRoot
+          })) : [];
+          cs.tlsByHost.set(h, {
+            host: h,
+            state: String(sec.state || ""),
+            protocolVersion: String(sec.protocolVersion || ""),
+            cipherSuite: String(sec.cipherSuite || ""),
+            keaGroupName: String(sec.keaGroupName || ""),
+            signatureSchemeName: String(sec.signatureSchemeName || ""),
+            hsts: !!sec.hsts,
+            hpkp: !!sec.hpkp,
+            isExtendedValidation: !!sec.isExtendedValidation,
+            certificateTransparencyStatus: String(sec.certificateTransparencyStatus || ""),
+            certificates: certs
+          });
+        }).catch(() => {});
+      }
+    }
+  } catch (_) {}
   const m = reqMeta.get(details.requestId);
   if (!m) return;
   m.status = details.statusCode || 200;
@@ -1757,7 +1843,11 @@ function registerListeners() {
   addListenerSafe(wr.onBeforeRequest, onBeforeRequest, { urls: ["<all_urls>"] }, ["blocking"]);
   if (wr.onHeadersReceived) {
     if (wr.onHeadersReceived.hasListener(onHeadersReceived)) wr.onHeadersReceived.removeListener(onHeadersReceived);
-    addListenerSafe(wr.onHeadersReceived, onHeadersReceived, { urls: ["<all_urls>"] }, ["responseHeaders"]);
+    addListenerSafe(wr.onHeadersReceived, onHeadersReceived, { urls: ["<all_urls>"] }, ["blocking", "responseHeaders"]);
+  }
+  if (wr.onCompleted) {
+    if (wr.onCompleted.hasListener(recordCompletedNet)) wr.onCompleted.removeListener(recordCompletedNet);
+    addListenerSafe(wr.onCompleted, recordCompletedNet, { urls: ["<all_urls>"] }, []);
   }
   replaceListener(
     wr.onBeforeSendHeaders,
@@ -1966,6 +2056,26 @@ browser.runtime.onMessage.addListener((msg, sender) => {
       }
       store.bytes = 0;
     }
+    try {
+      const cs = tabConnStore.get(tabId);
+      if (cs && (cs.tlsByHost.size > 0 || cs.websockets.length > 0 || cs.completed.length > 0)) {
+        const tlsObj = {
+          level: 9,
+          source: "gecko-webRequest-securityInfo",
+          tlsHosts: Array.from(cs.tlsByHost.values()),
+          websocketHandshakes: cs.websockets.slice(0, 100),
+          completedConnections: cs.completed.slice(0, 400)
+        };
+        const tlsBytes = new TextEncoder().encode(JSON.stringify(tlsObj, null, 2));
+        const chunk = 512 * 1024;
+        let seqT = 0;
+        for (let off = 0; off < tlsBytes.length; off += chunk) {
+          const end = Math.min(tlsBytes.length, off + chunk);
+          postNative({ type: "save-page-data", id, op: "file", path: "devtools/tls-and-connections.json", seq: seqT++, last: end >= tlsBytes.length, data: b64Bytes(tlsBytes.subarray(off, end)), incognito });
+        }
+        flushed.push({ path: "devtools/tls-and-connections.json", url: "devtools://tls-and-connections", kind: "devtools:tls", type: "application/json", size: tlsBytes.length });
+      }
+    } catch (_) {}
     return { flushed };
     })();
   }
@@ -1988,6 +2098,12 @@ browser.runtime.onMessage.addListener((msg, sender) => {
         count: Number(msg.count) || 0,
         bytes: Number(msg.bytes) || 0,
         message: String(msg.message || ""),
+        continuous: msg.continuous === true,
+        readOnly: msg.readOnly !== false,
+        includeCookies: msg.includeCookies === true,
+        observedResources: Number(msg.observedResources) || 0,
+        payload: typeof msg.payload === "string" ? msg.payload : "",
+        sampleIdx: Number(msg.sampleIdx) || 0,
         incognito: !!(tab && tab.incognito),
       });
     }

@@ -474,11 +474,18 @@ class GeckoRdpClient(private val packageName: String) {
 
         fun readPacket(ins: InputStream): JSONObject? {
             val lenBuf = ByteArrayOutputStream(16)
+            var headerBytes = 0
             while (true) {
                 val b = ins.read()
                 if (b < 0) return null
+                if (++headerBytes > 16) throw IllegalStateException("Malformed RDP packet header")
                 if (b == ':'.code) break
-                if (b in '0'.code..'9'.code) lenBuf.write(b)
+                if (b in '0'.code..'9'.code) {
+                    lenBuf.write(b)
+                } else if (b != ' '.code && b != '
+'.code && b != ''.code) {
+                    throw IllegalStateException("Unexpected RDP header byte: $b")
+                }
                 if (lenBuf.size() > 12) throw IllegalStateException("Malformed RDP packet header")
             }
             val length = lenBuf.toString(Charsets.US_ASCII.name()).toIntOrNull()

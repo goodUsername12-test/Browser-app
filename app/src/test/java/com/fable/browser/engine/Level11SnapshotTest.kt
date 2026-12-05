@@ -107,4 +107,16 @@ class Level11SnapshotTest {
         assertFalse(js.contains("WebAssembly.Memory ="))
         assertFalse(js.contains("window.fetch ="))
     }
+
+    @Test
+    fun `gecko rdp readPacket rejects malformed nul header immediately without hanging`() {
+        val nulStream = java.io.ByteArrayInputStream(ByteArray(32))
+        var threw = false
+        try {
+            GeckoRdpClient.readPacket(nulStream)
+        } catch (_: IllegalStateException) {
+            threw = true
+        }
+        assertTrue("Expected IllegalStateException on malformed NUL RDP header", threw)
+    }
 }

@@ -79,6 +79,7 @@ fun MenuSheet(
     onSaveMemorySnapshot: () -> Unit = {},
     onToggleHybridBlink: () -> Unit = {},
     onOpenBlinkGaming: () -> Unit = {},
+    onCleanGame: (() -> Unit)? = null,
     isScreenRecording: Boolean = false,
     onToggleScreenRecording: () -> Unit = {},
     onOpenRecorderSettings: () -> Unit = {},
@@ -139,6 +140,9 @@ fun MenuSheet(
                 label = if (isScreenRecording) "Остановить запись · Stop Recording" else "Начать запись · Start Screen Recording"
             ) { onToggleScreenRecording(); onDismiss() }
             MenuItem(Icons.Outlined.Videocam, "Настройки записи · Recorder Settings") { onOpenRecorderSettings(); onDismiss() }
+            if (onCleanGame != null) {
+                MenuItem(Icons.Outlined.Speed, "Play Bloxd.io (clean)") { onDismiss(); onCleanGame() }
+            }
             MenuItem(Icons.Outlined.Speed, "Open in Blink Gaming Mode") { onOpenBlinkGaming(); onDismiss() }
             ListDivider()
             MenuItem(Icons.Outlined.Search, "Find in page") { onFind(); onDismiss() }

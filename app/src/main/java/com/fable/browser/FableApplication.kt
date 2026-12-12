@@ -41,6 +41,8 @@ class FableApplication : Application() {
             if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
                 FableUnifiedEngine.scheduleCookieFlush(immediate = true)
             }
+            // Losing visibility alone does not signal memory pressure.
+            if (level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) return
             if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
                 contentBlocker.get().clearRulesJsonCache()
                 faviconStore.get().trimMemory(level)

@@ -542,6 +542,9 @@ class TabManager @Inject constructor(
         runCatching { activeTab?.session?.takeIf { it.isOpen }?.setActive(false) }
     }
 
+    private fun needsActiveGecko(tab: BrowserTab): Boolean =
+        !tab.isHybridBlink.value || !tab.hibernateGeckoWhenHybrid || tab.mirrorInputToGecko.value
+
     fun onAppResumed() {
         val tab = activeTab ?: return
         if (!settings.hybridMirrorInputToGecko && !tab.isIncognito && !tab.isSuper) proxyConfig.syncBlinkCookiesToGecko(tab.url.value)
@@ -549,7 +552,7 @@ class TabManager @Inject constructor(
         val monitorOn = PerformanceTelemetry.hudEnabled ||
             (tab.isHybridBlink.value && HybridEngineBridge.isPure3dGameUrl(tab.url.value, settings.hybridCustomDomains))
         FableUnifiedEngine.setFrameMonitorActive(monitorOn)
-        runCatching { tab.session.takeIf { it.isOpen }?.setActive(true) }
+        runCatching { tab.session.takeIf { it.isOpen }?.setActive(needsActiveGecko(tab)) }
     }
 
     fun onAppBackgrounded(temporary: Boolean = false) {
@@ -594,7 +597,7 @@ class TabManager @Inject constructor(
         _incognitoLocked.value = false
         activeTab?.let { tab ->
             if (tab.isEvicted) resumeIfEvicted(tab)
-            runCatching { tab.session.takeIf { it.isOpen }?.setActive(true) }
+            runCatching { tab.session.takeIf { it.isOpen }?.setActive(needsActiveGecko(tab)) }
         }
     }
 
@@ -960,9 +963,10 @@ class TabManager @Inject constructor(
         _isIncognitoMode.value = tab.isIncognito
         passwordManager.privateActive = tab.isIncognito
         if (tab.session.isOpen) {
-            tab.session.setActive(true)
+            val foreground = needsActiveGecko(tab)
+            tab.session.setActive(foreground)
             engineManager.setTabActive(tab.session, true)
-            setPriority(tab, high = true)
+            setPriority(tab, high = foreground)
         }
     }
 
@@ -1436,17 +1440,8 @@ class TabManager @Inject constructor(
     fun retainedBlinkCount(): Int = _tabs.value.count { it.retainedBlinkView != null }
 
     fun onTrimMemory(level: Int) {
-        if (level >= TRIM_RUNNING_LOW) {
-            val activeId = _activeTabId.value
-            _tabs.value.forEach { t ->
-                if (t.id != activeId) {
-                    val wv = t.retainedBlinkView
-                    if (wv != null) {
-                        mainLooperHandler.post { runCatching { wv.clearCache(false) } }
-                    }
-                }
-            }
-        }
+        // WebView.clearCache is application-wide, not per background tab. Let WebView
+        // trim its own caches and evict retained background views via the policy below.
         if (level == TRIM_UI_HIDDEN) return
         val gaming = settings.gameMode && (_manualFullScreen.value || activeTab?.isFullScreen?.value == true)
         if (gaming && level >= TRIM_RUNNING_LOW) {
@@ -1541,9 +1536,10 @@ class TabManager @Inject constructor(
         tab.replaceSession(session)
         delegateFactory.attach(tab, scope, { settings }, callbacks)
         val isAct = tab.id == _activeTabId.value
-        session.setActive(isAct)
+        val foreground = isAct && needsActiveGecko(tab)
+        session.setActive(foreground)
         engineManager.setTabActive(session, isAct)
-        setPriority(tab, high = isAct)
+        setPriority(tab, high = foreground)
         return session
     }
 

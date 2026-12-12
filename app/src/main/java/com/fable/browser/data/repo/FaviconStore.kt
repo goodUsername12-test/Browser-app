@@ -11,8 +11,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -38,8 +39,27 @@ class FaviconStore @Inject constructor(
     private val inFlight = ConcurrentHashMap.newKeySet<String>()
     private val limiter = Semaphore(3)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val _revision = MutableStateFlow(0)
-    val revision: StateFlow<Int> = _revision.asStateFlow()
+    // A finished icon only wakes the visible hosts using that cache key. No URL
+    // history is retained once the last collector has left the composition.
+    private class Watch {
+        val revision = MutableStateFlow(0)
+        var users = 0
+    }
+    private val watches = HashMap<String, Watch>()
+
+    fun revisions(host: String): Flow<Int> = flow {
+        val watch = synchronized(watches) {
+            watches.getOrPut(host) { Watch() }.also { it.users++ }
+        }
+        try {
+            emitAll(watch.revision)
+        } finally {
+            synchronized(watches) {
+                watch.users--
+                if (watch.users == 0) watches.remove(host)
+            }
+        }
+    }
 
     fun key(url: String): String? {
         val host = runCatching { Uri.parse(url.trim()).host }.getOrNull()?.lowercase() ?: return null
@@ -66,6 +86,7 @@ class FaviconStore @Inject constructor(
         val k = key(url) ?: return null
         memory.get(k)?.let { return it }
         return withContext(Dispatchers.IO) {
+            memory.get(k)?.let { return@withContext it }
             val file = fileFor(k)
             if (file.exists()) {
                 decodeFile(file)?.let {
@@ -111,7 +132,7 @@ class FaviconStore @Inject constructor(
         memory.evictAll()
         missing.clear()
         runCatching { dir.listFiles()?.forEach { it.delete() } }
-        _revision.value = _revision.value + 1
+        synchronized(watches) { watches.values.toList() }.forEach { it.revision.value++ }
     }
 
     private suspend fun fetchDefault(url: String, k: String): SiteIconImage? {
@@ -152,7 +173,8 @@ class FaviconStore @Inject constructor(
         }
         missing.remove(k)
         memory.put(k, image)
-        _revision.value = _revision.value + 1
+        val watch = synchronized(watches) { watches[k] }
+        if (watch != null) watch.revision.value++
     }
 
     private fun download(url: String): Bitmap? {

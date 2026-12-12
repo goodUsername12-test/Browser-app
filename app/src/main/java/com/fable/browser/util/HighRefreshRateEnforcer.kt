@@ -12,15 +12,24 @@ import android.view.Window
 
 object HighRefreshRateEnforcer {
     @Volatile
-    var targetRefreshRate: Float = 120f
+    var targetRefreshRate: Float = 60f
         private set
 
-    fun resolveMaxRefreshRate(activity: Activity): Float {
-        val display = resolveDisplay(activity) ?: return 120f
-        val maxSupported = display.supportedModes.maxOfOrNull { it.refreshRate } ?: display.refreshRate
-        val target = if (maxSupported >= 89f) maxSupported else 120f
-        targetRefreshRate = target
-        return target
+    fun activeHz(activity: Activity): Float =
+        resolveDisplay(activity)?.refreshRate?.takeIf { it.isFinite() && it > 0f } ?: 60f
+
+    fun requestedHz(
+        settings: com.fable.browser.data.prefs.Settings,
+        power: com.fable.browser.engine.BatteryThermalSnapshot,
+        gaming: Boolean
+    ): Int {
+        val lowBattery = !power.isCharging && settings.batteryAutoLowPct > 0 &&
+            power.batteryPercent in 0..settings.batteryAutoLowPct
+        return DisplayPacing.requestedHz(
+            settings.highRefreshRate, settings.batterySaverMaster || lowBattery,
+            settings.batteryEcoCpu, if (gaming) settings.batteryGameMaxFps else 120,
+            settings.batteryThermalGuard, settings.batteryAdaptiveRefresh, power.thermalStatus
+        )
     }
 
     @Suppress("DEPRECATION")
@@ -33,74 +42,36 @@ object HighRefreshRateEnforcer {
     }.getOrNull()
 
     fun applyCustomRateToWindow(activity: Activity, desiredHz: Float) {
-        val clamped = desiredHz.coerceIn(30f, 144f)
-        if (clamped <= 62f) {
-            applyToWindow(activity, false)
-            return
-        }
         runCatching {
-            val window = activity.window ?: return
             val display = resolveDisplay(activity) ?: return
+            val window = activity.window ?: return
             val current = display.mode
-            val modes = display.supportedModes.toList()
-            val bestMatch = modes
-                .filter { it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight }
-                .minByOrNull { kotlin.math.abs(it.refreshRate - clamped) }
-                ?: modes.minByOrNull { kotlin.math.abs(it.refreshRate - clamped) }
-            targetRefreshRate = clamped
+            var rate = 0f
+            var modeId = 0
+            for (mode in display.supportedModes) {
+                val next = DisplayPacing.consider(rate, current.physicalWidth, current.physicalHeight,
+                    desiredHz, mode.physicalWidth, mode.physicalHeight, mode.refreshRate)
+                if (next > rate) {
+                    rate = next
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) modeId = mode.modeId
+                }
+            }
             val attrs = window.attributes
-            val modeId = bestMatch?.modeId ?: 0
-            if (attrs.preferredDisplayModeId != modeId || attrs.preferredRefreshRate != clamped) {
+            val changed = attrs.preferredDisplayModeId != modeId || attrs.preferredRefreshRate != rate
+            if (changed) {
                 attrs.preferredDisplayModeId = modeId
-                attrs.preferredRefreshRate = clamped
+                attrs.preferredRefreshRate = rate
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) attrs.preferMinimalPostProcessing = rate > 62f
                 window.attributes = attrs
+                setPowerSavingsBalanced(window, rate < 100f)
             }
-            setPowerSavingsBalanced(window, clamped < 100f)
-            applyToViewTree(window.decorView, clamped)
+            targetRefreshRate = rate
+            if (changed || window.decorView.getTag(VIEW_RATE_TAG) != rate) applyToViewTree(window.decorView, rate)
         }
     }
 
-    fun applyToWindow(activity: Activity, highRefresh: Boolean) {
-        runCatching {
-            val window = activity.window ?: return
-            val display = resolveDisplay(activity) ?: return
-            val current = display.mode
-            val modes = display.supportedModes.toList()
-            val sameResBest = modes
-                .filter { it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight }
-                .maxByOrNull { it.refreshRate }
-            val overallBest = modes.maxByOrNull { it.refreshRate }
-            val chosen = if (highRefresh) {
-                if (sameResBest != null && overallBest != null && overallBest.refreshRate > sameResBest.refreshRate + 1f) {
-                    overallBest
-                } else {
-                    sameResBest ?: overallBest
-                }
-            } else {
-                null
-            }
-            val desiredRate = if (highRefresh) {
-                (chosen?.refreshRate ?: 120f).coerceIn(60f, 144f)
-            } else {
-                60f
-            }
-            targetRefreshRate = if (highRefresh) desiredRate else 60f
-
-            val attrs = window.attributes
-            val desiredModeId = chosen?.modeId ?: 0
-            if (attrs.preferredDisplayModeId != desiredModeId || attrs.preferredRefreshRate != desiredRate) {
-                attrs.preferredDisplayModeId = desiredModeId
-                attrs.preferredRefreshRate = desiredRate
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    attrs.preferMinimalPostProcessing = highRefresh
-                }
-                window.attributes = attrs
-            }
-
-            setPowerSavingsBalanced(window, !highRefresh)
-            applyToViewTree(window.decorView, if (highRefresh) desiredRate else 60f)
-        }
-    }
+    fun applyToWindow(activity: Activity, highRefresh: Boolean) =
+        applyCustomRateToWindow(activity, if (highRefresh) 120f else 60f)
 
     private const val VIEW_RATE_TAG = 0x7F0B4610
 
@@ -152,13 +123,13 @@ object HighRefreshRateEnforcer {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 surface.setFrameRate(
                     rate,
-                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-                    Surface.CHANGE_FRAME_RATE_ALWAYS
+                    Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                    Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
                 )
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 surface.setFrameRate(
                     rate,
-                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+                    Surface.FRAME_RATE_COMPATIBILITY_DEFAULT
                 )
             }
         }

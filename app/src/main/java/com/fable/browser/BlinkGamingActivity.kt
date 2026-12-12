@@ -1,5 +1,11 @@
 package com.fable.browser
 
+import kotlinx.coroutines.flow.distinctUntilChanged
+
+import androidx.lifecycle.repeatOnLifecycle
+
+import androidx.lifecycle.lifecycleScope
+
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ClipData
@@ -56,7 +62,9 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 
+@dagger.hilt.android.AndroidEntryPoint
 class BlinkGamingActivity : ComponentActivity() {
+    @javax.inject.Inject lateinit var displayPreferences: com.fable.browser.data.prefs.SettingsStore
     private var webView: WebView? = null
     private var customView: View? = null
     private var customCallback: WebChromeClient.CustomViewCallback? = null
@@ -85,7 +93,7 @@ class BlinkGamingActivity : ComponentActivity() {
             WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
             WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
         )
-        applyRefreshRate()
+        observeRefreshRate()
         NativeFastEngine.setGameBoost(true)
         hideSystemUi()
 
@@ -514,8 +522,18 @@ class BlinkGamingActivity : ComponentActivity() {
         }
     }
 
-    private fun applyRefreshRate() {
-        HighRefreshRateEnforcer.applyToWindow(this, true)
+    private fun observeRefreshRate() {
+        com.fable.browser.engine.FableBatteryGovernor.init(applicationContext)
+        lifecycleScope.launch {
+            repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
+                kotlinx.coroutines.flow.combine(
+                    displayPreferences.settings, com.fable.browser.engine.FableBatteryGovernor.snapshot
+                ) { prefs, power -> HighRefreshRateEnforcer.requestedHz(prefs, power, true) }
+                    .distinctUntilChanged().collect { hz ->
+                        HighRefreshRateEnforcer.applyCustomRateToWindow(this@BlinkGamingActivity, hz.toFloat())
+                    }
+            }
+        }
     }
 
     private fun hideSystemUi() {

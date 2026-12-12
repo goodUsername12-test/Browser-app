@@ -63,7 +63,7 @@ class MainActivity : FragmentActivity() {
     private val backupManager: com.fable.browser.data.backup.BackupManager get() = backupManagerLazy.get()
 
     private var displayListener: DisplayManager.DisplayListener? = null
-    @Volatile private var currentHighRefresh: Boolean = true
+    private var currentRequestedHz: Int? = null
     @Volatile private var currentShowButtonPresses: Boolean = false
 
     private fun checkScreenRecordingState() {
@@ -127,7 +127,7 @@ class MainActivity : FragmentActivity() {
             CrashReportDialog()
         }
         Choreographer.getInstance().postFrameCallback {
-            val hz = HighRefreshRateEnforcer.resolveMaxRefreshRate(this@MainActivity)
+            val hz = HighRefreshRateEnforcer.activeHz(this@MainActivity)
             com.fable.browser.engine.PerformanceTelemetry.markFirstFrame(hz)
             runCatching { reportFullyDrawn() }
             runCatching {
@@ -136,7 +136,14 @@ class MainActivity : FragmentActivity() {
                     val listener = object : DisplayManager.DisplayListener {
                         override fun onDisplayAdded(displayId: Int) = checkScreenRecordingState()
                         override fun onDisplayRemoved(displayId: Int) = checkScreenRecordingState()
-                        override fun onDisplayChanged(displayId: Int) = checkScreenRecordingState()
+                        override fun onDisplayChanged(displayId: Int) {
+                            if (displayId == window.decorView.display?.displayId) {
+                                com.fable.browser.engine.PerformanceTelemetry.setDisplayHz(
+                                    HighRefreshRateEnforcer.activeHz(this@MainActivity)
+                                )
+                            }
+                            checkScreenRecordingState()
+                        }
                     }
                     displayListener = listener
                     dm.registerDisplayListener(listener, null)
@@ -163,48 +170,22 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private data class RefreshConfig(
-        val highRefresh: Boolean,
-        val saverMaster: Boolean,
-        val ecoCpu: Boolean,
-        val gameMaxFps: Int,
-        val showButtons: Boolean,
-        val hybridActive: Boolean
-    )
+    private data class RefreshConfig(val requestedHz: Int, val showButtons: Boolean)
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private fun observeRefreshRate() {
         lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 val hybridFlow = tabManager.activeTabId
                     .flatMapLatest { id -> tabManager.tab(id)?.isHybridBlink ?: flowOf(false) }
                     .distinctUntilChanged()
-                settingsStore.settings
-                    .combine(hybridFlow) { s, hybrid ->
-                        RefreshConfig(
-                            highRefresh = s.highRefreshRate,
-                            saverMaster = s.batterySaverMaster,
-                            ecoCpu = s.batteryEcoCpu,
-                            gameMaxFps = s.batteryGameMaxFps,
-                            showButtons = s.recShowButtonPresses,
-                            hybridActive = hybrid
-                        )
-                    }
-                    .distinctUntilChanged()
-                    .collect { cfg ->
-                        currentHighRefresh = cfg.highRefresh && !cfg.saverMaster && (cfg.hybridActive || !cfg.ecoCpu)
-                        currentShowButtonPresses = cfg.showButtons
-                        runCatching {
-                            if (!cfg.highRefresh || (!cfg.hybridActive && (cfg.saverMaster || cfg.ecoCpu))) {
-                                applyRefreshRate(false)
-                            } else if (!cfg.saverMaster && cfg.gameMaxFps >= 115) {
-                                applyRefreshRate(true)
-                            } else {
-                                val targetHz = if (cfg.saverMaster && cfg.gameMaxFps >= 120) 90f else cfg.gameMaxFps.toFloat()
-                                HighRefreshRateEnforcer.applyCustomRateToWindow(this@MainActivity, targetHz)
-                            }
-                        }
-                    }
+                combine(settingsStore.settings, hybridFlow, FableBatteryGovernor.snapshot) { s, hybrid, power ->
+                    RefreshConfig(HighRefreshRateEnforcer.requestedHz(s, power, hybrid), s.recShowButtonPresses)
+                }.distinctUntilChanged().collect { cfg ->
+                    currentRequestedHz = cfg.requestedHz
+                    currentShowButtonPresses = cfg.showButtons
+                    applyRefreshRate()
+                }
             }
         }
     }
@@ -216,14 +197,15 @@ class MainActivity : FragmentActivity() {
         return super.dispatchTouchEvent(ev)
     }
 
-    private fun applyRefreshRate(high: Boolean) {
-        HighRefreshRateEnforcer.applyToWindow(this, high)
+    private fun applyRefreshRate() {
+        val hz = currentRequestedHz ?: return
+        HighRefreshRateEnforcer.applyCustomRateToWindow(this, hz.toFloat())
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
-            HighRefreshRateEnforcer.applyToWindow(this, currentHighRefresh)
+            applyRefreshRate()
         }
     }
 
@@ -1547,7 +1529,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
-        HighRefreshRateEnforcer.applyToWindow(this, currentHighRefresh)
+        applyRefreshRate()
         Choreographer.getInstance().postFrameCallback {
             window.decorView.post {
                 if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) tabManager.onAppResumed()

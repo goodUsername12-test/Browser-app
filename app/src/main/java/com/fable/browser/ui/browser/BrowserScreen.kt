@@ -770,6 +770,10 @@ fun BrowserScreen(
             onSavePageCode = viewModel::savePageCode,
             onSaveMemorySnapshot = viewModel::saveMemorySnapshot,
             onToggleHybridBlink = viewModel::toggleHybridBlinkMode,
+            // Open from a blank regular tab, never a private tab or a second running page.
+            onCleanGame = if (url == "about:blank" && !loading && !incognito && !tab.isIncognito && !tab.isSuper) {
+                { com.fable.browser.CleanGameActivity.start(context) }
+            } else null,
             onOpenBlinkGaming = {
                 if (url.startsWith("https://") || url.startsWith("http://")) {
                     com.fable.browser.BlinkGamingActivity.start(context, url)

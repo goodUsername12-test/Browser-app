@@ -788,6 +788,8 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
                     val docHost = cachedDocHost
                         ?: UrlUtils.host(tab.url.value)
                         ?: UrlUtils.host(tab.lastLoadedBlinkUrl)
+                    // Leave the original fallback and all cross-site decisions unchanged.
+                    if (com.fable.browser.util.HttpAuthority.samePlainHost(reqUrl, docHost)) return null
                     val reqHost = UrlUtils.host(reqUrl)
                     if (docHost != null && reqHost != null && UrlUtils.isSameSite(reqHost, docHost)) return null
                     if (reqHost != null && (

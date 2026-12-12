@@ -32,7 +32,7 @@ data class PerfSnapshot(
 object PerformanceTelemetry {
     private const val TAG = "FABLE-PERF"
     private const val RING_SIZE = 120
-    private const val JANK_NS = 16_700_000L
+    @Volatile private var lateFrameNs = com.fable.browser.util.DisplayPacing.lateFrameNs(60f)
     private const val SEVERE_JANK_NS = 33_400_000L
 
     private val appCreateMs = AtomicLong(0L)
@@ -44,6 +44,8 @@ object PerformanceTelemetry {
 
     private val ringLock = Any()
     private val frameRingNs = LongArray(RING_SIZE)
+    // Only sort the populated prefix, under ringLock.
+    private val percentileScratch = LongArray(RING_SIZE)
     private var ringCursor = 0
     private var ringCount = 0
     private var totalFrames = 0L
@@ -72,8 +74,15 @@ object PerformanceTelemetry {
         appCreateMs.compareAndSet(0L, now)
     }
 
+    fun setDisplayHz(displayHz: Float) {
+        if (!displayHz.isFinite() || displayHz !in 30f..240f || currentDisplayHz == displayHz) return
+        currentDisplayHz = displayHz
+        lateFrameNs = com.fable.browser.util.DisplayPacing.lateFrameNs(displayHz)
+        _snapshot.value = _snapshot.value.copy(displayHz = displayHz)
+    }
+
     fun markFirstFrame(displayHz: Float) {
-        currentDisplayHz = displayHz.coerceIn(30f, 165f)
+        setDisplayHz(displayHz)
         val now = nowElapsedMs()
         if (firstFrameMs.compareAndSet(0L, now)) {
             val start = appCreateMs.get()
@@ -138,7 +147,7 @@ object PerformanceTelemetry {
             ringCursor = (ringCursor + 1) % RING_SIZE
             if (ringCount < RING_SIZE) ringCount++
             totalFrames++
-            if (deltaNs > JANK_NS) jankFrames++
+            if (deltaNs > lateFrameNs) jankFrames++
             if (deltaNs > SEVERE_JANK_NS) severeJankFrames++
             val nowMs = nowElapsedMs()
             if (nowMs - lastPublishMs >= 500L) {
@@ -146,15 +155,15 @@ object PerformanceTelemetry {
                 shouldPublish = true
                 val n = ringCount
                 if (n > 0) {
-                    val copy = LongArray(n)
-                    for (i in 0 until n) copy[i] = frameRingNs[i]
-                    copy.sort()
+                    val copy = percentileScratch
+                    System.arraycopy(frameRingNs, 0, copy, 0, n)
+                    java.util.Arrays.sort(copy, 0, n)
                     p50 = copy[(n * 50 / 100).coerceAtMost(n - 1)] / 1_000_000f
                     p95 = copy[(n * 95 / 100).coerceAtMost(n - 1)] / 1_000_000f
                     p99 = copy[(n * 99 / 100).coerceAtMost(n - 1)] / 1_000_000f
                     if (snapFps <= 0) {
                         var sumNs = 0L
-                        for (v in copy) sumNs += v
+                        for (i in 0 until n) sumNs += copy[i]
                         val avgNs = (sumNs / n).coerceAtLeast(1_000_000L)
                         snapFps = (1_000_000_000L / avgNs).toInt().coerceIn(1, 240)
                     }
@@ -217,6 +226,7 @@ object PerformanceTelemetry {
         totalPageLoadMs.set(0L)
         pageLoadCount.set(0)
         cookieFlushes.set(0)
+        setDisplayHz(60f)
         _snapshot.value = PerfSnapshot()
     }
 

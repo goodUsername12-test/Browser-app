@@ -9,7 +9,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.key
+import kotlinx.coroutines.flow.collect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -48,9 +49,13 @@ fun SiteIcon(
     val store = remember(context) {
         EntryPointAccessors.fromApplication(context.applicationContext, FaviconEntryPoint::class.java).faviconStore()
     }
-    val revision by store.revision.collectAsState()
-    val icon by produceState<SiteIconImage?>(initialValue = store.cached(url), url, revision) {
-        value = store.load(url)
+    val host = remember(store, url) { store.key(url) }
+    val icon: SiteIconImage? = if (host == null) null else key(store, host, url.substringBefore(':')) {
+        val initial = remember { store.cached(url) }
+        val current by produceState<SiteIconImage?>(initialValue = initial, key1 = host) {
+            store.revisions(host).collect { value = store.load(url) }
+        }
+        current
     }
     val letter = remember(url) {
         UrlUtils.displayHost(url).removePrefix("www.").firstOrNull { it.isLetterOrDigit() }?.uppercaseChar()?.toString() ?: "•"

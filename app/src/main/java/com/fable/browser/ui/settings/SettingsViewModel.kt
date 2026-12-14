@@ -347,6 +347,7 @@ class SettingsViewModel @Inject constructor(
     fun setSuperGameMode(v: Boolean) = edit { store.setSuperGameMode(v) }
     fun setSuperGpu(v: String) = edit { store.setSuperGpu(v) }
     fun setAutoClearCache(v: Boolean) = edit { store.setAutoClearCache(v) }
+    fun setAutoClearPageAssets(v: Boolean) = edit { store.setAutoClearPageAssets(v) }
     fun gpuChoices(): List<Pair<String, String>> = SuperIdentityFactory.gpuChoices()
     fun setKeepSuperTabs(v: Boolean) = edit { store.setKeepSuperTabs(v) }
     fun setSuperProxyEnabled(v: Boolean) = edit { store.setSuperProxyEnabled(v) }

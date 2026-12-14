@@ -16,6 +16,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.net.InetAddress
 import java.util.Collections
@@ -88,6 +89,7 @@ object FableUnifiedEngine {
         if (monitorActive == active) return
         monitorActive = active
         mainHandler.post {
+            if (active != monitorActive) return@post
             if (active) {
                 lastFrameNs = 0L
                 Choreographer.getInstance().removeFrameCallback(choreographerCallback)
@@ -96,41 +98,27 @@ object FableUnifiedEngine {
                 Choreographer.getInstance().removeFrameCallback(choreographerCallback)
                 lastFrameNs = 0L
             }
-            _status.value = _status.value.copy(frameMonitorActive = active)
+            _status.update { it.copy(frameMonitorActive = active) }
         }
     }
 
-    fun prewarmAsync(context: Context) {
+    fun prewarmNativeAsync() {
         if (!prewarmed.compareAndSet(false, true)) return
-        val appCtx = context.applicationContext
         scope.launch {
             NativeFastEngine.prewarm()
-            val ua = runCatching {
-                WebSettings.getDefaultUserAgent(appCtx)
-                    .replace("; wv)", ")")
-                    .replace("Version/4.0 ", "")
-            }.getOrDefault("")
-            if (ua.isNotBlank()) {
-                defaultBlinkUserAgent = ua
-            }
-            runCatching {
-                val cm = CookieManager.getInstance()
-                cm.setAcceptCookie(true)
-            }
-            _status.value = _status.value.copy(
-                blinkPrewarmed = true,
-                nativeCppActive = NativeFastEngine.isNativeAvailable
-            )
+            _status.update { it.copy(nativeCppActive = NativeFastEngine.isNativeAvailable) }
         }
     }
 
     fun preconnectOriginAsync(url: String) {
         val host = UrlUtils.host(url) ?: return
         if (host.isBlank() || host == "localhost") return
-        val now = System.currentTimeMillis()
-        val last = dnsWarmCache[host]
-        if (last != null && now - last < 120_000L) return
-        dnsWarmCache[host] = now
+        val now = android.os.SystemClock.elapsedRealtime()
+        synchronized(dnsWarmCache) {
+            val last = dnsWarmCache[host]
+            if (last != null && now - last < 120_000L) return
+            dnsWarmCache[host] = now
+        }
         scope.launch(Dispatchers.IO) {
             runCatching { InetAddress.getAllByName(host) }
         }
@@ -165,6 +153,7 @@ object FableUnifiedEngine {
                 }.getOrDefault("")
                 if (ua.isNotBlank()) defaultBlinkUserAgent = ua
             }
+            _status.update { it.copy(blinkPrewarmed = defaultBlinkUserAgent.isNotBlank()) }
         }
     }
 

@@ -28,7 +28,6 @@ import com.fable.browser.engine.ScreenRecorderManager
 import com.fable.browser.util.FreezeWatchdog
 import com.fable.browser.util.HighRefreshRateEnforcer
 import com.fable.browser.data.prefs.SettingsStore
-import com.fable.browser.engine.CacheCleaner
 import com.fable.browser.engine.TabManager
 import com.fable.browser.ui.CrashReportDialog
 import com.fable.browser.ui.FableApp
@@ -52,12 +51,11 @@ class MainActivity : FragmentActivity() {
     @Inject lateinit var tabManager: TabManager
     @Inject lateinit var activityBridge: ActivityBridge
     @Inject lateinit var settingsStore: SettingsStore
-    @Inject lateinit var cacheCleanerLazy: dagger.Lazy<CacheCleaner>
     @Inject lateinit var memoryEngineManagerLazy: dagger.Lazy<com.fable.browser.engine.MemoryEngineManager>
     @Inject lateinit var devToolsManagerLazy: dagger.Lazy<com.fable.browser.engine.DevToolsManager>
     @Inject lateinit var backupManagerLazy: dagger.Lazy<com.fable.browser.data.backup.BackupManager>
 
-    private val cacheCleaner: CacheCleaner get() = cacheCleanerLazy.get()
+    internal fun isExternalPickerOpenForCleanup(): Boolean = activityBridge.externalPickerOpen
     private val memoryEngineManager: com.fable.browser.engine.MemoryEngineManager get() = memoryEngineManagerLazy.get()
     private val devToolsManager: com.fable.browser.engine.DevToolsManager get() = devToolsManagerLazy.get()
     private val backupManager: com.fable.browser.data.backup.BackupManager get() = backupManagerLazy.get()
@@ -92,6 +90,8 @@ class MainActivity : FragmentActivity() {
             com.fable.browser.engine.FableProxyProfileManager.ensureLoaded(applicationContext)
         }
         activityBridge.bind(this)
+        // Standalone WebView activities and service starts do not need the browser runtime.
+        tabManager.prepareBrowser()
 
         if (tabManager.tabs.value.isEmpty()) tabManager.restoreOrCreate()
         handleIntent(intent)
@@ -151,8 +151,8 @@ class MainActivity : FragmentActivity() {
                 }
             }
             com.fable.browser.engine.NativeFastEngine.tuneGeckoForeground()
-            if (!com.fable.browser.engine.MemoryPolicy.isWeakDevice(applicationContext)) {
-                com.fable.browser.engine.FableUnifiedEngine.prewarmBlinkPostFrame(applicationContext)
+            window.decorView.post {
+                if (!isFinishing && !isDestroyed) tabManager.prewarmHybridIfNeeded()
             }
         }
     }
@@ -1538,16 +1538,13 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onPause() {
-        com.fable.browser.engine.FableUnifiedEngine.scheduleCookieFlush(immediate = false)
         tabManager.onAppPaused()
         super.onPause()
     }
 
     override fun onStop() {
         super.onStop()
-        com.fable.browser.engine.FableUnifiedEngine.scheduleCookieFlush(immediate = true)
         tabManager.onAppBackgrounded(temporary = activityBridge.externalPickerOpen)
-        if (!activityBridge.externalPickerOpen) cacheCleaner.onAppBackgrounded()
         FreezeWatchdog.onBackground()
     }
 

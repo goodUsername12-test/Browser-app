@@ -55,6 +55,8 @@ import java.io.ByteArrayInputStream
 
 class GeckoCaptureHandle {
     @Volatile var thumbnailWidth: Int = THUMBNAIL_WIDTH
+    private val handler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val filter = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG or android.graphics.Paint.DITHER_FLAG)
 
     internal var view: GeckoView? = null
     internal var blinkView: WebView? = null
@@ -82,16 +84,24 @@ class GeckoCaptureHandle {
             return
         }
         var finished = false
+        val timeout = Runnable {
+            if (!finished) {
+                finished = true
+                onDone(null)
+            }
+        }
+        // Late captures must not allocate a scaled bitmap or retain a stale timeout.
         val finish: (Bitmap?) -> Unit = { bitmap ->
             if (!finished) {
                 finished = true
-                onDone(bitmap)
+                handler.removeCallbacks(timeout)
+                onDone(bitmap?.let { shrink(it) })
             }
         }
-        target.postDelayed({ finish(null) }, CAPTURE_TIMEOUT_MS)
+        handler.postDelayed(timeout, CAPTURE_TIMEOUT_MS)
         runCatching {
             target.capturePixels().accept(
-                { bitmap -> finish(bitmap?.let { shrink(it) }) },
+                { bitmap -> finish(bitmap) },
                 { finish(null) }
             )
         }.onFailure { finish(null) }
@@ -100,11 +110,20 @@ class GeckoCaptureHandle {
     private fun shrink(source: Bitmap): Bitmap? = runCatching {
         val width = thumbnailWidth.coerceAtMost(source.width)
         val height = (source.height * width.toFloat() / source.width).toInt().coerceAtLeast(1)
-        val scaled = Bitmap.createScaledBitmap(source, width, height, true)
-        val compact = scaled.copy(Bitmap.Config.RGB_565, false) ?: scaled
-        if (compact !== scaled) scaled.recycle()
-        if (source !== scaled && source !== compact) source.recycle()
-        compact
+        // Software captures can scale directly into the final thumbnail. A hardware
+        // bitmap cannot draw into a software Canvas, so retain the platform fallback.
+        if (source.config == Bitmap.Config.HARDWARE) {
+            val scaled = Bitmap.createScaledBitmap(source, width, height, true)
+            val compact = scaled.copy(Bitmap.Config.RGB_565, false) ?: scaled
+            if (compact !== scaled) scaled.recycle()
+            if (source !== scaled && source !== compact) source.recycle()
+            compact
+        } else {
+            val compact = Bitmap.createBitmap(width, height, Bitmap.Config.RGB_565)
+            Canvas(compact).drawBitmap(source, null, android.graphics.Rect(0, 0, width, height), filter)
+            source.recycle()
+            compact
+        }
     }.getOrNull()
 
     private companion object {
@@ -383,10 +402,24 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
         return ok
     }
 
+    private fun finishCustomView() {
+        val oldView = customFullScreenView ?: return
+        val callback = customViewCallback
+        // Clear both fields first: WebChromeClient may call back synchronously on hide.
+        customFullScreenView = null
+        customViewCallback = null
+        if (oldView.parent === this) removeView(oldView)
+        boundTab?.updateFullScreen(false)
+        runCatching { callback?.onCustomViewHidden() }
+    }
+
     private fun closeAuthPopup() {
+        if (authPopupOverlay == null && authPopupWebView == null) return
         authPopupOverlay?.let { removeView(it) }
         authPopupOverlay = null
-        authPopupWebView?.let { pwv ->
+        val popup = authPopupWebView
+        authPopupWebView = null
+        popup?.let { pwv ->
             runCatching {
                 pwv.stopLoading()
                 pwv.webChromeClient = null
@@ -394,7 +427,6 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
                 pwv.destroy()
             }
         }
-        authPopupWebView = null
         FableUnifiedEngine.flushBlinkCookies()
         boundTab?.let { t ->
             val u = t.url.value
@@ -517,24 +549,27 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
         val currentAttached = blinkView
         if (currentAttached != null && boundTab === tab && currentAttached.parent === this &&
             tab.retainedBlinkView === currentAttached && tab.hybridController != null) {
-            HighRefreshRateEnforcer.applyToViewTree(currentAttached)
+            // The AndroidView update already handles display-rate changes for attached children.
             return currentAttached
         }
-        if (currentAttached != null && currentAttached.parent === this) {
-            removeView(currentAttached)
-            if (blinkView === currentAttached) blinkView = null
-        }
+        if (currentAttached != null) detachBlinkView()
         boundTab = tab
 
         val retained = tab.retainedBlinkView
         if (retained != null) {
             (retained.context as? MutableContextWrapper)?.baseContext = context
-            (retained.parent as? ViewGroup)?.removeView(retained)
+            val previous = retained.parent
+            if (previous is CombinedEngineContainer && previous.blinkView === retained) {
+                previous.detachBlinkView()
+            } else {
+                (previous as? ViewGroup)?.removeView(retained)
+            }
             blinkView = retained
             addView(retained, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
             HighRefreshRateEnforcer.applyToViewTree(retained)
             val pct = tab.currentTextZoomPercent.coerceIn(50, 200)
-            android.os.Handler(android.os.Looper.getMainLooper()).post {
+            mainHandler.post {
+                if (boundTab !== tab || blinkView !== retained || retained.parent !== this) return@post
                 runCatching {
                     val zVal = if (pct == 100) "" else "${pct / 100.0}"
                     retained.evaluateJavascript(
@@ -644,6 +679,7 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
                 }
             }
         }.apply {
+            val pageView: WebView = this
             setBackgroundColor(Color.BLACK)
             setLayerType(View.LAYER_TYPE_NONE, null)
             isFocusable = true
@@ -969,21 +1005,23 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
                 ): Boolean {
                     if (!isUserGesture || resultMsg == null || tab.isIncognito) return false
                     val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
-                    closeAuthPopup()
-                    val wrapper = android.widget.LinearLayout(context).apply {
+                    val host = pageView.parent as? CombinedEngineContainer ?: return false
+                    if (view !== pageView || host.boundTab !== tab || host.blinkView !== pageView) return false
+                    host.closeAuthPopup()
+                    val wrapper = android.widget.LinearLayout(host.context).apply {
                         orientation = android.widget.LinearLayout.VERTICAL
                         setBackgroundColor(Color.parseColor("#111827"))
                         isClickable = true
                         isFocusable = true
                     }
-                    val topBar = android.widget.LinearLayout(context).apply {
+                    val topBar = android.widget.LinearLayout(host.context).apply {
                         orientation = android.widget.LinearLayout.HORIZONTAL
                         setBackgroundColor(Color.parseColor("#1F2937"))
                         val pad = (10 * resources.displayMetrics.density).toInt()
                         setPadding(pad, pad, pad, pad)
                         gravity = android.view.Gravity.CENTER_VERTICAL
                     }
-                    val titleTv = android.widget.TextView(context).apply {
+                    val titleTv = android.widget.TextView(host.context).apply {
                         text = "Sign in"
                         setTextColor(Color.WHITE)
                         textSize = 14f
@@ -991,18 +1029,18 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
                         ellipsize = android.text.TextUtils.TruncateAt.END
                         layoutParams = android.widget.LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                     }
-                    val closeBtn = android.widget.TextView(context).apply {
+                    val closeBtn = android.widget.TextView(host.context).apply {
                         text = "✕ Close"
                         setTextColor(Color.parseColor("#93C5FD"))
                         textSize = 14f
                         val hPad = (12 * resources.displayMetrics.density).toInt()
                         setPadding(hPad, 0, hPad, 0)
-                        setOnClickListener { closeAuthPopup() }
+                        setOnClickListener { if (host.authPopupOverlay === wrapper) host.closeAuthPopup() }
                     }
                     topBar.addView(titleTv)
                     topBar.addView(closeBtn)
 
-                    val popupWv = WebView(MutableContextWrapper(context)).apply {
+                    val popupWv = WebView(MutableContextWrapper(host.context)).apply {
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         settings.databaseEnabled = true
@@ -1031,22 +1069,24 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
                         }
                         webChromeClient = object : WebChromeClient() {
                             override fun onCloseWindow(window: WebView?) {
-                                closeAuthPopup()
+                                if (window != null && host.authPopupWebView === window) host.closeAuthPopup()
                             }
                         }
                     }
                     wrapper.addView(topBar, android.widget.LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
                     wrapper.addView(popupWv, android.widget.LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-                    authPopupWebView = popupWv
-                    authPopupOverlay = wrapper
-                    addView(wrapper, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                    host.authPopupWebView = popupWv
+                    host.authPopupOverlay = wrapper
+                    host.addView(wrapper, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
                     transport.webView = popupWv
                     resultMsg.sendToTarget()
                     return true
                 }
 
                 override fun onCloseWindow(window: WebView?) {
-                    closeAuthPopup()
+                    val host = pageView.parent as? CombinedEngineContainer ?: return
+                    if (host.boundTab === tab && host.blinkView === pageView &&
+                        window != null && host.authPopupWebView === window) host.closeAuthPopup()
                 }
 
                 override fun onShowFileChooser(
@@ -1072,19 +1112,22 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
                 }
 
                 override fun onShowCustomView(view: View, callback: CustomViewCallback) {
-                    customFullScreenView?.let { removeView(it) }
-                    customFullScreenView = view
-                    customViewCallback = callback
-                    addView(view, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                    // A retained WebView may now live in a different host after rotation.
+                    val host = pageView.parent as? CombinedEngineContainer
+                    if (host == null || host.boundTab !== tab || host.blinkView !== pageView ||
+                        host.customFullScreenView != null || view.parent != null) {
+                        runCatching { callback.onCustomViewHidden() }
+                        return
+                    }
+                    host.customFullScreenView = view
+                    host.customViewCallback = callback
+                    host.addView(view, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
                     tab.updateFullScreen(true)
                 }
 
                 override fun onHideCustomView() {
-                    customFullScreenView?.let { removeView(it) }
-                    customFullScreenView = null
-                    customViewCallback?.onCustomViewHidden()
-                    customViewCallback = null
-                    tab.updateFullScreen(false)
+                    val host = pageView.parent as? CombinedEngineContainer ?: return
+                    if (host.boundTab === tab && host.blinkView === pageView) host.finishCustomView()
                 }
             }
         }
@@ -1454,9 +1497,9 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
 
             override fun exitFullScreen() {
                 wv.post {
-                    if (customFullScreenView != null) {
-                        wv.webChromeClient?.onHideCustomView()
-                    }
+                    val host = wv.parent as? CombinedEngineContainer ?: return@post
+                    if (host.boundTab !== tab || host.blinkView !== wv) return@post
+                    host.finishCustomView()
                     runCatching {
                         wv.evaluateJavascript(
                             "try{if(document.fullscreenElement&&document.exitFullscreen){document.exitFullscreen();}else if(document.webkitFullscreenElement&&document.webkitExitFullscreen){document.webkitExitFullscreen();}}catch(_){}",
@@ -1477,9 +1520,7 @@ private class CombinedEngineContainer(context: Context) : FrameLayout(context) {
 
     fun detachBlinkView() {
         closeAuthPopup()
-        customFullScreenView?.let { removeView(it) }
-        customFullScreenView = null
-        customViewCallback = null
+        finishCustomView()
         boundTab = null
         blinkView?.let { wv ->
             if (wv.parent === this) {
@@ -1509,6 +1550,7 @@ fun GeckoViewHost(
     val hybridBlink = tab.isHybridBlink.value
     val mirrorInput = tab.mirrorInputToGecko.value
     val currentUrl = tab.url.value
+    val pureGame = remember(currentUrl) { HybridEngineBridge.isPure3dGameUrl(currentUrl) }
     // Unconditionally read every collected state so Compose ALWAYS subscribes to engine toggle and URL changes
     val stateSyncToken = sessionState.hashCode() xor
         (if (hybridBlinkState) 0x101 else 0) xor
@@ -1545,8 +1587,7 @@ fun GeckoViewHost(
                 HighRefreshRateEnforcer.applyToViewTree(container, desiredRate)
             }
             val target = session
-            val isPureGameNow = HybridEngineBridge.isPure3dGameUrl(currentUrl)
-            val boostOn = hybridBlink && !tab.ecoBoostDisabled && isPureGameNow
+            val boostOn = hybridBlink && !tab.ecoBoostDisabled && pureGame
             val monitorNeeded = com.fable.browser.engine.PerformanceTelemetry.hudEnabled || boostOn
             if (container.lastAppliedMonitor != monitorNeeded) {
                 container.lastAppliedMonitor = monitorNeeded
@@ -1604,8 +1645,7 @@ fun GeckoViewHost(
                     } else {
                         currentUrl
                     }
-                    val currentWvUrl = wv.url
-                    if (tab.lastLoadedBlinkUrl.isBlank() && (currentWvUrl.isNullOrBlank() || currentWvUrl == "about:blank")) {
+                    if (tab.lastLoadedBlinkUrl.isBlank() && wv.url.let { it.isNullOrBlank() || it == "about:blank" }) {
                         tab.hybridCookiePullHandler?.invoke(mappedUrl)
                         tab.lastLoadedBlinkUrl = mappedUrl
                         val headers = tab.hybridExtraHeadersProvider?.invoke(mappedUrl).orEmpty()
@@ -1633,11 +1673,13 @@ fun GeckoViewHost(
             }
         },
         onRelease = { container ->
-            FableUnifiedEngine.setFrameMonitorActive(false)
-            NativeFastEngine.setGameBoost(false)
-            if (captureHandle.view === container.geckoView) captureHandle.view = null
-            captureHandle.blinkView = null
-            captureHandle.hybridActive = false
+            if (captureHandle.view === container.geckoView) {
+                FableUnifiedEngine.setFrameMonitorActive(false)
+                NativeFastEngine.setGameBoost(false)
+                captureHandle.view = null
+                captureHandle.blinkView = null
+                captureHandle.hybridActive = false
+            }
             container.detachBlinkView()
             runCatching {
                 container.geckoView.session?.setActive(false)

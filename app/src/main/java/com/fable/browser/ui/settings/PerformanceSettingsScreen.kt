@@ -183,10 +183,18 @@ fun PerformanceSettingsScreen(
         SectionHeader("Cache")
         SwitchRow(
             title = "Clear cache automatically",
-            subtitle = "Once a day when you leave the app, or sooner if it grows past 300 MB",
+            subtitle = "Prune old and excess site icons in the background. Keep pages and sign-ins.",
             checked = settings.autoClearCache,
             onCheckedChange = viewModel::setAutoClearCache
         )
+        if (settings.autoClearCache) {
+            SwitchRow(
+                title = "Also clear cached Gecko pages and images",
+                subtitle = "Daily or when app cache reaches 300 MB. Sites may load more slowly next time.",
+                checked = settings.autoClearPageAssets,
+                onCheckedChange = viewModel::setAutoClearPageAssets
+            )
+        }
         ListDivider()
 
         SectionHeader("Faster loading")

@@ -122,6 +122,7 @@ data class Settings(
     val superGameMode: Boolean = false,
     val superGpu: String = "",
     val autoClearCache: Boolean = true,
+    val autoClearPageAssets: Boolean = false,
     val keepSuperTabs: Boolean = false,
     val superProxyEnabled: Boolean = false,
     val superProxyType: SuperProxyType = SuperProxyType.SOCKS5,
@@ -357,6 +358,7 @@ class SettingsStore @Inject constructor(@ApplicationContext private val context:
         val SUPER_GAME_MODE = booleanPreferencesKey("super_game_mode")
         val SUPER_GPU = stringPreferencesKey("super_gpu")
         val AUTO_CLEAR_CACHE = booleanPreferencesKey("auto_clear_cache")
+        val AUTO_CLEAR_PAGE_ASSETS = booleanPreferencesKey("auto_clear_page_assets")
         val KEEP_SUPER_TABS = booleanPreferencesKey("keep_super_tabs")
         val SUPER_PROXY_ENABLED = booleanPreferencesKey("super_proxy_enabled")
         val SUPER_PROXY_TYPE = stringPreferencesKey("super_proxy_type")
@@ -566,6 +568,8 @@ class SettingsStore @Inject constructor(@ApplicationContext private val context:
             superGameMode = p[Keys.SUPER_GAME_MODE] ?: false,
             superGpu = p[Keys.SUPER_GPU] ?: "",
             autoClearCache = p[Keys.AUTO_CLEAR_CACHE] ?: true,
+            // Preserve explicit legacy opt-ins; unset defaults to selective maintenance.
+            autoClearPageAssets = p[Keys.AUTO_CLEAR_PAGE_ASSETS] ?: (p[Keys.AUTO_CLEAR_CACHE] == true),
             keepSuperTabs = p[Keys.KEEP_SUPER_TABS] ?: false,
             superProxyEnabled = p[Keys.SUPER_PROXY_ENABLED] ?: false,
             superProxyType = enum(p[Keys.SUPER_PROXY_TYPE], SuperProxyType.SOCKS5),
@@ -773,7 +777,15 @@ class SettingsStore @Inject constructor(@ApplicationContext private val context:
     suspend fun setSuperRandomTimezone(v: Boolean) = set(Keys.SUPER_RANDOM_TZ, v)
     suspend fun setSuperGameMode(v: Boolean) = set(Keys.SUPER_GAME_MODE, v)
     suspend fun setSuperGpu(v: String) = set(Keys.SUPER_GPU, v)
-    suspend fun setAutoClearCache(v: Boolean) = set(Keys.AUTO_CLEAR_CACHE, v)
+    suspend fun setAutoClearCache(v: Boolean) {
+        context.dataStore.edit { prefs ->
+            if (prefs[Keys.AUTO_CLEAR_PAGE_ASSETS] == null) {
+                prefs[Keys.AUTO_CLEAR_PAGE_ASSETS] = prefs[Keys.AUTO_CLEAR_CACHE] == true
+            }
+            prefs[Keys.AUTO_CLEAR_CACHE] = v
+        }
+    }
+    suspend fun setAutoClearPageAssets(v: Boolean) = set(Keys.AUTO_CLEAR_PAGE_ASSETS, v)
     suspend fun setSuperHidden(item: String, hidden: Boolean) {
         context.dataStore.edit {
             val now = it[Keys.SUPER_REVEAL] ?: emptySet()

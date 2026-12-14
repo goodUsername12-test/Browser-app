@@ -185,6 +185,7 @@ object ScreenRecorderManager {
     }
 
     fun attachActiveGameView(view: View?) {
+        if (view != null && activeGameViewRef?.get() === view) return
         activeGameViewRef = if (view != null) WeakReference(view) else null
     }
 

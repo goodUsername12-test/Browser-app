@@ -1,6 +1,9 @@
 package com.fable.browser.data.repo
 
+import android.app.ActivityManager
 import android.content.Context
+import android.content.ComponentCallbacks2
+import com.fable.browser.util.SiteIconBudget
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -34,8 +37,13 @@ class FaviconStore @Inject constructor(
     @ApplicationContext private val context: Context
 ) {
     private val dir: File by lazy { File(context.filesDir, "favicons").apply { mkdirs() } }
-    private val memory = LruCache<String, SiteIconImage>(120)
-    private val missing = ConcurrentHashMap<String, Long>()
+    private val lowRam = context.getSystemService(ActivityManager::class.java)?.isLowRamDevice == true
+    private val maxIconBytes = SiteIconBudget.memoryBytes(Runtime.getRuntime().maxMemory(), lowRam)
+    private val memory = object : LruCache<String, SiteIconImage>(maxIconBytes) {
+        override fun sizeOf(key: String, value: SiteIconImage): Int =
+            SiteIconBudget.chargeBytes(value.bitmap.allocationByteCount)
+    }
+    private val missing = LruCache<String, Long>(256)
     private val inFlight = ConcurrentHashMap.newKeySet<String>()
     private val limiter = Semaphore(3)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -70,15 +78,14 @@ class FaviconStore @Inject constructor(
     fun cached(url: String): SiteIconImage? = key(url)?.let { memory.get(it) }
 
     fun trimMemory(level: Int) {
-        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
-            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE
-        ) {
-            memory.evictAll()
-            missing.clear()
-        } else if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
-            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
-        ) {
-            memory.trimToSize(32)
+        when {
+            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> return
+            level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE ||
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
+                memory.evictAll()
+                missing.evictAll()
+            }
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> memory.trimToSize(maxIconBytes / 4)
         }
     }
 
@@ -123,14 +130,17 @@ class FaviconStore @Inject constructor(
         }
     }
 
-    fun prune(maxAgeMs: Long = PRUNE_MS) {
-        val cutoff = System.currentTimeMillis() - maxAgeMs
-        runCatching { dir.listFiles()?.forEach { if (it.lastModified() < cutoff) it.delete() } }
+    fun prune(canceled: () -> Boolean): Boolean {
+        val inUse = synchronized(watches) { watches.keys.toMutableSet() }
+        inUse.addAll(inFlight)
+        val hashes = inUse.mapTo(HashSet<String>()) { name(it) }
+        return SiteIconBudget.prune(dir, System.currentTimeMillis(), PRUNE_MS, MISS_MS,
+            (if (lowRam) 8L else 24L) * 1024 * 1024, 2048, hashes) { canceled() }
     }
 
     fun clear() {
         memory.evictAll()
-        missing.clear()
+        missing.evictAll()
         runCatching { dir.listFiles()?.forEach { it.delete() } }
         synchronized(watches) { watches.values.toList() }.forEach { it.revision.value++ }
     }
@@ -140,7 +150,7 @@ class FaviconStore @Inject constructor(
         val host = uri.host ?: return null
         val scheme = if (uri.scheme == "http") "http" else "https"
         val marker = File(dir, name(k) + ".none")
-        val lastMiss = missing[k] ?: if (marker.exists()) marker.lastModified() else 0L
+        val lastMiss = missing.get(k) ?: if (marker.exists()) marker.lastModified() else 0L
         if (System.currentTimeMillis() - lastMiss < MISS_MS) return null
         if (!inFlight.add(k)) return null
         try {
@@ -154,7 +164,7 @@ class FaviconStore @Inject constructor(
                         return@withPermit memory.get(k)
                     }
                 }
-                missing[k] = System.currentTimeMillis()
+                missing.put(k, System.currentTimeMillis())
                 runCatching { marker.writeText("") }
                 null
             }
@@ -234,11 +244,11 @@ class FaviconStore @Inject constructor(
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-        var sample = 1
-        while (bounds.outWidth / (sample * 2) >= TARGET && bounds.outHeight / (sample * 2) >= TARGET) sample *= 2
+        if (minOf(bounds.outWidth, bounds.outHeight) < 16) return null
+        val sample = SiteIconBudget.sample(bounds.outWidth, bounds.outHeight, TARGET)
         val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
             ?: return null
-        if (bitmap.width < 16 || bitmap.height < 16) return null
+        if (bitmap.width <= 0 || bitmap.height <= 0) return null
         val max = maxOf(bitmap.width, bitmap.height)
         if (max <= TARGET) return bitmap
         val scale = TARGET.toFloat() / max
@@ -246,7 +256,16 @@ class FaviconStore @Inject constructor(
     }
 
     private fun decodeFile(file: File): SiteIconImage? {
-        val bitmap = runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull() ?: return null
+        // Disk contains our already resized PNGs. Reject oversized/corrupt entries before allocating.
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        val bitmap = runCatching {
+            file.inputStream().use { input ->
+                BitmapFactory.decodeFileDescriptor(input.fd, null, opts)
+                if (opts.outWidth !in 1..TARGET || opts.outHeight !in 1..TARGET) return null
+                input.channel.position(0)
+                BitmapFactory.decodeFileDescriptor(input.fd)
+            }
+        }.getOrNull() ?: return null
         return SiteIconImage(bitmap, isFullBleed(bitmap))
     }
 
@@ -255,8 +274,10 @@ class FaviconStore @Inject constructor(
         return runCatching {
             val w = bitmap.width - 1
             val h = bitmap.height - 1
-            listOf(bitmap.getPixel(2, 2), bitmap.getPixel(w - 2, 2), bitmap.getPixel(2, h - 2), bitmap.getPixel(w - 2, h - 2))
-                .all { (it ushr 24) == 0xFF }
+            (bitmap.getPixel(2, 2) ushr 24) == 0xFF &&
+                (bitmap.getPixel(w - 2, 2) ushr 24) == 0xFF &&
+                (bitmap.getPixel(2, h - 2) ushr 24) == 0xFF &&
+                (bitmap.getPixel(w - 2, h - 2) ushr 24) == 0xFF
         }.getOrDefault(false)
     }
 
@@ -264,7 +285,7 @@ class FaviconStore @Inject constructor(
 
     private fun name(k: String): String {
         val digest = MessageDigest.getInstance("SHA-1").digest(k.toByteArray())
-        return digest.joinToString("") { "%02x".format(it) }
+        return SiteIconBudget.hex(digest)
     }
 
     companion object {

@@ -188,7 +188,8 @@ class BrowserTab(
         lastLoadedBlinkUrl = ""
         val wv = retainedBlinkView ?: return
         retainedBlinkView = null
-        wv.post {
+        // A detached WebView may never attach again. View.post would wait forever.
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
             runCatching {
                 (wv.parent as? ViewGroup)?.removeView(wv)
                 wv.stopLoading()

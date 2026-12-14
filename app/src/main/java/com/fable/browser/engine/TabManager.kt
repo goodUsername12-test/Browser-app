@@ -121,8 +121,12 @@ class TabManager @Inject constructor(
 
     init {
         scope.launch {
-            settings = settingsStore.settings.first()
+            var firstEmission = true
             settingsStore.settings.collect { updated ->
+                if (firstEmission) {
+                    settings = updated
+                    firstEmission = false
+                }
                 val wipeChanged = updated.incognitoAutoWipe != settings.incognitoAutoWipe
                 val budgetChanged = updated.tabUnloadMode != settings.tabUnloadMode ||
                     updated.keepLoadedTabs != settings.keepLoadedTabs ||
@@ -536,9 +540,22 @@ class TabManager @Inject constructor(
         onDone()
     }
 
+    fun prepareBrowser() = engineManager.warmUp()
+
+    fun prewarmHybridIfNeeded() {
+        if (!appVisible || !settings.hybridGeckoBlinkBeta) return
+        scope.launch {
+            val weak = withContext(Dispatchers.IO) { MemoryPolicy.isWeakDevice(appContext) }
+            if (appVisible && settings.hybridGeckoBlinkBeta && !weak) {
+                FableUnifiedEngine.prewarmBlinkPostFrame(appContext)
+            }
+        }
+    }
+
     fun onAppPaused() {
         FableUnifiedEngine.setFrameMonitorActive(false)
-        FableUnifiedEngine.flushBlinkCookies()
+        // Collapse the common pause -> stop pair. Stop still flushes immediately.
+        FableUnifiedEngine.scheduleCookieFlush(immediate = false)
         runCatching { activeTab?.session?.takeIf { it.isOpen }?.setActive(false) }
     }
 
@@ -547,10 +564,10 @@ class TabManager @Inject constructor(
 
     fun onAppResumed() {
         val tab = activeTab ?: return
-        if (!settings.hybridMirrorInputToGecko && !tab.isIncognito && !tab.isSuper) proxyConfig.syncBlinkCookiesToGecko(tab.url.value)
         if (tab.isEvicted || isGated(tab)) return
+        if (!settings.hybridMirrorInputToGecko && !tab.isIncognito && !tab.isSuper) proxyConfig.syncBlinkCookiesToGecko(tab.url.value)
         val monitorOn = PerformanceTelemetry.hudEnabled ||
-            (tab.isHybridBlink.value && HybridEngineBridge.isPure3dGameUrl(tab.url.value, settings.hybridCustomDomains))
+            (tab.isHybridBlink.value && !tab.ecoBoostDisabled && HybridEngineBridge.isPure3dGameUrl(tab.url.value, settings.hybridCustomDomains))
         FableUnifiedEngine.setFrameMonitorActive(monitorOn)
         runCatching { tab.session.takeIf { it.isOpen }?.setActive(needsActiveGecko(tab)) }
     }
@@ -582,12 +599,12 @@ class TabManager @Inject constructor(
 
     fun onAppForegrounded() {
         appVisible = true
-        runCatching { activeTab?.retainedBlinkView?.onResume() }
         hiddenUnloadJob?.cancel()
         restartIdleSweep()
         activeTab?.let { tab ->
             if (isGated(tab)) return@let
             if (tab.isEvicted) resumeIfEvicted(tab)
+            runCatching { tab.retainedBlinkView?.onResume() }
         }
     }
 
@@ -597,6 +614,7 @@ class TabManager @Inject constructor(
         _incognitoLocked.value = false
         activeTab?.let { tab ->
             if (tab.isEvicted) resumeIfEvicted(tab)
+            runCatching { tab.retainedBlinkView?.onResume() }
             runCatching { tab.session.takeIf { it.isOpen }?.setActive(needsActiveGecko(tab)) }
         }
     }
@@ -959,6 +977,7 @@ class TabManager @Inject constructor(
             }
         }
         tab.touch()
+        if (appVisible && !isGated(tab)) runCatching { tab.retainedBlinkView?.onResume() }
         _activeTabId.value = tab.id
         _isIncognitoMode.value = tab.isIncognito
         passwordManager.privateActive = tab.isIncognito
@@ -1418,7 +1437,8 @@ class TabManager @Inject constructor(
         val activeId = _activeTabId.value
         var evicted = 0
         _tabs.value
-            .filter { it.id != activeId && !it.isPinned.value && !it.isMediaPlaying }
+            .filter { it.id != activeId && !it.isPinned.value && !it.isMediaPlaying &&
+                !it.isLoading.value && !it.isFullScreen.value && !it.isEvicted }
             .forEach { tab ->
                 val hasBlink = tab.isHybridBlink.value && tab.retainedBlinkView != null
                 if (hasBlink) {
@@ -1443,6 +1463,13 @@ class TabManager @Inject constructor(
         // WebView.clearCache is application-wide, not per background tab. Let WebView
         // trim its own caches and evict retained background views via the policy below.
         if (level == TRIM_UI_HIDDEN) return
+        if (level >= TRIM_RUNNING_LOW) {
+            // Drop only preview references. Do not recycle bitmaps still drawn by Compose.
+            val active = _activeTabId.value
+            for (tab in _tabs.value) {
+                if (tab.id != active && !tab.isPinned.value) tab.updateThumbnail(null)
+            }
+        }
         val gaming = settings.gameMode && (_manualFullScreen.value || activeTab?.isFullScreen?.value == true)
         if (gaming && level >= TRIM_RUNNING_LOW) {
             evictBackgroundTabs(includeRetainedBlink = level >= TRIM_RUNNING_CRITICAL)
@@ -1472,9 +1499,15 @@ class TabManager @Inject constructor(
                 _tabs.value
                     .filter {
                         it.id != activeId && !it.isEvicted && !it.isPinned.value &&
+                            !it.isLoading.value && !it.isFullScreen.value &&
                             !it.isMediaPlaying && now - it.lastAccessed >= idleMs
                     }
-                    .forEach { unload(it) }
+                    .forEach { tab ->
+                        val retained = tab.retainedBlinkView
+                        if (retained != null && tab.isHybridBlink.value) {
+                            if (settings.batteryFreezeBgTabs) runCatching { retained.onPause() }
+                        } else unload(tab)
+                    }
             }
         }
     }
@@ -1483,14 +1516,26 @@ class TabManager @Inject constructor(
         val keep = memoryPolicy().keepLoaded
         if (keep < 0) return
         val activeId = _activeTabId.value
-        _tabs.value
-            .filter {
-                it.id != activeId && !it.isEvicted && !it.isPinned.value && !it.isMediaPlaying &&
-                    !(it.isHybridBlink.value && it.retainedBlinkView != null)
+        val tabs = _tabs.value
+        if (tabs.size <= keep) return
+        val candidates = ArrayList<BrowserTab>()
+        for (tab in tabs) {
+            if (tab.id == activeId || tab.isEvicted || tab.isPinned.value || tab.isMediaPlaying ||
+                tab.isLoading.value || tab.isFullScreen.value) continue
+            candidates.add(tab)
+        }
+        if (candidates.size <= keep) return
+        candidates.sortByDescending { it.lastAccessed }
+        for (i in keep until candidates.size) {
+            val tab = candidates[i]
+            val retained = tab.retainedBlinkView
+            if (tab.isHybridBlink.value && retained != null) {
+                // Never evict a live WebView to meet a soft budget: forms and games may be unsaved.
+                if (settings.batteryFreezeBgTabs) runCatching { retained.onPause() }
+            } else {
+                unload(tab)
             }
-            .sortedByDescending { it.lastAccessed }
-            .drop(keep)
-            .forEach { unload(it) }
+        }
     }
 
     private fun unload(tab: BrowserTab) {

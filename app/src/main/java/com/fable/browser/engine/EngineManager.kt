@@ -16,7 +16,6 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.mozilla.geckoview.AllowOrDeny
 import org.mozilla.geckoview.ContentBlocking
@@ -47,29 +46,36 @@ class EngineManager @Inject constructor(
     @Volatile private var shieldExtension: WebExtension? = null
 
     val runtime: GeckoRuntime
-        get() = _runtime ?: synchronized(this) {
-            _runtime ?: createRuntime().also { _runtime = it }
+        get() {
+            _runtime?.let { return it }
+            // A session may be opened outside MainActivity. Install observers exactly once.
+            warmUp()
+            return synchronized(this) {
+                _runtime ?: createRuntime().also { _runtime = it }
+            }
         }
 
     private val warmedUp = java.util.concurrent.atomic.AtomicBoolean(false)
 
     fun warmUp() {
         if (!warmedUp.compareAndSet(false, true)) return
-        FableUnifiedEngine.prewarmAsync(context)
+        FableUnifiedEngine.prewarmNativeAsync()
         FableNetworkOptimizer.initAsync(context)
         mainHandler.post {
             runtime
             scope.launch {
-                val initial = settingsStore.settings.first()
-                applySettings(initial)
-                if (!quietNetwork(initial) && initial.fastConnections) {
-                    speculativeConnect("https://fonts.gstatic.com")
-                    speculativeConnect("https://fonts.googleapis.com")
-                    speculativeConnect("https://cdn.jsdelivr.net")
-                    speculativeConnect("https://cdnjs.cloudflare.com")
+                var initial = true
+                settingsStore.settings.collect { current ->
+                    applySettings(current)
+                    if (initial && !quietNetwork(current) && current.fastConnections) {
+                        speculativeConnect("https://fonts.gstatic.com")
+                        speculativeConnect("https://fonts.googleapis.com")
+                        speculativeConnect("https://cdn.jsdelivr.net")
+                        speculativeConnect("https://cdnjs.cloudflare.com")
+                    }
+                    initial = false
                 }
             }
-            observeSettings()
         }
     }
 
@@ -124,22 +130,23 @@ class EngineManager @Inject constructor(
         lines += "prefs:"
         BASE_PREFS.forEach { (k, v) -> lines += "  $k: $v" }
         val flags = runCatching { engineFlags.all }.getOrNull().orEmpty()
-        val seededPrivacy = privacyPrefs(null).map { (k, default) ->
+        val defaults = Settings()
+        val seededPrivacy = privacyPrefs(defaults).map { (k, default) ->
             val v = flags[k] as? Boolean ?: default
             lines += "  $k: $v"
             k to v
         }
-        val seededInts = intPrefs(null).map { (k, default) ->
+        val seededInts = intPrefs(defaults).map { (k, default) ->
             val v = flags[k] as? Int ?: default
             lines += "  $k: $v"
             k to v
         }
-        val seededStrings = stringPrefs(null).map { (k, default) ->
+        val seededStrings = stringPrefs(defaults).map { (k, default) ->
             val v = flags[k] as? String ?: default
             lines += "  $k: '" + v.replace("'", "''") + "'"
             k to v
         }
-        val seededFeatures = featurePrefs(null).map { (k, default) ->
+        val seededFeatures = featurePrefs(defaults).map { (k, default) ->
             val v = flags[k] as? Boolean ?: default
             if (v) lines += "  $k: true"
             k to v
@@ -481,12 +488,6 @@ class EngineManager @Inject constructor(
 
     fun setTabActive(session: GeckoSession, active: Boolean) {
         runCatching { _runtime?.webExtensionController?.setTabActive(session, active) }
-    }
-
-    private fun observeSettings() {
-        scope.launch {
-            settingsStore.settings.collect { applySettings(it) }
-        }
     }
 
     @Volatile private var lastAppliedDataSaver: Boolean? = null

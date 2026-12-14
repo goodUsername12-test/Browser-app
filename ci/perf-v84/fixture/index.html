@@ -1,0 +1,12 @@
+<!doctype html><html lang="en"><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fable browser comparison</title>
+<style>
+@font-face{font-family:Probe;src:url(probe.woff) format('woff');font-display:swap}
+body{background:#0d1929;color:white;font:16px system-ui;margin:12px auto;width:min(96%,780px)}
+canvas{width:100%;max-width:640px;background:black;display:block}pre{white-space:pre-wrap;word-break:break-word;font-size:14px}#gallery{display:grid;grid-template-columns:repeat(4,1fr);gap:3px}img{width:100%;height:auto}small{color:#c0d4e0}.probe{font:30px Probe;letter-spacing:3px;color:#67dfca}h1{font-size:18px}
+</style>
+<h1>Browser comparison · fixed workload</h1>
+<small id="state">Loading assets. Leave this tab visible and keep orientation fixed.</small>
+<div class="probe">0123456789</div><canvas width="640" height="360" id="scene"></canvas>
+<pre id="out"></pre><div id="gallery"></div>
+<script type="module" src="bench.js"></script></html>

@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.imeAnimationTarget
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -87,14 +88,21 @@ fun BrowserScreen(
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val omniboxText = viewModel.omniboxValue
     val omniboxFocused by viewModel.omniboxFocused.collectAsStateWithLifecycle()
-    val suggestions by viewModel.suggestions.collectAsStateWithLifecycle()
+    val suggestions = if (omniboxFocused) viewModel.suggestions.collectAsStateWithLifecycle().value else emptyList()
     val findQuery by viewModel.findQuery.collectAsStateWithLifecycle()
     val prompt by viewModel.prompt.collectAsStateWithLifecycle()
     val contextTarget by viewModel.contextMenu.collectAsStateWithLifecycle()
     val showDisclosure by viewModel.showDisclosure.collectAsStateWithLifecycle()
     // topSites is collected inside IsolatedNewTabPage only when url == "about:blank"
     val captureHandle = remember { GeckoCaptureHandle() }
-    captureHandle.thumbnailWidth = if (settings.memoryMode == com.fable.browser.data.model.MemoryMode.LOW) 240 else 360
+    val appContext = LocalContext.current.applicationContext
+    // Resolve the existing device-aware policy away from composition. The initial value is
+    // the previous behavior until AUTO has read the device's memory and CPU information.
+    LaunchedEffect(appContext, settings.memoryMode, settings.optimizerEnabled, captureHandle) {
+        captureHandle.thumbnailWidth = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            com.fable.browser.engine.MemoryPolicy.resolve(appContext, settings).thumbnailWidth
+        }
+    }
 
     val tab: BrowserTab? = remember(tabs, activeTabId) { tabs.firstOrNull { it.id == activeTabId } }
     DisposableEffect(viewModel, tab, captureHandle) {
@@ -175,14 +183,10 @@ fun BrowserScreen(
     }
 
     val url = tab?.url?.collectAsStateWithLifecycle()?.value ?: "about:blank"
-    val title = tab?.title?.collectAsStateWithLifecycle()?.value ?: ""
     val loading = tab?.isLoading?.collectAsStateWithLifecycle()?.value ?: false
     val canGoBack = tab?.canGoBack?.collectAsStateWithLifecycle()?.value ?: false
     val canGoForward = tab?.canGoForward?.collectAsStateWithLifecycle()?.value ?: false
     val isSecure = tab?.isSecure?.collectAsStateWithLifecycle()?.value ?: true
-    val desktopMode = tab?.isDesktopMode?.collectAsStateWithLifecycle()?.value ?: false
-    val hybridBlinkMode = tab?.isHybridBlink?.collectAsStateWithLifecycle()?.value ?: false
-    val readerMode = tab?.isReaderMode?.collectAsStateWithLifecycle()?.value ?: false
     val webFullScreen = tab?.isFullScreen?.collectAsStateWithLifecycle()?.value ?: false
     val manualFullScreen by viewModel.manualFullScreen.collectAsStateWithLifecycle()
     val fullScreen = webFullScreen || manualFullScreen
@@ -190,14 +194,6 @@ fun BrowserScreen(
     val instantBars = true
     val interstitial = tab?.interstitial?.collectAsStateWithLifecycle()?.value
     val findMatch = tab?.findMatch?.collectAsStateWithLifecycle()?.value
-    val keepLoaded = tab?.isPinned?.collectAsStateWithLifecycle()?.value ?: false
-    val bookmarkUrlKey = remember(url) { url.substringBefore('#') }
-    val bookmarkFlow = remember(bookmarkUrlKey) {
-        if (bookmarkUrlKey.isBlank() || bookmarkUrlKey == "about:blank") kotlinx.coroutines.flow.flowOf(false)
-        else viewModel.isBookmarked(bookmarkUrlKey)
-    }
-    val bookmarked by bookmarkFlow.collectAsStateWithLifecycle(initialValue = false)
-
     BackHandler(enabled = fullScreen || omniboxFocused || findQuery != null || canGoBack || interstitial != null) {
         when {
             fullScreen -> viewModel.exitFullScreen()
@@ -452,8 +448,10 @@ fun BrowserScreen(
                 shape = RoundedCornerShape(14.dp),
                 color = Color(0x78111827),
                 modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 6.dp)
+                    // Stay clear of the page title and the top-left performance counter.
+                    .align(Alignment.CenterEnd)
+                    .windowInsetsPadding(WindowInsets.displayCutout)
+                    .padding(end = 16.dp)
                     .clickable { viewModel.exitFullScreen() }
             ) {
                 Text(
@@ -739,6 +737,17 @@ fun BrowserScreen(
     }
 
     if (menuOpen && tab != null) {
+        // Only the menu uses these values. Avoid a database subscription for every redirect.
+        val desktopMode by tab.isDesktopMode.collectAsStateWithLifecycle()
+        val hybridBlinkMode by tab.isHybridBlink.collectAsStateWithLifecycle()
+        val readerMode by tab.isReaderMode.collectAsStateWithLifecycle()
+        val keepLoaded by tab.isPinned.collectAsStateWithLifecycle()
+        val bookmarkUrlKey = remember(url) { url.substringBefore('#') }
+        val bookmarkFlow = remember(viewModel, bookmarkUrlKey) {
+            if (bookmarkUrlKey.isBlank() || bookmarkUrlKey == "about:blank") kotlinx.coroutines.flow.flowOf(false)
+            else viewModel.isBookmarked(bookmarkUrlKey)
+        }
+        val bookmarked by bookmarkFlow.collectAsStateWithLifecycle(initialValue = false)
         MenuSheet(
             isBookmarked = bookmarked,
             desktopMode = desktopMode,

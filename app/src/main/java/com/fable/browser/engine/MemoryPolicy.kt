@@ -55,8 +55,8 @@ data class MemoryPolicy(
         fun isWeakDevice(context: Context): Boolean {
             weak?.let { return it }
             val mb = totalRamMb(context)
-            val mhz = maxCpuMhz()
-            val result = lowRamDevice || mb <= 4608 || cpuCores() <= 4 || mhz in 1..1999
+            // Skip CPU frequency file reads when the result is known from RAM or core count.
+            val result = lowRamDevice || mb <= 4608 || cpuCores() <= 4 || maxCpuMhz() in 1..1999
             weak = result
             return result
         }

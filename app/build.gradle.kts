@@ -2,6 +2,7 @@ import java.io.FileInputStream
 import java.net.HttpURLConnection
 import java.net.URI
 import java.util.Properties
+import java.util.zip.ZipFile
 import java.util.concurrent.TimeUnit
 
 plugins {
@@ -20,6 +21,12 @@ val signingProps = Properties().apply {
 val ciKeystorePath: String? = System.getenv("FABLE_KEYSTORE_FILE")?.takeIf { it.isNotBlank() }
 val ciKeystoreFile: File? = ciKeystorePath?.let { File(it) }?.takeIf { it.isFile }
 
+// This opt-in is only used by the remote Android preview job. Its collector
+// looks at a fixed legacy path. A dual-ABI APK works on native ARM and x86_64.
+val fablePreview = providers.environmentVariable("FABLE_PREVIEW_DUAL").orNull == "1" &&
+    gradle.startParameter.taskNames.any { it.endsWith("assembleDebug",ignoreCase=true) } &&
+    gradle.startParameter.taskNames.none { it.contains("release",ignoreCase=true) }
+
 android {
     namespace = "com.fable.browser"
     compileSdk = 36
@@ -28,8 +35,8 @@ android {
         applicationId = "com.fable.browser"
         minSdk = 26
         targetSdk = 35
-        versionCode = 79
-        versionName = "1.85.1"
+        versionCode = 80
+        versionName = "1.85.2"
 
         externalNativeBuild {
             cmake {
@@ -37,6 +44,7 @@ android {
             }
         }
 
+        if (fablePreview) ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         testInstrumentationRunner = "com.fable.browser.HiltTestRunner"
         vectorDrawables { useSupportLibrary = true }
     }
@@ -91,13 +99,9 @@ android {
 
     splits {
         abi {
-            isEnable = true
+            isEnable = !fablePreview
             reset()
-            // The Revyl emulator is x86_64. Do not run ARM Gecko under NDK translation.
-            // CI and release builds keep their original platform unless an explicit ABI wins.
-            val preview = providers.environmentVariable("FABLE_PREVIEW_X86").orNull == "1" &&
-                gradle.startParameter.taskNames.all { it.endsWith("Debug",ignoreCase=true) }
-            val abis = (if (preview) "x86_64" else project.findProperty("fable.abis") as String?)
+            val abis = (project.findProperty("fable.abis") as String?)
                 ?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }
                 ?: listOf("arm64-v8a")
             include(*abis.toTypedArray())
@@ -310,3 +314,25 @@ abstract class BuildRustCoreTask : DefaultTask() {
 
 
 
+
+// Do not change standard split names, release outputs or the CI package list.
+if (fablePreview) {
+    val previewDir = layout.buildDirectory.dir("outputs/apk/debug")
+    tasks.matching { it.name == "assembleDebug" }.configureEach {
+        doLast {
+            val dir = previewDir.get().asFile
+            val apk = dir.resolve("app-debug.apk")
+            ZipFile(apk).use { zip ->
+                for (abi in listOf("x86_64", "arm64-v8a")) {
+                    check(zip.getEntry("lib/$abi/libxul.so") != null) { "Missing Gecko for $abi" }
+                }
+            }
+            apk.copyTo(dir.resolve("app-arm64-v8a-debug.apk"), overwrite = true)
+        }
+    }
+}
+
+// Report the actual JVM test count even when the CI wrapper tolerates step errors.
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    testLogging { events("failed", "skipped") }
+}

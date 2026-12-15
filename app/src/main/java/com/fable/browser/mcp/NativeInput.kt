@@ -16,7 +16,8 @@ import com.fable.browser.engine.BrowserTab
 
 internal class Page(val vm: BrowserViewModel, val tab: BrowserTab, val capture: GeckoCaptureHandle) {
     fun view(): View? = if (capture.hybridActive) capture.blinkView else capture.view
-    fun permitted() = !tab.isIncognito && !tab.isSuper && vm.activeTabId.value == tab.id && !vm.isIncognito.value &&
+    fun permitted() = vm.findQuery.value == null && vm.prompt.value == null && vm.contextMenu.value == null && !vm.omniboxFocused.value && !vm.showDisclosure.value &&
+        !tab.isIncognito && !tab.isSuper && vm.activeTabId.value == tab.id && !vm.isIncognito.value &&
         !tab.isLoading.value && tab.interstitial.value == null && LiveSpec.publicPage(tab.url.value) &&
         tab.isHybridBlink.value == capture.hybridActive && if (capture.hybridActive) {
             val w = capture.blinkView
@@ -64,7 +65,8 @@ internal class Target(val page: Page, val view: View, val location: String, val 
         guard()
         val result = CompletableDeferred<android.graphics.Bitmap?>()
         page.capture.capture { image -> if (!result.complete(image)) image?.recycle() }
-        val bitmap = withTimeout(1600) { result.await() } ?: throw DustProblem("No image from this engine.")
+        val bitmap = try { withTimeout(1600) { result.await() } } finally { result.cancel() }
+            ?: throw DustProblem("No image from this engine.")
         guard(); return bitmap
     }
     suspend fun encode(image: android.graphics.Bitmap) = withContext(Dispatchers.Default) {
@@ -121,6 +123,7 @@ internal class NativeInput(private val v: View, private val guard: () -> Unit) {
         guard()
         if (a.op == "wait") { pause(a.ms); return }
         if (!v.hasFocus() && !v.requestFocus()) throw DustProblem("Focus the tab first.")
+        guard()
         try {
             when (a.op) {
                 "key", "hold" -> {
@@ -131,6 +134,14 @@ internal class NativeInput(private val v: View, private val guard: () -> Unit) {
                     pause(a.ms)
                 }
                 "letters" -> {
+                    val editor=EditorInfo()
+                    if (v.onCreateInputConnection(editor) != null) {
+                        val variation=editor.inputType and InputType.TYPE_MASK_VARIATION
+                        if (variation in setOf(InputType.TYPE_TEXT_VARIATION_PASSWORD, InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
+                                InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD, InputType.TYPE_NUMBER_VARIATION_PASSWORD) ||
+                            editor.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING != 0)
+                            throw DustProblem("Private editor. Enter the text yourself.")
+                    }
                     val events = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents(a.value.toCharArray()) ?: throw DustProblem("Try bulk insert for this text.")
                     for (k in events) {
                         guard(); val now = SystemClock.uptimeMillis()

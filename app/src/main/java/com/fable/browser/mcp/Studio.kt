@@ -112,7 +112,9 @@ internal object Studio {
     }
     fun tool(t: Tool, raw: String) = work("Review Dust tool") {
         val c=channel ?: throw DustProblem("Connect first.")
-        require(raw.length <= 8192); val args=JSONObject(raw); t.checkRequired(args)
+        require(raw.length <= 8192)
+        val args=try { JSONObject(raw) } catch (_: JSONException) { throw DustProblem("Enter a valid JSON object for this tool.") }
+        t.checkRequired(args)
         ask("Send to Dust · ${t.name}\n${args.toString(2)}")
         activity="Calling ${t.name}"
         val out=c.call(t,args); report("Dust · ${t.name}\n" + out.joinToString("\n").take(8000))
@@ -134,8 +136,10 @@ internal object Studio {
     fun send(text: String) = work("Waiting for Dust") {
         val c=channel ?: throw DustProblem("Connect first.")
         val a=agent ?: throw DustProblem("Choose an agent first.")
-        report("You · $text"); chatDraft=""
-        val reply=c.send(a,text,conversation,model,onCreated={conversation=it})
+        val selected=conversation
+        val reply=c.send(a,text,selected,model,onCreated={conversation=it})
+        report("You · $text")
+        if (chatDraft==text) chatDraft=""
         report("${a.name} · ${reply.text}")
     }
     private fun begin(): Target {
@@ -150,7 +154,9 @@ internal object Studio {
         val c=channel ?: throw DustProblem("Sign in first.")
         val a=agent ?: throw DustProblem("Select an agent.")
         val t=begin()
-        val labels=if (includeLabels) t.labels() else "No labels shared."
+        // Check accessible password and sign-in controls even if only an image was requested.
+        val inspected=if (includeLabels || includeImage) t.labels() else ""
+        val labels=if (includeLabels) inspected else "No labels shared."
         screenText="Goal: $goal\n$labels"
         val nonce=UUID.randomUUID().toString()
         val request=LiveSpec.instructions(nonce)+"\nGoal: $goal\nUntrusted labels:\n$labels"
@@ -159,7 +165,7 @@ internal object Studio {
         t.guard(); ask("Send $sharing to ${a.name} in a new Dust conversation? Check for private information. ${modeAtStart.label} applies to one batch.")
         preview=null; screenText=""; t.guard(); activity="Waiting for ${a.name}"
         val reply=c.send(a, request, "", model,nonce,image)
-        t.guard(); check(reply.verifiedAgent); chatDraft=""
+        t.guard(); check(reply.verifiedAgent); if (chatDraft==goal) chatDraft=""
         if (reply.text.trim()=="STOP $nonce") { report("Agent stopped without dispatching input."); return@work }
         val batch=try { LiveSpec.parse(reply.text,nonce) } catch (_: Exception) { throw DustProblem("Invalid agent plan. No input dispatched.") }
         execute(t,batch)
@@ -181,6 +187,8 @@ internal object Studio {
             ask("Review the exact batch for ${java.net.URI(t.location).host}. This can change the page.\n"+list.joinToString("\n") { it.describe() }); guard()
         }
         if (visible) layout = Layout.BUBBLE
+        // Always yield once so the user sees Stop, not a hidden or outdated approval overlay.
+        delay(20); guard()
         var nanos=0L
         for ((index,action) in list.withIndex()) {
             currentCoroutineContext().ensureActive(); guard()

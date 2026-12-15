@@ -21,6 +21,26 @@ post() {
 
 { echo "HOOK-START $VERSION Fable Browser emulator verification started (API 34 x86_64)"; } > "$ART/start.md"; post "$ART/start.md"
 
+# The outer workflow uses continue-on-error. Check the actual JUnit XML for
+# the required suites as a second source of truth before we claim a pass.
+DUST_JVM="FAIL"
+if python3 - "$ART/dust-jvm.txt" <<'JVM_REPORT'
+import pathlib,sys,xml.etree.ElementTree as ET
+suites={}
+for path in pathlib.Path('app/build/test-results/testDebugUnitTest').glob('TEST-*.xml'):
+    root=ET.parse(path).getroot()
+    if root.get('name','').startswith('com.fable.browser.mcp.'):
+        suites[root.get('name').split('.')[-1]]=tuple(int(root.get(k,'0')) for k in ('tests','failures','errors','skipped'))
+expected={'DustStudioTest':11,'DustDeviceTest':1,'McpSessionManagerTest':2}
+lines=[f'{k}: tests={n}, failures={f}, errors={e}, skipped={sk}' for k,(n,f,e,sk) in sorted(suites.items())]
+ok=all(k in suites and suites[k][0]>=count and not any(suites[k][1:]) for k,count in expected.items())
+pathlib.Path(sys.argv[1]).write_text('\n'.join(lines)+'\n')
+sys.exit(0 if ok else 1)
+JVM_REPORT
+then DUST_JVM="PASS"; fi
+{ echo "DUST-JVM $VERSION $DUST_JVM"; cat "$ART/dust-jvm.txt"; } > "$ART/dust-jvm.md"
+post "$ART/dust-jvm.md"
+
 LOCAL_BLOXD_OK="yes"
 [ -f local-bloxd/src/main/assets/bloxd/local_bloxd_engine.js ] || LOCAL_BLOXD_OK="MISSING"
 
@@ -1158,7 +1178,7 @@ shot() {
 }
 alive() { adb shell pidof "$PKG" 2>/dev/null | tr -d '\r'; }
 
-STEPS=""
+STEPS="\n- Dust JVM handshake, planner and schema tests: $DUST_JVM"
 STEP_FAIL=0
 step() {
   local pid; pid="$(alive)"
@@ -1629,6 +1649,7 @@ GFX_SUMMARY="$(grep -E "Total frames rendered|Janky frames|50th percentile|90th 
 
 OVERALL_FAIL=0
 FAIL_REASONS=""
+[ "$DUST_JVM" = PASS ] || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} dust-jvm"; }
 [ "$DUST_TEST" = PASS ] || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} dust-input"; }
 [ "$STEP_FAIL" -ne 0 ] && OVERALL_FAIL=1 && FAIL_REASONS="${FAIL_REASONS} process-died"
 [ "${APP_CRASHES:-0}" -gt 0 ] && OVERALL_FAIL=1 && FAIL_REASONS="${FAIL_REASONS} am_crash/anr(${APP_CRASHES})"

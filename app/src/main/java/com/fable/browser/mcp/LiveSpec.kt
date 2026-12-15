@@ -50,6 +50,7 @@ internal object LiveSpec {
     }
     fun parse(raw: String, nonce: String): List<Action> {
         require(raw.length in 2..16000 && raw.trim().startsWith('{') && raw.trim().endsWith('}'))
+        require(raw.count { it == '{' || it == '[' } <= 96)
         val tok = JSONTokener(raw); val plan = tok.nextValue() as JSONObject; require(tok.nextClean().code == 0)
         obj(plan,"nonce","steps"); require(plan.get("nonce") == nonce)
         val steps = plan.getJSONArray("steps"); require(steps.length() in 1..16)

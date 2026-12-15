@@ -158,7 +158,11 @@ internal object DustData {
         for (obj in rows(data,"conversation","messages","content","data","agentMessage","versions").asReversed()) {
             if (obj.field("role", "type") !in setOf("agent_message", "assistant", "agent")) continue
             val status = obj.field("status")
-            if (status in setOf("failed","cancelled","canceled","error")) throw DustProblem("Agent run stopped. Check Dust for details.")
+            if (status in setOf("failed","cancelled","canceled","error")) {
+                if (nonce==null && obj.field("agentId", "agentConfigurationId", "configurationId")==agent.id)
+                    throw DustProblem("Agent run stopped. Check Dust for details.")
+                continue
+            }
             if (status !in setOf("", "succeeded", "done", "completed", "success")) continue
             val from = obj.optJSONObject("configuration") ?: obj.optJSONObject("agentConfiguration") ?: obj.optJSONObject("agent")
             val id = from?.field("sId","id")?.takeIf { it.isNotEmpty() } ?: obj.field("agentId","agentConfigurationId","configurationId")

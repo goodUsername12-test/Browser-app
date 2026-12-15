@@ -494,7 +494,7 @@ fun BrowserScreen(
             }
         }
 
-        val blockAi = incognito || tab == null || tab.isIncognito || tab.isSuper || interstitial != null || menuOpen || omniboxFocused
+        val blockAi = incognito || tab == null || tab.isIncognito || tab.isSuper || interstitial != null || menuOpen || omniboxFocused || prompt != null || contextTarget != null || showDisclosure || findQuery != null
         LaunchedEffect(blockAi, url, loading) { if (blockAi || loading) Studio.focusLost() }
         com.fable.browser.ui.settings.DustHud(
             toolbarAtTop, showToolbar, blockAi

@@ -160,7 +160,7 @@ internal object Studio {
         val version=generation
         val guard = { if (generation!=version) throw CancellationException("Stopped"); t.guard() }
         val runner=NativeInput(t.view,guard); input=runner
-        if (list.any { it.ask(modeAtStart) } && modeAtStart!=ControlMode.ASK) {
+        if (modeAtStart!=ControlMode.ASK && list.any { it.ask(modeAtStart) }) {
             ask("Review the exact batch for ${java.net.URI(t.location).host}. This can change the page.\n"+list.joinToString("\n") { it.describe() }); guard()
         }
         var nanos=0L

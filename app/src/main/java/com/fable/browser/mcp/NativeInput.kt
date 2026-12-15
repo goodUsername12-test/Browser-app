@@ -39,7 +39,7 @@ internal class Target(val page: Page, val view: View, val location: String, val 
         val out = StringBuilder("$engine $w × $h. Normalized centers:\n")
         val queue = ArrayDeque<AccessibilityNodeInfo>(); val origin = IntArray(2); view.getLocationOnScreen(origin)
         val provider = view.accessibilityNodeProvider
-        val root = provider?.createAccessibilityNodeInfo(View.NO_ID) ?: view.createAccessibilityNodeInfo()
+        val root = provider?.createAccessibilityNodeInfo(View.NO_ID) ?: view.createAccessibilityNodeInfo() ?: throw DustProblem("This tab has no accessible surface.")
         queue.add(root)
         var budget = 80
         val start = SystemClock.uptimeMillis()

@@ -255,7 +255,9 @@ internal class DustWire(val url: String) {
                 val until = System.nanoTime() + result.getLong("expires_in").coerceIn(1L, 900L) * 1000000000L
                 var seconds = result.optLong("interval", 5L).coerceIn(1L, 900L)
                 while (System.nanoTime() < until) {
-                    Thread.sleep(seconds * 1000L); alive(); if (System.nanoTime() >= until) break
+                    val next = minOf(until, System.nanoTime() + seconds * 1000000000L)
+                    while (System.nanoTime() < next) { alive(); Thread.sleep(100) }
+                    alive(); if (System.nanoTime() >= until) break
                     try { accept(form(tokenUrl, "grant_type" to deviceGrant, "device_code" to result.getString("device_code"))); return }
                     catch (e: Http) { when (e.reason) {
                         "authorization_pending" -> Unit

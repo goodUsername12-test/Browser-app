@@ -191,6 +191,7 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
+        if (ev?.actionMasked == MotionEvent.ACTION_DOWN) com.fable.browser.mcp.Studio.takeover()
         if (ev?.actionMasked == MotionEvent.ACTION_DOWN || ev?.actionMasked == MotionEvent.ACTION_MOVE) {
             FableBatteryGovernor.onUserInteraction()
         }
@@ -203,6 +204,7 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
+        if (!hasFocus) com.fable.browser.mcp.Studio.focusLost()
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             applyRefreshRate()
@@ -210,6 +212,7 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        com.fable.browser.mcp.Studio.takeover()
         if (event.action == KeyEvent.ACTION_DOWN && currentShowButtonPresses && ScreenRecorderManager.isRecording.value) {
             val label = when (event.keyCode) {
                 KeyEvent.KEYCODE_BACK -> "Back"
@@ -1538,6 +1541,7 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onPause() {
+        com.fable.browser.mcp.Studio.focusLost()
         tabManager.onAppPaused()
         super.onPause()
     }

@@ -98,14 +98,16 @@ fun FableApp() {
 
 @Composable
 private fun FableNavHost(navController: NavHostController, viewModel: BrowserViewModel) {
-    androidx.compose.runtime.DisposableEffect(viewModel, navController) {
-        com.fable.browser.mcp.McpSessionManager.setAuthUrlLauncher { authUrl ->
-            viewModel.openTab(authUrl, false)
-            navController.popBackStack(Routes.BROWSER, inclusive = false)
+    val context=androidx.compose.ui.platform.LocalContext.current
+    val dust by com.fable.browser.mcp.McpSessionManager.state.collectAsStateWithLifecycle()
+    androidx.compose.runtime.LaunchedEffect(dust.connected, dust.sessionId) {
+        com.fable.browser.mcp.Studio.synced(dust)
+    }
+    androidx.compose.runtime.DisposableEffect(context) {
+        com.fable.browser.mcp.McpSessionManager.setAuthUrlLauncher { url ->
+            com.fable.browser.ui.settings.externalDust(context,url)
         }
-        onDispose {
-            com.fable.browser.mcp.McpSessionManager.setAuthUrlLauncher(null)
-        }
+        onDispose { com.fable.browser.mcp.McpSessionManager.setAuthUrlLauncher(null) }
     }
     NavHost(
         navController = navController,
@@ -168,7 +170,7 @@ private fun FableNavHost(navController: NavHostController, viewModel: BrowserVie
             DownloadsScreen(onBack = { navController.popIfNotRoot() })
         }
         composable(Routes.SETTINGS_MCP) {
-            McpSettingsScreen(onBack = { navController.popIfNotRoot() })
+            McpSettingsScreen(onBack = { navController.popIfNotRoot() }, onBrowser = { navController.popBackStack(Routes.BROWSER, false) })
         }
         composable(Routes.SETTINGS) {
             SettingsScreen(

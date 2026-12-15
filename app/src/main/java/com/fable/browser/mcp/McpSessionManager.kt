@@ -2,141 +2,92 @@ package com.fable.browser.mcp
 
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
-import android.view.MotionEvent
-import android.view.View
-import android.webkit.WebView
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
-import org.json.JSONArray
-import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.net.HttpURLConnection
-import java.net.InetAddress
-import java.net.ServerSocket
-import java.net.SocketTimeoutException
-import java.net.URI
-import java.net.URLDecoder
-import java.net.URLEncoder
+import java.net.*
+import java.io.*
+import java.util.*
 import java.security.MessageDigest
 import java.security.SecureRandom
-import java.text.SimpleDateFormat
-import java.util.Base64
-import java.util.Date
-import java.util.Locale
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import org.json.*
 
+/** One transport per sign-in. No credentials, redirects or headers supplied by a page. */
 object McpSessionManager {
-    data class Tool(
-        val name: String,
-        val description: String,
-        val inputSchema: String,
-        val builtIn: Boolean = false
-    )
-
-    data class ClickMarker(
-        val x: Float,
-        val y: Float,
-        val label: String,
-        val timestampMs: Long = SystemClock.uptimeMillis()
-    )
-
-    data class State(
-        val endpoint: String = "https://dust.tt/mcp",
-        val connected: Boolean = false,
-        val connecting: Boolean = false,
-        val awaitingOAuth: Boolean = false,
-        val paused: Boolean = false,
-        val showLiveHud: Boolean = true,
-        val automaticAuth: Boolean = true,
-        val customHeaders: Boolean = false,
-        val customHeaderText: String = "",
-        val expiresAtMs: Long? = null,
-        val remainingMinutes: Int = 0,
-        val sessionId: String = "",
-        val oauthAccountNote: String = "",
-        val status: String = "Disconnected",
-        val currentAction: String = "Idle",
-        val lastClick: ClickMarker? = null,
-        val tools: List<Tool> = emptyList(),
-        val activity: List<String> = emptyList()
-    )
-
-    interface BrowserController {
-        fun currentUrl(): String
-        fun currentTitle(): String
-        fun navigate(url: String)
-        fun reload()
-        fun goBack()
-        fun goForward()
-        fun openNewTab(url: String?, incognito: Boolean)
-        fun closeActiveTab()
-        fun listTabsSummary(): String
-        fun activeBlinkWebView(): WebView?
-        fun activeRootView(): View?
+    const val GLOBAL = "https://dust.tt/mcp"
+    const val EU = "https://eu.dust.tt/mcp"
+    data class Tool(val name: String, val description: String, val inputSchema: String) {
+        fun schema() = JSONObject(inputSchema)
     }
-
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
-    private val _state = MutableStateFlow(State(tools = builtInTools()))
-    val state: StateFlow<State> = _state.asStateFlow()
-    private var expiryJob: Job? = null
-    private var connectJob: Job? = null
-    private var requestId = 0
-    private val SUPPORTED_PROTOCOL_VERSIONS = listOf("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-    @Volatile private var protocolVersion = "2025-06-18"
-    @Volatile private var mcpSessionIdHeader: String? = null
-    @Volatile private var controllerRef: BrowserController? = null
-    @Volatile private var authUrlLauncher: ((String) -> Unit)? = null
-
-    // OAuth 2.1 + PKCE + RFC 8707 resource token state (kept in memory for session)
-    @Volatile private var oauthAccessToken: String? = null
-    @Volatile private var oauthRefreshToken: String? = null
-    @Volatile private var oauthTokenEndpoint: String? = null
-    @Volatile private var oauthClientId: String? = null
-    @Volatile private var oauthResourceUrl: String? = null
-    @Volatile private var oauthEndpointOrigin: String? = null
-    @Volatile private var activeCallbackServer: ServerSocket? = null
-
-    fun bindBrowserController(controller: BrowserController?) {
-        controllerRef = controller
+    data class State(val endpoint: String = GLOBAL, val connecting: Boolean = false,
+        val connected: Boolean = false, val status: String = "Signed out", val sessionId: String = "",
+        val code: String = "", val verify: String = "", val tools: List<Tool> = emptyList())
+    private val _state = MutableStateFlow(State())
+    val state = _state.asStateFlow()
+    private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile private var launcher: ((String) -> Unit)? = null
+    @Volatile private var active: DustWire? = null
+    private var login: Job? = null
+    @Volatile private var expiry: Job? = null
+    fun setAuthUrlLauncher(value: ((String) -> Unit)?) { launcher = value }
+    internal fun launch(url: String) {
+        val open = launcher ?: throw DustProblem("Open Settings again to sign in.")
+        val original = active
+        val main = runCatching { Looper.getMainLooper() }.getOrNull()
+        if (main == null) open(url) else Handler(main).post {
+            if (original != null && active === original) runCatching { open(url) }.onFailure {
+                disconnect("No external browser available. Try device code instead.")
+            }
+        }
     }
-
-    fun setAuthUrlLauncher(launcher: ((String) -> Unit)?) {
-        authUrlLauncher = launcher
+    @Synchronized internal fun publish(wire: DustWire, value: State) {
+        if (active === wire) _state.value = value
     }
-
-    fun setShowLiveHud(show: Boolean) {
-        _state.value = _state.value.copy(showLiveHud = show)
+    @Synchronized private fun begin(url: String): DustWire {
+        val wire = DustWire(url)
+        active = wire
+        _state.value = State(url, connecting = true, status = "Connecting to Dust…")
+        return wire
     }
-
-    fun setCustomHeaderText(value: String) {
-        _state.value = _state.value.copy(customHeaderText = value)
+    @Synchronized private fun ready(wire: DustWire, end: Long) {
+        if (active !== wire) return
+        expiry = io.launch { delay((end - System.currentTimeMillis()).coerceAtLeast(1)); expire(wire) }
     }
-
-    fun togglePause() {
-        val next = !_state.value.paused
-        val msg = if (next) "Paused AI / MCP execution" else "Resumed AI / MCP execution"
-        _state.value = _state.value.copy(
-            paused = next,
-            currentAction = if (next) "Paused" else "Ready",
-            status = msg,
-            activity = appendLog(msg)
-        )
+    @Synchronized private fun expire(wire: DustWire) { if (active === wire) disconnect("Session ended. Sign in again.") }
+    fun connect(eu: Boolean, device: Boolean) {
+        disconnect()
+        val wire = begin(if (eu) EU else GLOBAL)
+        login = io.launch {
+            try {
+                wire.open(device, true)
+                ready(wire, System.currentTimeMillis() + 3600000)
+            } catch (e: Exception) {
+                wire.close()
+                publish(wire, State(wire.url, status = safeMessage(e)))
+            }
+        }
     }
-
-    private fun nowStamp(): String = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
-
-    private fun appendLog(entry: String): List<String> =
-        (_state.value.activity + "[${nowStamp()}] $entry").takeLast(100)
-
+    @Synchronized fun disconnect(reason: String = "Signed out") {
+        val old = active
+        active = null
+        login?.cancel(); expiry?.cancel(); old?.close()
+        _state.value = State(_state.value.endpoint, status = reason)
+    }
+    fun clearOAuthSession() = disconnect()
+    internal fun completeMcpHandshake(endpointUrl: String, expires: Long, automaticAuth: Boolean, allowOAuthFlow: Boolean, device: Boolean = false): Boolean {
+        disconnect()
+        val wire = begin(endpointUrl)
+        wire.open(device, automaticAuth && allowOAuthFlow)
+        ready(wire, expires)
+        return state.value.connected
+    }
+    internal fun session(): DustWire = active?.takeIf { state.value.connected } ?: throw DustProblem("Sign in first.")
+    internal fun safeMessage(e: Throwable): String = when (e) {
+        is DustProblem -> e.message ?: "Request failed"
+        is SocketTimeoutException -> "Dust timed out. Check the conversation before retrying."
+        is IOException -> "Connection interrupted. Check your network, then reconnect."
+        is CancellationException -> "Stopped"
+        else -> "Unexpected response. Check your permissions or open Dust web."
+    }
     internal fun normalizeEndpointUrl(rawInput: String): Pair<String, String?> {
         val raw = rawInput.trim().ifBlank { "local://fable-mcp" }
         if (raw.startsWith("local://", true) || raw.equals("local", true)) {
@@ -155,277 +106,6 @@ object McpSessionManager {
             else -> fixedScheme to null
         }
     }
-
-    fun builtInTools(): List<Tool> = listOf(
-        Tool("browser_navigate", "Navigate the active Fable tab to a URL or search query. Args: {\"url\":\"https://bloxd.io\"}", "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}}}", true),
-        Tool("browser_read_page", "Read the active tab URL, title, visible text summary, and interactive buttons/inputs.", "{\"type\":\"object\",\"properties\":{}}", true),
-        Tool("browser_click", "Click a DOM selector or screen coordinates (x, y) in the active tab with a live visual marker.", "{\"type\":\"object\",\"properties\":{\"selector\":{\"type\":\"string\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"}}}", true),
-        Tool("browser_type", "Type text into the focused input or matching CSS selector.", "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"selector\":{\"type\":\"string\"},\"submit\":{\"type\":\"boolean\"}}}", true),
-        Tool("browser_scroll", "Scroll the active page by (dx, dy) pixels.", "{\"type\":\"object\",\"properties\":{\"dx\":{\"type\":\"number\"},\"dy\":{\"type\":\"number\"}}}", true),
-        Tool("browser_tabs", "Manage browser tabs (list, new, close, back, forward, reload).", "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"}}}", true),
-        Tool("browser_eval_js", "Evaluate JavaScript in the active Blink tab and return the result.", "{\"type\":\"object\",\"properties\":{\"script\":{\"type\":\"string\"}}}", true),
-        Tool("browser_game_input", "Send keyboard/game action (KeyW, KeyA, KeyS, KeyD, Space) to the active game tab.", "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"durationMs\":{\"type\":\"number\"}}}", true)
-    )
-
-    fun clearOAuthSession() {
-        oauthAccessToken = null
-        oauthRefreshToken = null
-        oauthTokenEndpoint = null
-        oauthClientId = null
-        oauthResourceUrl = null
-        oauthEndpointOrigin = null
-        closeCallbackServer()
-        _state.value = _state.value.copy(
-            oauthAccountNote = "",
-            activity = appendLog("Cleared cached MCP OAuth tokens")
-        )
-    }
-
-    private fun closeCallbackServer() {
-        runCatching { activeCallbackServer?.close() }
-        activeCallbackServer = null
-    }
-
-    fun connect(
-        endpoint: String,
-        durationMinutes: Int,
-        automaticAuth: Boolean,
-        customHeaders: Boolean,
-        customHeaderText: String = _state.value.customHeaderText
-    ) {
-        val (normalized, normNote) = normalizeEndpointUrl(endpoint)
-        val mins = durationMinutes.coerceIn(1, 1440)
-        val expires = System.currentTimeMillis() + mins * 60_000L
-        expiryJob?.cancel()
-        connectJob?.cancel()
-        closeCallbackServer()
-        mcpSessionIdHeader = null
-
-        if (normalized == "local://fable-mcp") {
-            val localTools = builtInTools()
-            _state.value = State(
-                endpoint = "local://fable-mcp",
-                connected = true,
-                connecting = false,
-                awaitingOAuth = false,
-                paused = false,
-                showLiveHud = true,
-                automaticAuth = automaticAuth,
-                customHeaders = customHeaders,
-                customHeaderText = customHeaderText,
-                expiresAtMs = expires,
-                remainingMinutes = mins,
-                sessionId = "local-${System.currentTimeMillis() % 100000}",
-                status = "Connected (Local Fable MCP · ${localTools.size} live browser tools ready)",
-                currentAction = "Watching browser session",
-                tools = localTools,
-                activity = appendLog("Started local Fable MCP session ($mins min) with ${localTools.size} browser control tools")
-            )
-            startExpiry(expires)
-            return
-        }
-
-        if (!normalized.startsWith("https://", true) && !normalized.startsWith("http://", true)) {
-            update("Enter an HTTP(S) MCP URL (e.g. https://dust.tt/mcp) or local://fable-mcp", false)
-            return
-        }
-        val parsedUri = runCatching { URI(normalized) }.getOrNull()
-        if (parsedUri == null || parsedUri.host.isNullOrBlank()) {
-            update("Invalid MCP URL: $normalized", false)
-            return
-        }
-
-        val originKey = "${parsedUri.scheme}://${parsedUri.authority}"
-        if (oauthEndpointOrigin != null && oauthEndpointOrigin != originKey) {
-            oauthAccessToken = null
-            oauthRefreshToken = null
-            oauthClientId = null
-        }
-
-        if (normNote != null) {
-            _state.value = _state.value.copy(activity = appendLog(normNote))
-        }
-
-        _state.value = _state.value.copy(
-            endpoint = normalized,
-            connected = false,
-            connecting = true,
-            awaitingOAuth = false,
-            paused = false,
-            showLiveHud = true,
-            automaticAuth = automaticAuth,
-            customHeaders = customHeaders,
-            customHeaderText = customHeaderText,
-            expiresAtMs = expires,
-            remainingMinutes = mins,
-            status = "Connecting to $normalized...",
-            currentAction = "MCP handshake",
-            activity = appendLog("Connecting MCP Streamable HTTP -> $normalized")
-        )
-
-        connectJob = scope.launch {
-            try {
-                completeMcpHandshake(normalized, expires, automaticAuth, allowOAuthFlow = true)
-            } catch (e: Throwable) {
-                closeCallbackServer()
-                _state.value = _state.value.copy(
-                    connecting = false,
-                    awaitingOAuth = false,
-                    currentAction = "Connection error",
-                    status = "MCP connection failed: ${e.message ?: "unknown error"}",
-                    activity = appendLog("MCP connection failed: ${e.message ?: e::class.java.simpleName}")
-                )
-            }
-        }
-    }
-
-    /**
-     * Synchronous/suspending entry point also used by JVM unit tests to verify the complete
-     * OAuth 2.1 + PKCE + DCR + RFC 8707 resource + Streamable HTTP SSE handshake cleanly.
-     */
-    internal fun completeMcpHandshake(
-        endpointUrl: String,
-        expires: Long,
-        automaticAuth: Boolean,
-        allowOAuthFlow: Boolean
-    ): Boolean {
-        try {
-            val init = initializeWithVersionNegotiation(endpointUrl)
-            protocolVersion = init.optString("protocolVersion", protocolVersion)
-            runCatching { rpc(endpointUrl, "notifications/initialized", null, notification = true) }
-            val list = runCatching { rpc(endpointUrl, "tools/list", JSONObject()) }.getOrDefault(JSONObject())
-            val remoteTools = parseTools(list.optJSONArray("tools"))
-            val merged = (remoteTools + builtInTools()).distinctBy { it.name }
-            _state.value = _state.value.copy(
-                connected = true,
-                connecting = false,
-                awaitingOAuth = false,
-                sessionId = mcpSessionIdHeader.orEmpty(),
-                status = "Connected · ${remoteTools.size} remote + ${builtInTools().size} browser tools",
-                currentAction = "Connected & Ready",
-                tools = merged,
-                activity = appendLog("Connected MCP ($protocolVersion) · ${remoteTools.size} remote tools + ${builtInTools().size} browser tools")
-            )
-            startExpiry(expires)
-            return true
-        } catch (auth: AuthRequired) {
-            // Try refresh token once if we already have one
-            if (tryRefreshOAuthToken()) {
-                return completeMcpHandshake(endpointUrl, expires, automaticAuth, allowOAuthFlow = false)
-            }
-            if (!automaticAuth || !allowOAuthFlow) {
-                _state.value = _state.value.copy(
-                    connecting = false,
-                    awaitingOAuth = false,
-                    currentAction = "Auth Required",
-                    status = "Authentication required (HTTP ${auth.httpCode}). Enable Automatic OAuth or provide a Bearer header.",
-                    activity = appendLog("MCP auth required (HTTP ${auth.httpCode}); OAuth disabled or declined")
-                )
-                return false
-            }
-            // Run full MCP OAuth 2.1 + PKCE (S256) + Dynamic Client Registration + RFC 8707 resource flow!
-            runOAuth21PkceFlow(endpointUrl, auth.wwwAuthenticate, expires)
-            return _state.value.connected
-        }
-    }
-
-    private fun initializeWithVersionNegotiation(endpointUrl: String): JSONObject {
-        var lastErr: Throwable? = null
-        for (ver in SUPPORTED_PROTOCOL_VERSIONS) {
-            protocolVersion = ver
-            try {
-                return rpc(endpointUrl, "initialize", JSONObject().apply {
-                    put("protocolVersion", ver)
-                    put("capabilities", JSONObject().put("roots", JSONObject().put("listChanged", true)))
-                    put("clientInfo", JSONObject().put("name", "Fable Browser").put("version", "1.79.0"))
-                })
-            } catch (a: AuthRequired) {
-                throw a
-            } catch (t: Throwable) {
-                lastErr = t
-                val msg = t.message.orEmpty()
-                if (!msg.contains("400") && !msg.contains("protocol", true) && !msg.contains("version", true)) {
-                    throw t
-                }
-            }
-        }
-        throw lastErr ?: IllegalStateException("MCP initialize failed")
-    }
-
-    // =========================================================================
-    // FULL MCP OAUTH 2.1 + PKCE (S256) + RFC 9728 + RFC 8414 + RFC 7591 + RFC 8707
-    // =========================================================================
-    internal data class OAuthDiscovery(
-        val resource: String,
-        val authServer: String,
-        val authorizationEndpoint: String,
-        val tokenEndpoint: String,
-        val registrationEndpoint: String?,
-        val scopes: List<String>
-    )
-
-    internal fun discoverOAuthMetadata(endpointUrl: String, wwwAuthenticate: String?): OAuthDiscovery {
-        val uri = URI(endpointUrl)
-        val origin = "${uri.scheme}://${uri.authority}"
-        val path = uri.path.orEmpty().trimEnd('/')
-
-        // 1. Protected Resource Metadata (RFC 9728)
-        val candidateResourceMetaUrls = ArrayList<String>()
-        parseResourceMetadataUrl(wwwAuthenticate)?.let { candidateResourceMetaUrls += it }
-        if (path.isNotEmpty()) candidateResourceMetaUrls += "$origin/.well-known/oauth-protected-resource$path"
-        candidateResourceMetaUrls += "$origin/.well-known/oauth-protected-resource"
-
-        var resourceUrl = endpointUrl
-        var authServer = origin
-        for (metaUrl in candidateResourceMetaUrls.distinct()) {
-            val obj = runCatching { httpGetJson(metaUrl) }.getOrNull() ?: continue
-            val r = obj.optString("resource").trim()
-            if (r.isNotBlank()) resourceUrl = r
-            val servers = obj.optJSONArray("authorization_servers")
-            if (servers != null && servers.length() > 0) {
-                val first = servers.optString(0).trim().trimEnd('/')
-                if (first.isNotBlank()) authServer = first
-            }
-            break
-        }
-
-        // 2. Authorization Server Metadata (RFC 8414 / OIDC fallback)
-        val authMetaCandidates = listOf(
-            "$authServer/.well-known/oauth-authorization-server",
-            "$authServer/.well-known/openid-configuration",
-            "$origin/.well-known/oauth-authorization-server"
-        ).distinct()
-
-        var authzEp = ""
-        var tokenEp = ""
-        var regEp: String? = null
-        val scopes = ArrayList<String>()
-
-        for (amUrl in authMetaCandidates) {
-            val obj = runCatching { httpGetJson(amUrl) }.getOrNull() ?: continue
-            val a = obj.optString("authorization_endpoint").trim()
-            val t = obj.optString("token_endpoint").trim()
-            if (a.isNotBlank() && t.isNotBlank()) {
-                authzEp = a
-                tokenEp = t
-                regEp = obj.optString("registration_endpoint").trim().takeIf { it.isNotBlank() }
-                val scArr = obj.optJSONArray("scopes_supported")
-                if (scArr != null) {
-                    for (i in 0 until scArr.length()) {
-                        val s = scArr.optString(i).trim()
-                        if (s.isNotBlank()) scopes += s
-                    }
-                }
-                break
-            }
-        }
-
-        if (authzEp.isBlank() || tokenEp.isBlank()) {
-            throw IllegalStateException("OAuth discovery failed for $endpointUrl (no authorization/token endpoints found)")
-        }
-        return OAuthDiscovery(resourceUrl, authServer, authzEp, tokenEp, regEp, scopes)
-    }
-
     internal fun parseResourceMetadataUrl(wwwAuth: String?): String? {
         if (wwwAuth.isNullOrBlank()) return null
         val m = Regex("""resource_metadata\s*=\s*"([^"]+)"""").find(wwwAuth)
@@ -441,633 +121,235 @@ object McpSessionManager {
         val challenge = Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
         return verifier to challenge
     }
-
-    private fun runOAuth21PkceFlow(endpointUrl: String, wwwAuthenticate: String?, expires: Long) {
-        _state.value = _state.value.copy(
-            status = "Discovering OAuth 2.1 metadata for $endpointUrl...",
-            currentAction = "OAuth discovery",
-            activity = appendLog("HTTP 401 -> starting MCP OAuth 2.1 + PKCE discovery")
-        )
-        val meta = discoverOAuthMetadata(endpointUrl, wwwAuthenticate)
-        _state.value = _state.value.copy(
-            activity = appendLog("OAuth discovered: resource=${meta.resource}, auth=${meta.authServer}")
-        )
-
-        // Start ephemeral local loopback server on 127.0.0.1:<port>/callback (RFC 8252)
-        closeCallbackServer()
-        val server = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
-        server.soTimeout = 180_000 // 3 min for user to finish Dust login + workspace selection
-        activeCallbackServer = server
-        val redirectUri = "http://127.0.0.1:${server.localPort}/callback"
-
-        // Dynamic Client Registration (RFC 7591)
-        val regEp = meta.registrationEndpoint
-            ?: throw IllegalStateException("Server ${meta.authServer} does not advertise registration_endpoint for OAuth DCR")
-        val regBody = JSONObject().apply {
-            put("client_name", "Fable Browser")
-            put("redirect_uris", JSONArray().put(redirectUri))
-            put("grant_types", JSONArray().put("authorization_code").put("refresh_token"))
-            put("response_types", JSONArray().put("code"))
-            put("token_endpoint_auth_method", "none")
-        }
-        val regResp = httpPostJson(regEp, regBody)
-        val clientId = regResp.optString("client_id").trim()
-        if (clientId.isBlank()) {
-            closeCallbackServer()
-            throw IllegalStateException("OAuth Dynamic Client Registration returned empty client_id")
-        }
-
-        val (codeVerifier, codeChallenge) = generatePkcePair()
-        val stateBytes = ByteArray(18).also { SecureRandom().nextBytes(it) }
-        val oauthState = Base64.getUrlEncoder().withoutPadding().encodeToString(stateBytes)
-
-        fun enc(v: String) = URLEncoder.encode(v, "UTF-8")
-        val scopeParam = meta.scopes.filter { it in setOf("openid", "profile", "email", "offline_access") }
-            .ifEmpty { listOf("openid", "profile", "email", "offline_access") }
-            .joinToString(" ")
-        val sep = if ('?' in meta.authorizationEndpoint) "&" else "?"
-        val authUrl = buildString {
-            append(meta.authorizationEndpoint).append(sep)
-            append("response_type=code")
-            append("&client_id=").append(enc(clientId))
-            append("&redirect_uri=").append(enc(redirectUri))
-            append("&code_challenge=").append(enc(codeChallenge))
-            append("&code_challenge_method=S256")
-            append("&state=").append(enc(oauthState))
-            append("&resource=").append(enc(meta.resource))
-            if (scopeParam.isNotBlank()) append("&scope=").append(enc(scopeParam))
-        }
-
-        _state.value = _state.value.copy(
-            connecting = true,
-            awaitingOAuth = true,
-            currentAction = "Sign in to authorize MCP",
-            status = "Waiting for OAuth sign-in in browser (resource: ${meta.resource})...",
-            activity = appendLog("Opening OAuth login tab (DCR client=${clientId.take(12)}…, loopback=$redirectUri)")
-        )
-
-        val launched = launchAuthUrl(authUrl)
-        if (!launched) {
-            closeCallbackServer()
-            throw IllegalStateException("Could not open OAuth browser tab. Return to Browser tab and retry Connect.")
-        }
-
-        // Wait for loopback OAuth redirect callback
-        val authCode = waitForLoopbackAuthCode(server, oauthState)
-        closeCallbackServer()
-
-        _state.value = _state.value.copy(
-            awaitingOAuth = false,
-            currentAction = "Exchanging OAuth token",
-            status = "Exchanging authorization code for MCP access token...",
-            activity = appendLog("OAuth callback received; exchanging code with resource=${meta.resource}")
-        )
-
-        // Exchange code -> access_token WITH required RFC 8707 `resource` parameter!
-        val form = listOf(
-            "grant_type" to "authorization_code",
-            "code" to authCode,
-            "redirect_uri" to redirectUri,
-            "client_id" to clientId,
-            "code_verifier" to codeVerifier,
-            "resource" to meta.resource
-        )
-        val tokenObj = httpPostForm(meta.tokenEndpoint, form)
-        val access = tokenObj.optString("access_token").trim()
-        if (access.isBlank()) {
-            throw IllegalStateException("OAuth token endpoint returned no access_token: ${tokenObj.toString().take(160)}")
-        }
-        oauthAccessToken = access
-        oauthRefreshToken = tokenObj.optString("refresh_token").trim().takeIf { it.isNotBlank() }
-        oauthTokenEndpoint = meta.tokenEndpoint
-        oauthClientId = clientId
-        oauthResourceUrl = meta.resource
-        val u = URI(endpointUrl)
-        oauthEndpointOrigin = "${u.scheme}://${u.authority}"
-
-        _state.value = _state.value.copy(
-            oauthAccountNote = "OAuth 2.1 active (${meta.resource})",
-            activity = appendLog("OAuth token granted; completing MCP initialize handshake")
-        )
-
-        // Complete MCP handshake with the new Bearer token!
-        completeMcpHandshake(endpointUrl, expires, automaticAuth = false, allowOAuthFlow = false)
+}
+internal class DustProblem(message: String) : Exception(message)
+internal class DustWire(val url: String) {
+    private val origin = URI(url).let { "${it.scheme}://${it.authority}" }
+    private val loopback = URI(url).host == "127.0.0.1" && URI(url).scheme == "http"
+    init { require(loopback || url == McpSessionManager.GLOBAL || url == McpSessionManager.EU) }
+    private val deviceGrant = "urn:ietf:params:oauth:grant-type:device_code"
+    @Volatile private var dead = false
+    @Volatile private var server: ServerSocket? = null
+    @Volatile private var exchange: HttpURLConnection? = null
+    @Volatile private var access: String? = null
+    @Volatile private var refresh: String? = null
+    private var sessionId = ""
+    private var id = 0
+    private var protocol = "2025-11-25"
+    private var clientId = ""
+    private var tokenUrl = ""
+    private var resource = url
+    private var tools = listOf<McpSessionManager.Tool>()
+    private fun alive() { if (dead || Thread.currentThread().isInterrupted) throw CancellationException("Closed") }
+    fun close() {
+        dead = true; access = null; refresh = null
+        runCatching { server?.close() }
+        val pending = exchange
+        if (pending != null) CoroutineScope(Dispatchers.IO).launch { runCatching { pending.disconnect() } }
     }
-
-    private fun runOnMainOrDirect(block: () -> Unit) {
-        val looper = runCatching { Looper.getMainLooper() }.getOrNull()
-        if (looper != null) {
-            mainHandler.post { runCatching { block() } }
-        } else {
-            runCatching { block() }
-        }
+    private fun status(message: String, code: String = "", verify: String = "") {
+        alive(); McpSessionManager.publish(this, McpSessionManager.State(url, connecting = true, status = message, code = code, verify = verify))
     }
-
-    private fun launchAuthUrl(authUrl: String): Boolean {
-        val direct = authUrlLauncher
-        if (direct != null) {
-            runOnMainOrDirect { direct.invoke(authUrl) }
-            return true
-        }
-        val ctrl = controllerRef
-        if (ctrl != null) {
-            runOnMainOrDirect { ctrl.openNewTab(authUrl, false) }
-            return true
-        }
-        return false
+    private fun trusted(value: String): String {
+        val uri = URI(value)
+        val ok = if (loopback) uri.scheme == "http" && uri.rawAuthority == URI(origin).rawAuthority
+            else uri.scheme == "https" && uri.rawAuthority in setOf("dust.tt", "eu.dust.tt", "app.dust.tt", "signin.dust.tt", "signin.eu.dust.tt", "eu.signin.dust.tt")
+        if (!ok || uri.rawUserInfo != null || uri.fragment != null || '\\' in value) throw DustProblem("Unrecognized Dust endpoint. Sign-in stopped.")
+        return value
     }
-
-    private fun waitForLoopbackAuthCode(server: ServerSocket, expectedState: String): String {
-        val deadline = System.currentTimeMillis() + 180_000L
-        while (System.currentTimeMillis() < deadline) {
-            val socket = try {
-                server.accept()
-            } catch (e: SocketTimeoutException) {
-                throw IllegalStateException("OAuth sign-in timed out (3 min). Tap Connect to retry.")
-            }
-            socket.use { sock ->
-                sock.soTimeout = 5_000
-                val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
-                val reqLine = reader.readLine().orEmpty()
-                val rawPath = reqLine.split(' ').getOrNull(1).orEmpty()
-                if (!rawPath.startsWith("/callback")) {
-                    val notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    sock.getOutputStream().write(notFound.toByteArray())
-                    sock.getOutputStream().flush()
-                    return@use
-                }
-                val query = rawPath.substringAfter('?', "")
-                val params = HashMap<String, String>()
-                query.split('&').forEach { pair ->
-                    if (pair.isNotBlank()) {
-                        val k = URLDecoder.decode(pair.substringBefore('='), "UTF-8")
-                        val v = URLDecoder.decode(pair.substringAfter('=', ""), "UTF-8")
-                        params[k] = v
-                    }
-                }
-                val err = params["error"]
-                val code = params["code"]
-                val gotState = params["state"]
-                val html = when {
-                    !err.isNullOrBlank() -> "<html><body style='background:#13161c;color:#f85149;font-family:sans-serif;padding:24px'><h2>MCP OAuth Error</h2><p>$err: ${params["error_description"].orEmpty()}</p></body></html>"
-                    gotState != expectedState -> "<html><body style='background:#13161c;color:#f85149;font-family:sans-serif;padding:24px'><h2>State Mismatch</h2><p>OAuth state verification failed.</p></body></html>"
-                    else -> "<html><body style='background:#13161c;color:#3fb950;font-family:sans-serif;padding:24px'><h2>Fable MCP Authorized</h2><p>Connected! You can close this tab or return to Settings → MCP.</p></body></html>"
-                }
-                val respBytes = html.toByteArray(Charsets.UTF_8)
-                val hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${respBytes.size}\r\nConnection: close\r\n\r\n"
-                sock.getOutputStream().write(hdr.toByteArray(Charsets.US_ASCII))
-                sock.getOutputStream().write(respBytes)
-                sock.getOutputStream().flush()
-
-                if (!err.isNullOrBlank()) {
-                    throw IllegalStateException("OAuth error: $err (${params["error_description"].orEmpty()})")
-                }
-                if (gotState != expectedState) {
-                    throw IllegalStateException("OAuth state mismatch")
-                }
-                if (code.isNullOrBlank()) {
-                    throw IllegalStateException("OAuth callback missing authorization code")
-                }
-                return code
-            }
-        }
-        throw IllegalStateException("OAuth sign-in timed out")
-    }
-
-    private fun tryRefreshOAuthToken(): Boolean {
-        val rt = oauthRefreshToken ?: return false
-        val ep = oauthTokenEndpoint ?: return false
-        val cid = oauthClientId ?: return false
-        val res = oauthResourceUrl ?: return false
-        return runCatching {
-            val obj = httpPostForm(ep, listOf(
-                "grant_type" to "refresh_token",
-                "refresh_token" to rt,
-                "client_id" to cid,
-                "resource" to res
-            ))
-            val next = obj.optString("access_token").trim()
-            if (next.isBlank()) return@runCatching false
-            oauthAccessToken = next
-            obj.optString("refresh_token").trim().takeIf { it.isNotBlank() }?.let { oauthRefreshToken = it }
-            true
-        }.getOrDefault(false)
-    }
-
-    fun callTool(name: String, arguments: JSONObject = JSONObject()) {
-        val st = _state.value
-        if (!st.connected) {
-            update("Connect MCP session first before running $name", false)
-            return
-        }
-        if (st.paused) {
-            update("MCP is paused. Resume before running $name", false)
-            return
-        }
-        val builtIn = builtInTools().any { it.name == name }
-        if (builtIn) {
-            executeBuiltInBrowserTool(name, arguments)
-            return
-        }
-        val url = st.endpoint
-        scope.launch {
-            _state.value = _state.value.copy(
-                currentAction = "Running $name",
-                activity = appendLog("Calling remote MCP tool: $name ${arguments.toString().take(120)}")
-            )
-            runCatching {
-                try {
-                    rpc(url, "tools/call", JSONObject().put("name", name).put("arguments", arguments))
-                } catch (auth: AuthRequired) {
-                    if (tryRefreshOAuthToken()) {
-                        rpc(url, "tools/call", JSONObject().put("name", name).put("arguments", arguments))
-                    } else throw auth
-                }
-            }.onSuccess { result ->
-                _state.value = _state.value.copy(
-                    currentAction = "Done: $name",
-                    activity = appendLog("Tool result ($name): ${result.toString().take(360)}")
-                )
-                val actionObj = result.optJSONObject("browserAction")
-                if (actionObj != null) {
-                    val actName = actionObj.optString("tool")
-                    val actArgs = actionObj.optJSONObject("arguments") ?: JSONObject()
-                    if (actName.isNotBlank()) executeBuiltInBrowserTool(actName, actArgs)
-                }
-            }.onFailure { e ->
-                _state.value = _state.value.copy(
-                    currentAction = "Error: $name",
-                    activity = appendLog("Tool error ($name): ${e.message ?: "unknown"}")
-                )
-            }
-        }
-    }
-
-    private fun executeBuiltInBrowserTool(name: String, args: JSONObject) {
-        val ctrl = controllerRef
-        _state.value = _state.value.copy(
-            currentAction = "$name(${args.toString().take(60)})",
-            activity = appendLog("AI Action -> $name ${args.toString().take(140)}")
-        )
-        if (ctrl == null) {
-            _state.value = _state.value.copy(activity = appendLog("Browser tab controller not attached yet; open the Browser screen"))
-            return
-        }
-        mainHandler.post {
-            try {
-                when (name) {
-                    "browser_navigate" -> {
-                        val target = args.optString("url").ifBlank { "https://bloxd.io" }
-                        ctrl.navigate(target)
-                        logActionResult(name, "Navigated active tab to $target")
-                    }
-                    "browser_read_page" -> {
-                        val wv = ctrl.activeBlinkWebView()
-                        if (wv != null) {
-                            wv.evaluateJavascript(
-                                "(function(){try{const btns=Array.from(document.querySelectorAll('button,a,input,[role=button]')).slice(0,12).map(e=>(e.innerText||e.value||e.placeholder||e.tagName||'').trim()).filter(Boolean);return JSON.stringify({title:document.title,url:location.href,text:(document.body&&document.body.innerText||'').slice(0,260),interactive:btns});}catch(e){return String(e);}})()"
-                            ) { res -> logActionResult(name, "Page state: ${res?.take(340) ?: ctrl.currentUrl()}") }
-                        } else {
-                            logActionResult(name, "Tab title='${ctrl.currentTitle()}' url='${ctrl.currentUrl()}'")
-                        }
-                    }
-                    "browser_click" -> {
-                        val selector = args.optString("selector")
-                        val wv = ctrl.activeBlinkWebView()
-                        val root = wv ?: ctrl.activeRootView()
-                        if (selector.isNotBlank() && wv != null) {
-                            val escaped = JSONObject.quote(selector)
-                            wv.evaluateJavascript(
-                                "(function(){try{const el=document.querySelector($escaped);if(!el)return 'not_found';const r=el.getBoundingClientRect();el.click();return JSON.stringify({clicked:true,x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),text:(el.innerText||el.tagName||'').slice(0,40)});}catch(e){return String(e);}})()"
-                            ) { res -> logActionResult(name, "Clicked selector $selector -> $res") }
-                        } else if (root != null) {
-                            val x = args.optDouble("x", (root.width / 2.0).coerceAtLeast(100.0)).toFloat()
-                            val y = args.optDouble("y", (root.height / 2.0).coerceAtLeast(100.0)).toFloat()
-                            dispatchSyntheticTap(root, x, y)
-                            _state.value = _state.value.copy(lastClick = ClickMarker(x, y, "Click (${x.toInt()}, ${y.toInt()})"))
-                            logActionResult(name, "Tapped screen coordinates (${x.toInt()}, ${y.toInt()})")
-                        } else logActionResult(name, "No active browser view available to click")
-                    }
-                    "browser_type" -> {
-                        val text = args.optString("text", "Hello from Fable MCP")
-                        val selector = args.optString("selector", "input,textarea,[contenteditable=true]")
-                        val submit = args.optBoolean("submit", false)
-                        val wv = ctrl.activeBlinkWebView()
-                        if (wv != null) {
-                            val qSel = JSONObject.quote(selector)
-                            val qTxt = JSONObject.quote(text)
-                            wv.evaluateJavascript(
-                                "(function(){try{const el=document.querySelector($qSel)||document.activeElement;if(!el)return 'no_input';el.focus();if('value' in el){el.value=$qTxt;el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));}else{el.innerText=$qTxt;}if($submit && el.form){el.form.requestSubmit?el.form.requestSubmit():el.form.submit();}return 'typed:'+($qTxt).slice(0,40);}catch(e){return String(e);}})()"
-                            ) { res -> logActionResult(name, "Typed into page -> $res") }
-                        } else logActionResult(name, "Switch tab to Blink × Gecko for DOM typing or use URL navigation")
-                    }
-                    "browser_scroll" -> {
-                        val dx = args.optInt("dx", 0)
-                        val dy = args.optInt("dy", 360)
-                        val wv = ctrl.activeBlinkWebView()
-                        if (wv != null) {
-                            wv.scrollBy(dx, dy)
-                            wv.evaluateJavascript("window.scrollBy($dx,$dy);", null)
-                            logActionResult(name, "Scrolled page by dx=$dx, dy=$dy")
-                        } else logActionResult(name, "Scroll requested (dx=$dx, dy=$dy)")
-                    }
-                    "browser_tabs" -> {
-                        when (args.optString("action", "list").lowercase(Locale.US)) {
-                            "new" -> { val u = args.optString("url").ifBlank { "https://www.google.com" }; ctrl.openNewTab(u, false); logActionResult(name, "Opened new tab: $u") }
-                            "close" -> { ctrl.closeActiveTab(); logActionResult(name, "Closed active tab") }
-                            "back" -> { ctrl.goBack(); logActionResult(name, "Navigated back") }
-                            "forward" -> { ctrl.goForward(); logActionResult(name, "Navigated forward") }
-                            "reload" -> { ctrl.reload(); logActionResult(name, "Reloaded active tab") }
-                            else -> logActionResult(name, ctrl.listTabsSummary())
-                        }
-                    }
-                    "browser_eval_js" -> {
-                        val script = args.optString("script", "document.title + ' | ' + location.href")
-                        val wv = ctrl.activeBlinkWebView()
-                        if (wv != null) wv.evaluateJavascript(script) { res -> logActionResult(name, "JS result: ${res?.take(300)}") }
-                        else logActionResult(name, "Blink WebView not active on current tab")
-                    }
-                    "browser_game_input" -> {
-                        val key = args.optString("key", "KeyW")
-                        val dur = args.optLong("durationMs", 350L).coerceIn(50L, 5_000L)
-                        val wv = ctrl.activeBlinkWebView()
-                        if (wv != null) {
-                            val qKey = JSONObject.quote(key)
-                            wv.evaluateJavascript(
-                                "(function(){try{const k=$qKey;const down=new KeyboardEvent('keydown',{code:k,key:k,bubbles:true});window.dispatchEvent(down);document.dispatchEvent(down);setTimeout(()=>{const up=new KeyboardEvent('keyup',{code:k,key:k,bubbles:true});window.dispatchEvent(up);document.dispatchEvent(up);},$dur);return 'sent:'+k+' for '+$dur+'ms';}catch(e){return String(e);}})()"
-                            ) { res -> logActionResult(name, "Game input -> $res") }
-                        } else logActionResult(name, "Open a game in Blink × Gecko mode to dispatch game keys")
-                    }
-                }
-            } catch (t: Throwable) {
-                logActionResult(name, "Error: ${t.message ?: "failed"}")
-            }
-        }
-    }
-
-    private fun dispatchSyntheticTap(view: View, x: Float, y: Float) {
-        val downTime = SystemClock.uptimeMillis()
-        val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0)
-        val up = MotionEvent.obtain(downTime, downTime + 45L, MotionEvent.ACTION_UP, x, y, 0)
+    private class Http(val code: Int, val meta: String?, val reason: String): Exception()
+    private fun http(endpoint: String, data: String? = null, form: Boolean = false, rpc: Boolean = false,
+                     expectedId: Int? = null): JSONObject {
+        alive()
+        val conn = URI(trusted(endpoint)).toURL().openConnection() as HttpURLConnection
+        exchange = conn
         try {
-            view.dispatchTouchEvent(down)
-            view.dispatchTouchEvent(up)
-        } finally {
-            down.recycle()
-            up.recycle()
-        }
-    }
-
-    private fun logActionResult(toolName: String, message: String) {
-        _state.value = _state.value.copy(
-            currentAction = "$toolName: ${message.take(56)}",
-            activity = appendLog("$toolName -> $message")
-        )
-    }
-
-    fun disconnect(reason: String = "Disconnected by user") {
-        expiryJob?.cancel()
-        expiryJob = null
-        connectJob?.cancel()
-        connectJob = null
-        closeCallbackServer()
-        mcpSessionIdHeader = null
-        _state.value = _state.value.copy(
-            connected = false,
-            connecting = false,
-            awaitingOAuth = false,
-            paused = false,
-            expiresAtMs = null,
-            remainingMinutes = 0,
-            sessionId = "",
-            currentAction = "Idle",
-            lastClick = null,
-            status = reason,
-            activity = appendLog(reason)
-        )
-    }
-
-    private fun startExpiry(expires: Long) {
-        expiryJob?.cancel()
-        expiryJob = scope.launch {
-            while (System.currentTimeMillis() < expires && _state.value.connected) {
-                val remMin = ((expires - System.currentTimeMillis() + 59_999L) / 60_000L).toInt().coerceAtLeast(0)
-                if (_state.value.remainingMinutes != remMin) {
-                    _state.value = _state.value.copy(remainingMinutes = remMin)
-                }
-                delay(2_000L)
+            conn.instanceFollowRedirects = false; conn.useCaches = false
+            conn.connectTimeout = 10000; conn.readTimeout = if (rpc) 45000 else 15000
+            conn.setRequestProperty("Accept", if (rpc) "application/json, text/event-stream" else "application/json")
+            if (rpc) {
+                check(endpoint == url)
+                conn.setRequestProperty("MCP-Protocol-Version", protocol)
+                if (sessionId.isNotEmpty()) conn.setRequestProperty("Mcp-Session-Id", sessionId)
+                access?.let { conn.setRequestProperty("Authorization", "Bearer $it") }
             }
-            if (_state.value.connected) disconnect("Session expired")
-        }
-    }
-
-    private fun parseTools(arr: JSONArray?): List<Tool> {
-        if (arr == null) return emptyList()
-        return (0 until arr.length()).mapNotNull { i ->
-            arr.optJSONObject(i)?.let {
-                Tool(
-                    name = it.optString("name"),
-                    description = it.optString("description"),
-                    inputSchema = it.optJSONObject("inputSchema")?.toString().orEmpty(),
-                    builtIn = false
-                )
+            if (data != null) {
+                conn.requestMethod = "POST"; conn.doOutput = true
+                conn.setRequestProperty("Content-Type", if (form) "application/x-www-form-urlencoded" else "application/json")
+                val bytes = data.toByteArray(); require(bytes.size <= 1500000); conn.setFixedLengthStreamingMode(bytes.size)
+                alive(); conn.outputStream.use { it.write(bytes) }
             }
-        }
-    }
-
-    // =========================================================================
-    // STREAMABLE HTTP RPC (307/308 redirect safe + non-blocking line-by-line SSE!)
-    // =========================================================================
-    private fun rpc(url: String, method: String, params: JSONObject?, notification: Boolean = false): JSONObject {
-        val id = if (notification) null else ++requestId
-        val body = JSONObject().put("jsonrpc", "2.0").put("method", method)
-        if (id != null) body.put("id", id)
-        if (params != null) body.put("params", params)
-        val payloadBytes = body.toString().toByteArray(Charsets.UTF_8)
-
-        var currentUrl = url
-        var redirects = 0
-        while (redirects < 4) {
-            val conn = URI(currentUrl).toURL().openConnection() as HttpURLConnection
-            conn.instanceFollowRedirects = false
-            conn.requestMethod = "POST"
-            conn.doOutput = true
-            conn.connectTimeout = 12_000
-            conn.readTimeout = 25_000
-            conn.setRequestProperty("Content-Type", "application/json")
-            conn.setRequestProperty("Accept", "application/json, text/event-stream")
-            conn.setRequestProperty("MCP-Protocol-Version", protocolVersion)
-            mcpSessionIdHeader?.takeIf { it.isNotBlank() }?.let { sid ->
-                conn.setRequestProperty("Mcp-Session-Id", sid)
-            }
-            var hasExplicitAuth = false
-            val st = _state.value
-            if (st.customHeaders && st.customHeaderText.isNotBlank()) {
-                st.customHeaderText.lineSequence().forEach { line ->
-                    val trimmed = line.trim()
-                    if (trimmed.isNotEmpty()) {
-                        if (':' in trimmed) {
-                            val k = trimmed.substringBefore(':').trim()
-                            val v = trimmed.substringAfter(':').trim()
-                            if (k.isNotEmpty() && v.isNotEmpty()) {
-                                if (k.equals("Authorization", true)) hasExplicitAuth = true
-                                conn.setRequestProperty(k, v)
-                            }
-                        } else {
-                            hasExplicitAuth = true
-                            conn.setRequestProperty("Authorization", if (trimmed.startsWith("Bearer ", true)) trimmed else "Bearer $trimmed")
-                        }
-                    }
-                }
-            }
-            if (!hasExplicitAuth) {
-                oauthAccessToken?.takeIf { it.isNotBlank() }?.let { tok ->
-                    conn.setRequestProperty("Authorization", "Bearer $tok")
-                }
-            }
-
-            conn.outputStream.use { it.write(payloadBytes) }
             val code = conn.responseCode
-            val respSessionId = conn.getHeaderField("Mcp-Session-Id") ?: conn.getHeaderField("mcp-session-id")
-            if (!respSessionId.isNullOrBlank()) mcpSessionIdHeader = respSessionId
-
-            if (code in setOf(301, 302, 307, 308)) {
-                val loc = conn.getHeaderField("Location").orEmpty()
-                conn.disconnect()
-                if (loc.isBlank()) throw IllegalStateException("HTTP $code redirect with no Location")
-                currentUrl = URI(currentUrl).resolve(loc).toString()
-                redirects++
-                continue
-            }
-            if (code == 401 || code == 403) {
-                val wwwAuth = conn.getHeaderField("WWW-Authenticate") ?: conn.getHeaderField("www-authenticate")
-                conn.disconnect()
-                throw AuthRequired(code, wwwAuth)
-            }
+            alive()
             if (code !in 200..299) {
-                val msg = runCatching { conn.errorStream?.bufferedReader()?.readText().orEmpty() }.getOrDefault("")
-                conn.disconnect()
-                throw IllegalStateException("HTTP $code ${msg.take(200)}")
+                val error = runCatching { conn.errorStream?.bufferedReader()?.use { JSONObject(readBounded(it, 16384)).optString("error") } }.getOrNull().orEmpty()
+                throw Http(code, conn.getHeaderField("WWW-Authenticate"), error)
             }
-            if (notification || code == 202 || code == 204) {
-                conn.disconnect()
-                return JSONObject()
+            if (rpc) conn.getHeaderField("Mcp-Session-Id")?.let { sessionId = it }
+            if (rpc && expectedId == null) return JSONObject()
+            val limit = if (rpc) 2097152 else 131072
+            val result = conn.inputStream.bufferedReader().use { r ->
+                if (rpc && conn.contentType.orEmpty().contains("text/event-stream", true)) sse(r, expectedId!!)
+                else JSONObject(readBounded(r, limit))
             }
-
-            val contentType = conn.contentType.orEmpty().lowercase(Locale.US)
-            val jsonText = if (contentType.contains("text/event-stream")) {
-                readFirstJsonRpcFromSse(conn, id)
-            } else {
-                conn.inputStream.bufferedReader().use { it.readText() }.trim()
-            }
-            conn.disconnect()
-
-            if (jsonText.isBlank()) return JSONObject()
-            val response = JSONObject(jsonText)
-            if (response.has("error") && !response.isNull("error")) {
-                throw IllegalStateException(response.optJSONObject("error")?.toString() ?: "MCP error")
-            }
-            return response.optJSONObject("result") ?: response
-        }
-        throw IllegalStateException("Too many MCP redirects")
+            alive()
+            if (!rpc) return result
+            if (result.optInt("id", -1) != expectedId) throw DustProblem("Mismatched MCP response.")
+            if (!result.isNull("error")) throw DustProblem("Dust rejected the request. Check tool and model access in Dust.")
+            return result.getJSONObject("result")
+        } finally { exchange = null; conn.disconnect() }
     }
-
-    /**
-     * Reads SSE `text/event-stream` line-by-line and returns IMMEDIATELY as soon as the JSON-RPC response
-     * matching `expectedId` arrives, instead of hanging until EOF / socket timeout!
-     */
-    private fun readFirstJsonRpcFromSse(conn: HttpURLConnection, expectedId: Int?): String {
-        val reader = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8))
-        val dataBuf = StringBuilder()
-        var fallbackJson = ""
-        while (true) {
-            val line = reader.readLine() ?: break
-            val trimmed = line.trim()
-            if (trimmed.isEmpty()) {
-                if (dataBuf.isNotEmpty()) {
-                    val candidate = dataBuf.toString().trim()
-                    dataBuf.setLength(0)
-                    if (candidate.startsWith("{")) {
-                        fallbackJson = candidate
-                        val obj = runCatching { JSONObject(candidate) }.getOrNull()
-                        if (obj != null && (expectedId == null || obj.optInt("id", -999) == expectedId || obj.has("result") || obj.has("error"))) {
-                            return candidate
-                        }
-                    }
+    private fun readBounded(r: Reader, limit: Int): String {
+        val out = StringBuilder(); val buf = CharArray(4096)
+        while (true) { alive(); val n = r.read(buf); if (n < 0) return out.toString(); require(out.length + n <= limit); out.append(buf, 0, n) }
+    }
+    private fun sse(r: BufferedReader, wanted: Int): JSONObject {
+        val buf = StringBuilder(); val line = StringBuilder()
+        repeat(2097152) {
+            val n = r.read()
+            if (n < 0 || n == 10) {
+                alive(); val part = line.toString().trimEnd('\r'); line.clear()
+                if (part.startsWith("data:")) buf.append(part.drop(5).trimStart()).append('\n')
+                if ((part.isEmpty() || n < 0) && buf.isNotEmpty()) {
+                    val obj = JSONObject(buf.toString()); buf.clear()
+                    if (obj.optInt("id", -1) == wanted) return obj
                 }
-            } else if (trimmed.startsWith("data:")) {
-                val piece = trimmed.substringAfter("data:").trim()
-                if (dataBuf.isNotEmpty()) dataBuf.append('\n')
-                dataBuf.append(piece)
+                if (n < 0) throw DustProblem("No matching response from Dust.")
+            } else line.append(n.toChar())
+        }
+        throw DustProblem("Response too large.")
+    }
+    private fun rpc(method: String, params: JSONObject = JSONObject(), notify: Boolean = false): JSONObject {
+        val request = JSONObject().put("jsonrpc", "2.0").put("method", method).put("params", params)
+        val target = if (notify) null else ++id
+        if (target != null) request.put("id", target)
+        return http(url, request.toString(), rpc = true, expectedId = target)
+    }
+    private fun enc(value: String) = URLEncoder.encode(value, "UTF-8")
+    private fun query(vararg fields: Pair<String,String>) = fields.joinToString("&") { enc(it.first) + "=" + enc(it.second) }
+    private fun form(ep: String, vararg fields: Pair<String,String>) = http(ep, query(*fields, "client_id" to clientId, "resource" to resource), form = true)
+    private fun accept(token: JSONObject) {
+        alive(); val a = token.getString("access_token"); require(a.isNotBlank() && a != "null")
+        access = a
+        if (!token.isNull("refresh_token")) refresh = token.getString("refresh_token")
+    }
+    private fun auth(header: String?, device: Boolean) {
+        val meta = listOfNotNull(McpSessionManager.parseResourceMetadataUrl(header), "$origin/.well-known/oauth-protected-resource/mcp", "$origin/.well-known/oauth-protected-resource").distinct().firstNotNullOfOrNull { runCatching { http(it) }.getOrNull() }
+        val advertised = meta?.optString("resource").orEmpty()
+        if (advertised.isNotEmpty()) { require(advertised.trimEnd('/') == url); resource = advertised }
+        val issuer = trusted(meta?.optJSONArray("authorization_servers")?.optString(0)?.trimEnd('/')?.ifBlank { origin } ?: origin)
+        val config = listOf("$issuer/.well-known/oauth-authorization-server", "$issuer/.well-known/openid-configuration", "$origin/.well-known/oauth-authorization-server").distinct().firstNotNullOfOrNull { runCatching { http(it) }.getOrNull() } ?: throw DustProblem("Dust sign-in metadata unavailable.")
+        tokenUrl = trusted(config.getString("token_endpoint"))
+        val registration = trusted(config.getString("registration_endpoint"))
+        val deviceUrl = config.optString("device_authorization_endpoint")
+        val grants = config.optJSONArray("grant_types_supported") ?: JSONArray()
+        if (device && !config.isNull("device_authorization_endpoint") && deviceUrl.isNotBlank() && (0 until grants.length()).any { grants.optString(it) == deviceGrant }) {
+            try {
+                val body = JSONObject().put("client_name", "Fable Browser").put("token_endpoint_auth_method", "none")
+                    .put("grant_types", JSONArray().put(deviceGrant).put("refresh_token")).put("redirect_uris", JSONArray())
+                clientId = http(registration, body.toString()).getString("client_id")
+                val result = form(trusted(deviceUrl), "scope" to "openid profile offline_access")
+                val location = trusted(result.getString("verification_uri"))
+                val code = result.getString("user_code"); require(code.matches(Regex("[A-Za-z0-9 -]{3,32}")))
+                status("Enter this code on Dust and approve Fable.", code, location)
+                val until = System.nanoTime() + result.getLong("expires_in").coerceIn(1L, 900L) * 1000000000L
+                var seconds = result.optLong("interval", 5L).coerceIn(1L, 900L)
+                while (System.nanoTime() < until) {
+                    Thread.sleep(seconds * 1000L); alive(); if (System.nanoTime() >= until) break
+                    try { accept(form(tokenUrl, "grant_type" to deviceGrant, "device_code" to result.getString("device_code"))); return }
+                    catch (e: Http) { when (e.reason) {
+                        "authorization_pending" -> Unit
+                        "slow_down" -> seconds += 5
+                        "expired_token", "access_denied" -> throw DustProblem("Approval denied or expired. Sign in again.")
+                        else -> throw e
+                    } }
+                }
+                throw DustProblem("Device code expired. Sign in again.")
+            } catch (e: Http) {
+                if (e.code !in listOf(400,401,403,404,405) || e.reason == "access_denied") throw e
             }
         }
-        if (dataBuf.isNotEmpty()) {
-            val tail = dataBuf.toString().trim()
-            if (tail.startsWith("{")) return tail
+        status(if (device) "Device grant unavailable. Opening Dust in your browser…" else "Opening Dust in your browser…")
+        ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { socket ->
+            server = socket; alive()
+            val redirect = "http://127.0.0.1:${socket.localPort}/callback"
+            val reg = JSONObject().put("client_name", "Fable Browser").put("redirect_uris", JSONArray().put(redirect))
+                .put("grant_types", JSONArray().put("authorization_code").put("refresh_token"))
+                .put("response_types", JSONArray().put("code")).put("token_endpoint_auth_method", "none")
+            clientId = http(registration, reg.toString()).getString("client_id")
+            val (verifier, challenge) = McpSessionManager.generatePkcePair()
+            val nonce = UUID.randomUUID().toString()
+            val authUrl = trusted(config.getString("authorization_endpoint"))
+            val args = query("response_type" to "code", "client_id" to clientId, "redirect_uri" to redirect,
+                "state" to nonce, "code_challenge" to challenge, "code_challenge_method" to "S256", "resource" to resource,
+                "scope" to "openid profile offline_access")
+            alive(); McpSessionManager.launch(authUrl + (if ('?' in authUrl) "&" else "?") + args)
+            val code = callback(socket, nonce)
+            status("Checking approval…")
+            accept(form(tokenUrl, "grant_type" to "authorization_code", "code" to code, "code_verifier" to verifier, "redirect_uri" to redirect))
         }
-        return fallbackJson
+        server = null
     }
-
-    private fun httpGetJson(url: String): JSONObject {
-        val conn = URI(url).toURL().openConnection() as HttpURLConnection
-        conn.requestMethod = "GET"
-        conn.connectTimeout = 10_000
-        conn.readTimeout = 12_000
-        conn.setRequestProperty("Accept", "application/json")
-        val code = conn.responseCode
-        if (code !in 200..299) {
-            conn.disconnect()
-            throw IllegalStateException("GET $url -> HTTP $code")
+    private fun callback(socket: ServerSocket, state: String): String {
+        val limit = System.nanoTime() + 180000000000L
+        while (System.nanoTime() < limit) {
+            alive(); socket.soTimeout = ((limit - System.nanoTime()) / 1000000L).toInt().coerceAtLeast(1)
+            socket.accept().use { client ->
+                client.soTimeout = 3000
+                val reader = client.getInputStream().bufferedReader()
+                val line = StringBuilder()
+                while (line.length < 8192) { val n = reader.read(); if (n < 0 || n == 10) break; line.append(n.toChar()) }
+                if (!line.startsWith("GET /callback?")) return@use
+                val params = line.toString().substringAfter('?').substringBefore(' ').split('&').associate {
+                    URLDecoder.decode(it.substringBefore('='), "UTF-8") to URLDecoder.decode(it.substringAfter('=', ""), "UTF-8") }
+                val valid = params["state"] == state
+                val msg = "Return to Fable to check sign-in."
+                client.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: ${msg.length}\r\nConnection: close\r\n\r\n$msg".toByteArray())
+                if (!valid) return@use
+                if (params.containsKey("error")) throw DustProblem("Browser approval declined.")
+                return params["code"]?.takeIf { it.isNotBlank() } ?: throw DustProblem("Approval code missing.")
+            }
         }
-        val text = conn.inputStream.bufferedReader().use { it.readText() }
-        conn.disconnect()
-        return JSONObject(text)
+        throw SocketTimeoutException()
     }
-
-    private fun httpPostJson(url: String, body: JSONObject): JSONObject {
-        val conn = URI(url).toURL().openConnection() as HttpURLConnection
-        conn.requestMethod = "POST"
-        conn.doOutput = true
-        conn.connectTimeout = 10_000
-        conn.readTimeout = 15_000
-        conn.setRequestProperty("Content-Type", "application/json")
-        conn.setRequestProperty("Accept", "application/json")
-        conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-        val code = conn.responseCode
-        val text = if (code in 200..299) conn.inputStream.bufferedReader().use { it.readText() }
-        else conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
-        conn.disconnect()
-        if (code !in 200..299) throw IllegalStateException("POST $url -> HTTP $code ${text.take(180)}")
-        return JSONObject(text)
+    private fun initialize() {
+        val hello = rpc("initialize", JSONObject().put("protocolVersion", protocol).put("capabilities", JSONObject())
+            .put("clientInfo", JSONObject().put("name", "Fable Browser").put("version", "1.85.0")))
+        protocol = hello.getString("protocolVersion")
+        require(protocol in listOf("2025-11-25", "2025-06-18", "2025-03-26"))
+        rpc("notifications/initialized", notify = true)
+        val found = mutableListOf<McpSessionManager.Tool>(); val seen = mutableSetOf<String>()
+        var cursor = ""
+        do {
+            require(seen.add(cursor) && seen.size <= 32)
+            val page = rpc("tools/list", if (cursor.isEmpty()) JSONObject() else JSONObject().put("cursor", cursor))
+            val rows = page.getJSONArray("tools")
+            for (i in 0 until rows.length()) {
+                val row = rows.getJSONObject(i)
+                found.add(McpSessionManager.Tool(row.getString("name"), row.optString("description").take(512), row.optJSONObject("inputSchema")?.toString() ?: "{}"))
+            }
+            cursor = if (page.isNull("nextCursor")) "" else page.optString("nextCursor")
+        } while (cursor.isNotEmpty())
+        tools = found.distinctBy { it.name }; alive()
+        McpSessionManager.publish(this, McpSessionManager.State(url, connected = true, status = "Connected · ${tools.size} Dust tools", tools = tools, sessionId = sessionId))
     }
-
-    private fun httpPostForm(url: String, fields: List<Pair<String, String>>): JSONObject {
-        val encoded = fields.joinToString("&") { (k, v) ->
-            "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
+    @Synchronized fun open(device: Boolean, allow: Boolean) {
+        try {
+            try { initialize() } catch (e: Http) {
+                if (e.code != 401 || !allow) throw e
+                sessionId = ""; id = 0; auth(e.meta, device); initialize()
+            }
+        } catch (e: Http) { throw DustProblem("Dust sign-in unavailable (HTTP ${e.code}). Check region and workspace permissions.") }
+    }
+    @Synchronized fun call(tool: McpSessionManager.Tool, args: JSONObject): JSONObject {
+        alive(); require(tool in tools)
+        val params = JSONObject().put("name", tool.name).put("arguments", args)
+        val result = try { rpc("tools/call", params) } catch (e: Http) {
+            if (e.code != 401 || refresh == null) throw DustProblem("Dust returned HTTP ${e.code}. Check the workspace or reconnect.")
+            accept(form(tokenUrl, "grant_type" to "refresh_token", "refresh_token" to refresh!!))
+            rpc("tools/call", params)
         }
-        val conn = URI(url).toURL().openConnection() as HttpURLConnection
-        conn.requestMethod = "POST"
-        conn.doOutput = true
-        conn.connectTimeout = 10_000
-        conn.readTimeout = 15_000
-        conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
-        conn.setRequestProperty("Accept", "application/json")
-        conn.outputStream.use { it.write(encoded.toByteArray(Charsets.UTF_8)) }
-        val code = conn.responseCode
-        val text = if (code in 200..299) conn.inputStream.bufferedReader().use { it.readText() }
-        else conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
-        conn.disconnect()
-        if (code !in 200..299) throw IllegalStateException("Token POST -> HTTP $code ${text.take(180)}")
-        return JSONObject(text)
+        if (result.optBoolean("isError")) throw DustProblem("Dust rejected ${tool.name}. Check access, input or model in Dust web.")
+        return result
     }
-
-    private fun update(status: String, connecting: Boolean) {
-        _state.value = _state.value.copy(
-            status = status,
-            connecting = connecting,
-            activity = appendLog(status)
-        )
-    }
-
-    internal class AuthRequired(val httpCode: Int = 401, val wwwAuthenticate: String? = null) : Exception("HTTP $httpCode")
 }

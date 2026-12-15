@@ -105,8 +105,8 @@ fun SettingsScreen(
 
     SettingsPage(title = "Settings", onBack = onBack, viewModel = viewModel) {
         SettingRow(
-            title = "MCP server & live control",
-            subtitle = "Connect an MCP endpoint, view live activity, and set a 1 minute to 24 hour session",
+            title = "Dust AI & Live Control",
+            subtitle = "Chat with Dust, use local tools and control a browser tab",
             icon = Icons.Outlined.Public,
             onClick = { onNavigate(Routes.SETTINGS_MCP) }
         )

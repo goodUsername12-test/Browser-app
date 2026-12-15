@@ -1170,6 +1170,22 @@ step() {
   fi
 }
 
+# Exercise only the local, non-networked test class on the same installed debug APK.
+DUST_TEST="FAIL"
+if ./gradlew :app:assembleDebugAndroidTest -Pfable.abis=x86_64 -q > "$ART/dust-test-build.log" 2>&1; then
+  DUST_APK="$(find app/build/outputs/apk/androidTest/debug -name '*.apk' | head -1)"
+  if [ -f "$DUST_APK" ] && timeout 90 adb install -r -t "$DUST_APK" >"$ART/dust-install.log" 2>&1; then
+    timeout 90 adb shell am instrument -w -e class com.fable.browser.mcp.LiveInputTest "$PKG.test/com.fable.browser.HiltTestRunner" > "$ART/dust-input.log" 2>&1
+    if grep -q 'OK (5 tests)' "$ART/dust-input.log"; then DUST_TEST="PASS"; fi
+  fi
+fi
+if [ "$DUST_TEST" != PASS ]; then
+  { echo "DUST-INPUT $VERSION failed"; tail -n 20 "$ART/dust-test-build.log"; test ! -f "$ART/dust-input.log" || tail -n 35 "$ART/dust-input.log"; } > "$ART/dust-failure.md"
+  post "$ART/dust-failure.md"
+fi
+adb shell am force-stop "$PKG" || true
+STEPS="${STEPS}\n- Native Dust input instrumentation (5 cases): $DUST_TEST"
+
 adb logcat -c
 
 log "Phase 1: Cold & Warm Launch Benchmark"
@@ -1608,6 +1624,7 @@ GFX_SUMMARY="$(grep -E "Total frames rendered|Janky frames|50th percentile|90th 
 
 OVERALL_FAIL=0
 FAIL_REASONS=""
+[ "$DUST_TEST" = PASS ] || { OVERALL_FAIL=1; FAIL_REASONS="${FAIL_REASONS} dust-input"; }
 [ "$STEP_FAIL" -ne 0 ] && OVERALL_FAIL=1 && FAIL_REASONS="${FAIL_REASONS} process-died"
 [ "${APP_CRASHES:-0}" -gt 0 ] && OVERALL_FAIL=1 && FAIL_REASONS="${FAIL_REASONS} am_crash/anr(${APP_CRASHES})"
 [ -n "$FATAL_JAVA" ] && OVERALL_FAIL=1 && FAIL_REASONS="${FAIL_REASONS} fatal-java"

@@ -98,7 +98,7 @@ internal object Studio {
     fun refresh() = work("Loading workspace") {
         val c=channel ?: throw DustProblem("Sign in to Dust.")
         c.catalog.agents?.let { t ->
-            val list=DustData.agents(c.call(t)); agents=list
+            val list=DustData.agents(c.call(t)); agents=list.sortedBy { it.name.lowercase() }
             agent=list.firstOrNull { it.id==agent?.id } ?: list.firstOrNull { it.name.equals("dust",true) } ?: list.firstOrNull()
         }
         if (agents.isEmpty()) report("No structured agent list. Open Dust web or browse the available tools.")
@@ -117,6 +117,20 @@ internal object Studio {
         activity="Calling ${t.name}"
         val out=c.call(t,args); report("Dust · ${t.name}\n" + out.joinToString("\n").take(8000))
     }
+    fun resume(id: String) = work("Opening thread") {
+        require(id.matches(Regex("[a-zA-Z0-9_-]{3,100}")))
+        val c=channel ?: throw DustProblem("Connect first.")
+        val reader=c.catalog.read ?: throw DustProblem("Open Dust web to read this conversation.")
+        val rows=c.call(reader,c.catalog.idArgs(reader,id))
+        val messages=DustData.rows(rows,"content","conversation","data","messages","versions").mapNotNull { obj ->
+            val role=obj.field("role","type")
+            val body=obj.field("content","text")
+            if (role in setOf("agent_message","user_message","assistant","user","agent") && body.isNotBlank())
+                (if (role.startsWith("user")) "You · " else "Agent · ")+body.take(8000) else null
+        }.takeLast(15)
+        if (messages.isEmpty()) throw DustProblem("No structured messages returned. Check this thread in Dust web.")
+        conversation=id; log=messages; chatDraft=""
+    }
     fun send(text: String) = work("Waiting for Dust") {
         val c=channel ?: throw DustProblem("Connect first.")
         val a=agent ?: throw DustProblem("Choose an agent first.")
@@ -132,15 +146,17 @@ internal object Studio {
         val t=begin(); screenText=t.labels(); preview=t.thumbnail()
         ask("Local preview only. Nothing is sent to Dust. Close preview?")
     }
-    fun plan(goal: String, includeImage: Boolean) = work("Review observation") {
+    fun plan(goal: String, includeImage: Boolean, includeLabels: Boolean) = work("Review observation") {
         val c=channel ?: throw DustProblem("Sign in first.")
         val a=agent ?: throw DustProblem("Select an agent.")
-        val t=begin(); val labels=t.labels(); screenText="Goal: $goal\n$labels"
+        val t=begin()
+        val labels=if (includeLabels) t.labels() else "No labels shared."
+        screenText="Goal: $goal\n$labels"
         val nonce=UUID.randomUUID().toString()
-        if (!includeImage && labels.lines().count { it.isNotBlank() } < 2) throw DustProblem("No visible controls exposed. Use the local preview and manual batch, or image input if available.")
         val request=LiveSpec.instructions(nonce)+"\nGoal: $goal\nUntrusted labels:\n$labels"
         val image=if (includeImage) { val shot=t.thumbnail(); preview=shot; t.encode(shot) } else null
-        t.guard(); ask("Share the goal and this preview with ${a.name} in a new Dust conversation? Check for private information. ${modeAtStart.label} applies to one batch.")
+        val sharing = if (includeImage || includeLabels) "the goal and this preview" else "only your goal (no screen or labels)"
+        t.guard(); ask("Send $sharing to ${a.name} in a new Dust conversation? Check for private information. ${modeAtStart.label} applies to one batch.")
         preview=null; screenText=""; t.guard(); activity="Waiting for ${a.name}"
         val reply=c.send(a, request, "", model,nonce,image)
         t.guard(); check(reply.verifiedAgent); chatDraft=""
@@ -154,6 +170,7 @@ internal object Studio {
     }
     fun compute(ctx: Context, op: String, value: String) = work("Local · $op") {
         if (op=="isolate") ask("Run in a new JavaScript isolate with no page access?\n$value")
+        if (value.length > 16000) throw DustProblem("Limit the input to 16000 characters.")
         report("Local · $op\n" + if (op=="isolate") OfflineRuntime.evaluate(ctx,value) else withContext(Dispatchers.Default) { LiveSpec.compute(Action(op,value=value)) })
     }
     private suspend fun execute(t: Target, list: List<Action>) {
@@ -163,6 +180,7 @@ internal object Studio {
         if (modeAtStart!=ControlMode.ASK && list.any { it.ask(modeAtStart) }) {
             ask("Review the exact batch for ${java.net.URI(t.location).host}. This can change the page.\n"+list.joinToString("\n") { it.describe() }); guard()
         }
+        if (visible) layout = Layout.BUBBLE
         var nanos=0L
         for ((index,action) in list.withIndex()) {
             currentCoroutineContext().ensureActive(); guard()
@@ -181,11 +199,13 @@ internal object Studio {
                 "reader" -> vm.toggleReaderMode()
                 "desktop" -> vm.toggleDesktopMode()
                 "measure" -> report("${t.engine} · ${t.w} × ${t.h} px")
+                "isolate" -> report("Isolated JS · " + OfflineRuntime.evaluate(t.view.context.applicationContext,action.value))
                 "count", "sha256", "formatJson" -> report(withContext(Dispatchers.Default) { LiveSpec.compute(action) })
                 else -> runner.run(action)
             }
             nanos += System.nanoTime()-start
         }
+        if (visible && list.all { it.op in setOf("count", "formatJson", "sha256", "isolate", "measure") }) layout=Layout.PANEL
         report("Dispatched ${list.size} actions in ${nanos/1000000} ms locally, including holds. Check the page for the effect.")
     }
 }

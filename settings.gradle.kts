@@ -16,8 +16,8 @@ dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
         google()
-        // AndroidX JavaScriptEngine needs the Android Guava variant. Keep unrelated
-        // project and plugin resolution on the original repositories.
+        // Restrict Google's mirror of Central to the runtime and test families which
+        // reached the Central rate limit. Keep plugin resolution unchanged.
         maven("https://maven-central.storage-download.googleapis.com/maven2/") {
             content {
                 includeGroup("com.google.guava")
@@ -26,6 +26,14 @@ dependencyResolutionManagement {
                 includeGroup("com.google.j2objc")
                 includeGroup("org.checkerframework")
                 includeGroup("org.sonatype.oss")
+                includeGroup("com.google.dagger")
+                includeGroup("org.hamcrest")
+                includeGroup("org.hamcrest.external")
+                includeGroup("javax.inject")
+                includeGroup("junit")
+                includeGroup("com.google.code.gson")
+                includeGroup("com.squareup")
+                includeGroup("net.bytebuddy")
             }
         }
         mavenCentral()

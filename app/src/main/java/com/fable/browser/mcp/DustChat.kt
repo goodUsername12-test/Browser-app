@@ -34,9 +34,28 @@ internal class DustCatalog(val tools: List<Tool>) {
         return top.optJSONObject("message")?.optJSONObject("properties") ?: top
     }
     fun selection(t: Tool) = (body(t).optJSONObject("modelSelection") ?: t.properties().optJSONObject("modelSelection"))
-    fun efforts(t: Tool): List<String> {
-        val prop = selection(t)?.optJSONObject("properties")?.optJSONObject("reasoningEffort") ?: return emptyList()
-        return prop.optJSONArray("enum").items().filterIsInstance<String>()
+    private fun shapes(schema: JSONObject?, depth: Int=0): List<JSONObject> {
+        if (schema==null || depth>3) return emptyList()
+        return listOf(schema) + listOf("anyOf","oneOf","allOf").flatMap { k ->
+            schema.optJSONArray(k).items().filterIsInstance<JSONObject>().flatMap { shapes(it,depth+1) }
+        }
+    }
+    fun offers(t: Tool): List<ModelChoice> = shapes(selection(t)).mapNotNull { shape ->
+        val p=shape.optJSONObject("properties") ?: return@mapNotNull null
+        fun value(key: String): String? {
+            val field = p.optJSONObject(key) ?: return null
+            return (field.opt("const") as? String) ?: field.optJSONArray("enum").items().filterIsInstance<String>().singleOrNull()
+        }
+        ModelChoice(value("providerId") ?: return@mapNotNull null,value("modelId") ?: return@mapNotNull null)
+    }.distinct()
+    fun efforts(t: Tool, choice: ModelChoice?=null): List<String> {
+        return shapes(selection(t)).flatMap { shape ->
+            val p=shape.optJSONObject("properties") ?: return@flatMap emptyList<String>()
+            val id=p.optJSONObject("modelId")?.field("const").orEmpty()
+            val provider=p.optJSONObject("providerId")?.field("const").orEmpty()
+            if (choice!=null && ((id.isNotEmpty() && choice.model!=id) || (provider.isNotEmpty() && choice.provider!=provider))) return@flatMap emptyList<String>()
+            shapes(p.optJSONObject("reasoningEffort")).flatMap { prop -> prop.optJSONArray("enum").items().filterIsInstance<String>() + listOfNotNull(prop.opt("const") as? String) }
+        }.distinct()
     }
     fun imageField(t: Tool) = listOf("imageDataUrl", "imageDataUri").firstOrNull { body(t).optJSONObject(it)?.optString("type") == "string" }
     fun idArgs(t: Tool, conversation: String): JSONObject {
@@ -58,6 +77,8 @@ internal class DustCatalog(val tools: List<Tool>) {
         val id = agent.id; val name = agent.name.removePrefix("@")
         when {
             "agentConfigurationId" in ids -> put("agentConfigurationId", id)
+            "agentSId" in ids -> put("agentSId", id)
+            "agentConfigurationSId" in ids -> put("agentConfigurationSId", id)
             "agentId" in ids -> put("agentId", id)
             "agentName" in ids -> put("agentName", name)
             "agent" in ids -> put("agent", name)
@@ -78,7 +99,7 @@ internal class DustCatalog(val tools: List<Tool>) {
             require(choice.provider.isNotBlank() && choice.model.isNotBlank())
             val model = JSONObject().put("providerId", choice.provider).put("modelId", choice.model)
             if (choice.effort.isNotBlank()) {
-                require(choice.effort in efforts(t)); model.put("reasoningEffort",choice.effort)
+                require(choice.effort in efforts(t,choice)); model.put("reasoningEffort",choice.effort)
             }
             put("modelSelection", model)
         }
@@ -117,8 +138,8 @@ internal object DustData {
         }
         data.forEach { visit(it,0) }; return rows
     }
-    fun agents(data: List<Any>) = rows(data,"agents","agentConfigurations","results","data").mapNotNull {
-        val id = it.field("sId","agentId","id","configurationId"); val name = it.field("name","agentName")
+    fun agents(data: List<Any>) = rows(data,"agents","agentConfigurations","results","data","items","configurations").mapNotNull {
+        val id = it.field("sId","agentId","configurationId","agentConfigurationId","id"); val name = it.field("name","agentName")
         if (id.isNotBlank() && name.isNotBlank()) Agent(id,name) else null
     }.distinctBy { it.id }
     fun models(data: List<Any>) = rows(data,"models","results","data").mapNotNull {
@@ -127,7 +148,7 @@ internal object DustData {
     }.distinct()
     fun conversation(data: List<Any>): String {
         for (obj in rows(data,"data","result")) {
-            val id = obj.field("conversationId", "conversationSId").ifEmpty { obj.optJSONObject("conversation")?.field("sId","id").orEmpty() }
+            val id = obj.field("conversationId", "conversationSId", "conversation_id").ifEmpty { obj.optJSONObject("conversation")?.field("sId","id").orEmpty() }
                 .ifEmpty { if (obj.has("messages") || obj.has("title") || obj.has("visibility")) obj.field("sId","id") else "" }
             if (id.matches(Regex("[a-zA-Z0-9_-]{3,100}"))) return id
         }
@@ -143,7 +164,7 @@ internal object DustData {
             val id = from?.field("sId","id")?.takeIf { it.isNotEmpty() } ?: obj.field("agentId","agentConfigurationId","configurationId")
             if (id.isNotEmpty() && id != agent.id) continue
             val text = obj.field("content","text","answer")
-            if (text.isBlank() || (nonce != null && (id != agent.id || !text.contains(nonce)))) continue
+            if (text.isBlank() || (nonce != null && (status.isEmpty() || id != agent.id || !text.contains(nonce)))) continue
             return text to (id == agent.id)
         }
         return null

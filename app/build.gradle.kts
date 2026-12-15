@@ -28,8 +28,8 @@ android {
         applicationId = "com.fable.browser"
         minSdk = 26
         targetSdk = 35
-        versionCode = 78
-        versionName = "1.85.0"
+        versionCode = 79
+        versionName = "1.85.1"
 
         externalNativeBuild {
             cmake {
@@ -93,7 +93,11 @@ android {
         abi {
             isEnable = true
             reset()
-            val abis = (project.findProperty("fable.abis") as String?)
+            // The Revyl emulator is x86_64. Do not run ARM Gecko under NDK translation.
+            // CI and release builds keep their original platform unless an explicit ABI wins.
+            val preview = providers.environmentVariable("FABLE_PREVIEW_X86").orNull == "1" &&
+                gradle.startParameter.taskNames.all { it.endsWith("Debug",ignoreCase=true) }
+            val abis = (if (preview) "x86_64" else project.findProperty("fable.abis") as String?)
                 ?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }
                 ?: listOf("arm64-v8a")
             include(*abis.toTypedArray())

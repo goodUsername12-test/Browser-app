@@ -59,6 +59,12 @@ class DustStudioTest {
         message.put("role","user_message"); assertNull(DustData.answer(rows,a,"nonce-2"))
         message.put("role","agent_message").put("status","created"); assertNull(DustData.answer(rows,a,"nonce-2"))
     }
+    @Test fun modelSpecificEffortAndIsolateConsent() {
+        val t=McpSessionManager.Tool("create_conversation","","""{"properties":{"modelSelection":{"oneOf":[{"properties":{"providerId":{"const":"p"},"modelId":{"const":"alpha"},"reasoningEffort":{"enum":["low","medium"]}}},{"properties":{"providerId":{"const":"p"},"modelId":{"const":"beta"},"reasoningEffort":{"enum":["max"]}}}]}}}""")
+        val cat=DustCatalog(listOf(t)); assertEquals(2,cat.offers(t).size)
+        assertEquals(listOf("max"),cat.efforts(t,ModelChoice("p","beta")))
+        assertTrue(parse("""{"op":"isolate","value":"String(6*7)"}""").single().ask(ControlMode.FAST))
+    }
     @Test fun structuredContent() {
         val result=JSONObject("""{"structuredContent":{"agents":[{"sId":"agent123","name":"Custom"}],"conversation":{"sId":"conv123"}}}""")
         val parsed=DustData.unpack(result); assertEquals("conv123",DustData.conversation(parsed)); assertEquals("Custom",DustData.agents(parsed).single().name)

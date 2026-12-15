@@ -1173,15 +1173,20 @@ step() {
 # Exercise only the local, non-networked test class on the same installed debug APK.
 DUST_TEST="FAIL"
 if ./gradlew :app:assembleDebugAndroidTest -Pfable.abis=x86_64 -q > "$ART/dust-test-build.log" 2>&1; then
-  DUST_APK="$(find app/build/outputs/apk/androidTest/debug -name '*.apk' | head -1)"
+  DUST_APK="$(find app/build/outputs/apk/androidTest/debug -name '*.apk' ! -name '*arm64*' -print -quit)"
   if [ -f "$DUST_APK" ] && timeout 90 adb install -r -t "$DUST_APK" >"$ART/dust-install.log" 2>&1; then
     timeout 90 adb shell am instrument -w -e class com.fable.browser.mcp.LiveInputTest "$PKG.test/com.fable.browser.HiltTestRunner" > "$ART/dust-input.log" 2>&1
     if grep -q 'OK (5 tests)' "$ART/dust-input.log"; then DUST_TEST="PASS"; fi
   fi
 fi
 if [ "$DUST_TEST" != PASS ]; then
-  { echo "DUST-INPUT $VERSION failed"; tail -n 20 "$ART/dust-test-build.log"; test ! -f "$ART/dust-input.log" || tail -n 35 "$ART/dust-input.log"; } > "$ART/dust-failure.md"
+  { echo "DUST-INPUT $VERSION failed"; grep -E -m 15 '(^e:|Could not resolve |^FAILURE|^Execution failed)' "$ART/dust-test-build.log" || true
+    tail -n 24 "$ART/dust-test-build.log"; test ! -f "$ART/dust-install.log" || tail -n 5 "$ART/dust-install.log"
+    test ! -f "$ART/dust-input.log" || tail -n 40 "$ART/dust-input.log"; } > "$ART/dust-failure.md"
   post "$ART/dust-failure.md"
+else
+  { echo "DUST-INPUT $VERSION PASS"; tail -n 5 "$ART/dust-input.log"; } > "$ART/dust-success.md"
+  post "$ART/dust-success.md"
 fi
 adb shell am force-stop "$PKG" || true
 STEPS="${STEPS}\n- Native Dust input instrumentation (5 cases): $DUST_TEST"

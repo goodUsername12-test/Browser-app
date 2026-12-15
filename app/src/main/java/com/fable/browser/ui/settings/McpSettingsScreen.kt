@@ -69,7 +69,7 @@ internal fun externalDust(context: Context, url: String) {
     val cat=Studio.chat?.catalog
     val tool=if (Studio.conversation.isEmpty()) cat?.start else cat?.follow
     val selected=Studio.model
-    val effort=if (tool!=null && cat!=null) cat.efforts(tool) else emptyList()
+    val effort=if (tool!=null && cat!=null) cat.efforts(tool,selected) else emptyList()
     if (state.connected) {
         Strip {
             OutlinedButton(onClick={Studio.refresh()},enabled=!Studio.busy) { Text("Refresh") }
@@ -78,9 +78,9 @@ internal fun externalDust(context: Context, url: String) {
         if (cat!=null && tool!=null && cat.selection(tool)!=null) {
             Strip {
                 FilterChip(selected=selected==null,onClick={Studio.model=null},label={Text("Agent default")})
-                Studio.models.forEach { m -> FilterChip(selected=selected?.model==m.model && selected?.provider==m.provider,onClick={Studio.model=m},label={Text(m.model)}) }
+                (Studio.models+cat.offers(tool)).distinct().forEach { m -> FilterChip(selected=selected?.model==m.model && selected?.provider==m.provider,onClick={Studio.model=m},label={Text(m.model)}) }
             }
-            if (Studio.models.isEmpty()) {
+            if (Studio.models.isEmpty() && cat.offers(tool).isEmpty()) {
                 var provider by remember { mutableStateOf("") }; var model by remember { mutableStateOf("") }
                 OutlinedTextField(provider,{provider=it.take(75)},label={Text("Provider ID")},singleLine=true)
                 OutlinedTextField(model,{model=it.take(140)},label={Text("Model ID")},singleLine=true)
@@ -125,20 +125,30 @@ internal fun externalDust(context: Context, url: String) {
     val cat=Studio.chat?.catalog
     val current=Studio.agent
     var image by remember { mutableStateOf(false) }
+    var labels by remember { mutableStateOf(false) }
+    var resume by remember { mutableStateOf(false) }
+    var thread by remember { mutableStateOf("") }
     val canImage=cat!=null && cat.start?.let { cat.imageField(it) }!=null
     if (state.connected) {
         Strip {
             Text(current?.let { "@${it.name}" } ?: "Choose agent under Workspace")
             TextButton(onClick={Studio.clearChat()},enabled=!Studio.busy) { Text("New chat") }
+            if (cat?.read!=null) TextButton(onClick={resume=!resume},enabled=!Studio.busy) { Text("Resume") }
+        }
+        if (Studio.conversation.isNotBlank()) Hint("Thread · ${Studio.conversation}")
+        if (resume) {
+            OutlinedTextField(thread,{thread=it.trim().take(100)},label={Text("Dust conversation ID")},singleLine=true)
+            OutlinedButton(onClick={Studio.resume(thread);resume=false},enabled=!Studio.busy && thread.isNotBlank()) { Text("Load messages") }
         }
         OutlinedTextField(Studio.chatDraft,{Studio.chatDraft=it.take(12000)},modifier=Modifier.fillMaxWidth(),label={Text("Message or goal")},maxLines=5)
+        if (inTab) Row(verticalAlignment=Alignment.CenterVertically) { Checkbox(labels,{labels=it}); Text("Include reviewed control labels") }
         if (canImage && inTab) Row(verticalAlignment=Alignment.CenterVertically) { Checkbox(image,{image=it}); Text("Request image preview") }
         Strip {
             val ready=Studio.chatDraft.isNotBlank() && current!=null && !Studio.busy
             Button(onClick={Studio.send(Studio.chatDraft)},enabled=ready && cat?.canChat==true) { Text("Send") }
-            if (inTab) OutlinedButton(onClick={Studio.plan(Studio.chatDraft,image && canImage)},enabled=ready && cat?.canPlan==true) { Text("Plan on tab") }
+            if (inTab) OutlinedButton(onClick={Studio.plan(Studio.chatDraft,image && canImage,labels)},enabled=ready && cat?.canPlan==true) { Text("Plan on tab") }
         }
-        if (inTab) Hint("Plan on tab creates a new Dust conversation after preview. Only a verified agent reply can propose a batch. No continuous recording.")
+        if (inTab) Hint("Plan on tab starts a new Dust conversation. By default it sends your goal, not the page. Review any labels or image before sharing.")
     } else Hint("Offline mode. Sign in under Settings to chat with Dust.")
 }
 @Composable private fun Local(inTab: Boolean) {
@@ -234,7 +244,7 @@ internal fun externalDust(context: Context, url: String) {
             Surface(Modifier.fillMaxWidth().fillMaxHeight(if(expanded || approving) 1f else 0.55f),shape=RoundedCornerShape(20.dp),tonalElevation=8.dp,shadowElevation=8.dp) {
                 Column(Modifier.padding(6.dp)) {
                     Row(verticalAlignment=Alignment.CenterVertically) {
-                        Text(if(Studio.busy) Studio.activity else "Fable AI",Modifier.weight(1f),maxLines=1)
+                        Text(if(Studio.busy) Studio.activity else "Fable AI",Modifier.weight(1f),maxLines=1,style=MaterialTheme.typography.labelLarge)
                         if (Studio.busy) Stop()
                         if (!approving) {
                             TextButton(onClick={Studio.layout=if(expanded) Layout.PANEL else Layout.FULL}) { Text(if(expanded) "Half" else "Full") }

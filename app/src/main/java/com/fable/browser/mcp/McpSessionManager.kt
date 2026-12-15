@@ -316,7 +316,7 @@ internal class DustWire(val url: String) {
     }
     private fun initialize() {
         val hello = rpc("initialize", JSONObject().put("protocolVersion", protocol).put("capabilities", JSONObject())
-            .put("clientInfo", JSONObject().put("name", "Fable Browser").put("version", "1.85.0")))
+            .put("clientInfo", JSONObject().put("name", "Fable Browser").put("version", "1.85.1")))
         protocol = hello.getString("protocolVersion")
         require(protocol in listOf("2025-11-25", "2025-06-18", "2025-03-26"))
         rpc("notifications/initialized", notify = true)

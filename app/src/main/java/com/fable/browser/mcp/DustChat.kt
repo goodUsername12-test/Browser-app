@@ -19,20 +19,18 @@ internal fun Tool.checkRequired(args: JSONObject) {
 }
 internal class DustCatalog(val tools: List<Tool>) {
     private fun tool(vararg names: String) = names.firstNotNullOfOrNull { key -> tools.singleOrNull {
-        it.name == key || it.name == "dust_$key" || it.name.endsWith("__$key")
+        val canonical=it.name.replace(Regex("([a-z0-9])([A-Z])"),"$1_$2").lowercase().replace('-','_')
+        canonical == key || canonical=="dust_$key" || canonical.endsWith("__$key")
     } }
     val agents = tool("list_agents", "list_agent_configurations", "get_agents", "list_all_published_agents")
     val start = tool("create_conversation", "create_new_conversation")
-    val follow = tool("create_message", "post_message", "add_message_to_conversation", "send_message", "create_conversation_message")
+    val follow = tool("create_message", "post_message", "add_message_to_conversation", "send_message", "create_conversation_message", "post_conversation_message", "add_message", "post_user_message")
     val read = tool("get_conversation_messages", "list_conversation_messages", "get_conversation", "list_messages", "get_messages")
     val models = tool("list_models", "list_available_models")
     val history = tool("list_conversations")
     val canChat get() = start != null
-    val canPlan get() = canChat && read != null
-    fun body(t: Tool): JSONObject {
-        val top = t.properties()
-        return top.optJSONObject("message")?.optJSONObject("properties") ?: top
-    }
+    val canPlan get() = start?.let { ChatBinding.addressed(it) } == true && read != null
+    fun body(t: Tool) = ChatBinding.body(t)
     fun selection(t: Tool) = (body(t).optJSONObject("modelSelection") ?: t.properties().optJSONObject("modelSelection"))
     private fun shapes(schema: JSONObject?, depth: Int=0): List<JSONObject> {
         if (schema==null || depth>3) return emptyList()
@@ -63,50 +61,9 @@ internal class DustCatalog(val tools: List<Tool>) {
             ?: throw DustProblem("No supported conversation ID field. Open Dust web.")
         return JSONObject().put(key, conversation)
     }
-    fun message(t: Tool, agent: Agent, content: String, conversation: String = "", choice: ModelChoice? = null, image: String? = null): JSONObject {
-        require(content.isNotBlank() && content.length <= 24000)
-        val top = t.properties(); val fields = body(t)
-        val args = if (conversation.isNotBlank()) idArgs(t, conversation) else JSONObject()
-        val nested = top.optJSONObject("message")?.optJSONObject("properties") != null
-        val values = if (nested) JSONObject().also { args.put("message", it) } else args
-        val key = listOf("content", "message", "text", "prompt", "messageContent", "userMessage", "initialMessage").firstOrNull { fields.has(it) && fields.optJSONObject(it)?.optString("type") != "object" }
-            ?: throw DustProblem("No recognized message field. Use Dust web.")
-        values.put(key, content)
-        fun put(k: String, v: Any) { if (fields.has(k)) values.put(k, v) else args.put(k, v) }
-        val ids = fields.keysSet() + top.keysSet()
-        val id = agent.id; val name = agent.name.removePrefix("@")
-        when {
-            "agentConfigurationId" in ids -> put("agentConfigurationId", id)
-            "agentSId" in ids -> put("agentSId", id)
-            "agentConfigurationSId" in ids -> put("agentConfigurationSId", id)
-            "agentId" in ids -> put("agentId", id)
-            "agentName" in ids -> put("agentName", name)
-            "agent" in ids -> put("agent", name)
-            "agentIds" in ids -> put("agentIds", JSONArray().put(id))
-            "agentNames" in ids -> put("agentNames", JSONArray().put(name))
-            "agentConfigurationIds" in ids -> put("agentConfigurationIds", JSONArray().put(id))
-            "mentions" in ids -> {
-                val shape = (fields.optJSONObject("mentions") ?: top.optJSONObject("mentions"))?.optJSONObject("items")
-                val mention: Any = if (shape?.optString("type") == "string") id else JSONObject().put("configurationId", id)
-                put("mentions", JSONArray().put(mention))
-            }
-            else -> throw DustProblem("Dust didn't expose agent addressing. Open Dust web.")
-        }
-        if (top.has("title") && conversation.isEmpty()) args.put("title", "Fable chat")
-        if (top.has("blocking")) args.put("blocking", false)
-        if (choice != null) {
-            if (selection(t) == null) throw DustProblem("Model selection unavailable for this message. Use Dust web.")
-            require(choice.provider.isNotBlank() && choice.model.isNotBlank())
-            val model = JSONObject().put("providerId", choice.provider).put("modelId", choice.model)
-            if (choice.effort.isNotBlank()) {
-                require(choice.effort in efforts(t,choice)); model.put("reasoningEffort",choice.effort)
-            }
-            put("modelSelection", model)
-        }
-        if (image != null) values.put(imageField(t) ?: throw DustProblem("Image messages not supported."), image)
-        t.checkRequired(args)
-        return args
-    }
+    fun message(t: Tool, agent: Agent?, content: String, conversation: String = "", choice: ModelChoice? = null, image: String? = null) =
+        ChatBinding.build(this,t,agent,content,conversation,choice,image)
+
 }
 
 /** Decode only explicit response envelopes. Never turn arbitrary conversation text into a command. */
@@ -138,9 +95,13 @@ internal object DustData {
         }
         data.forEach { visit(it,0) }; return rows
     }
-    fun agents(data: List<Any>) = rows(data,"agents","agentConfigurations","results","data","items","configurations").mapNotNull {
-        val id = it.field("sId","agentId","configurationId","agentConfigurationId","id"); val name = it.field("name","agentName")
-        if (id.isNotBlank() && name.isNotBlank()) Agent(id,name) else null
+    fun agents(data: List<Any>) = rows(data,"agents","agentConfigurations","results","data","items","configurations").mapNotNull { row ->
+        val config=row.optJSONObject("configuration") ?: row.optJSONObject("agentConfiguration")
+        val id = row.field("configurationId","agentConfigurationId","agentConfigurationSId").ifBlank {
+            config?.field("sId","configurationId","id").orEmpty().ifBlank { row.field("sId","agentId","id") }
+        }
+        val name=row.field("name","agentName").ifBlank { config?.field("name").orEmpty() }
+        if (id.isNotBlank() && name.isNotBlank() && !row.optBoolean("disabled") && row.optBoolean("canUse",true) && row.field("status") !in setOf("archived","disabled","deleted")) Agent(id,name) else null
     }.distinctBy { it.id }
     fun models(data: List<Any>) = rows(data,"models","results","data").mapNotNull {
         val model = it.field("modelId"); val provider = it.field("providerId")
@@ -154,22 +115,27 @@ internal object DustData {
         }
         return ""
     }
-    fun answer(data: List<Any>, agent: Agent, nonce: String?): Pair<String,Boolean>? {
-        for (obj in rows(data,"conversation","messages","content","data","agentMessage","versions").asReversed()) {
+    fun messages(data: List<Any>) = rows(data,"conversation","messages","content","data","agentMessage","versions","results","items").filter {
+        it.field("role","type") in setOf("agent_message","assistant","agent")
+    }
+    fun stamp(row: JSONObject) = row.field("sId","messageId","id").ifEmpty { "text:"+row.field("content","text","answer") }
+    fun answer(data: List<Any>, agent: Agent?, nonce: String?, skip: Set<String> = emptySet()): Pair<String,Boolean>? {
+        for (obj in messages(data).asReversed()) {
+            if (stamp(obj) in skip) continue
             if (obj.field("role", "type") !in setOf("agent_message", "assistant", "agent")) continue
             val status = obj.field("status")
             if (status in setOf("failed","cancelled","canceled","error")) {
-                if (nonce==null && obj.field("agentId", "agentConfigurationId", "configurationId")==agent.id)
+                if (nonce==null && obj.field("agentId", "agentConfigurationId", "configurationId")==agent?.id)
                     throw DustProblem("Agent run stopped. Check Dust for details.")
                 continue
             }
             if (status !in setOf("", "succeeded", "done", "completed", "success")) continue
             val from = obj.optJSONObject("configuration") ?: obj.optJSONObject("agentConfiguration") ?: obj.optJSONObject("agent")
             val id = from?.field("sId","id")?.takeIf { it.isNotEmpty() } ?: obj.field("agentId","agentConfigurationId","configurationId")
-            if (id.isNotEmpty() && id != agent.id) continue
+            if (agent!=null && id.isNotEmpty() && id != agent.id) continue
             val text = obj.field("content","text","answer")
-            if (text.isBlank() || (nonce != null && (status.isEmpty() || id != agent.id || !text.contains(nonce)))) continue
-            return text to (id == agent.id)
+            if (text.isBlank() || (nonce != null && (agent==null || status.isEmpty() || id != agent.id || !text.contains(nonce)))) continue
+            return text to (agent!=null && id==agent.id)
         }
         return null
     }
@@ -179,19 +145,21 @@ internal class DustChat(val wire: DustWire, val catalog: DustCatalog) {
         t.checkRequired(args)
         return runInterruptible(Dispatchers.IO) { DustData.unpack(wire.call(t, args)) }
     }
-    suspend fun send(agent: Agent, prompt: String, conversation: String, choice: ModelChoice?, nonce: String? = null, image: String? = null,
+    suspend fun send(agent: Agent?, prompt: String, conversation: String, choice: ModelChoice?, nonce: String? = null, image: String? = null,
                      onCreated: (String) -> Unit = {}): Reply {
         val t = (if (conversation.isEmpty()) catalog.start else catalog.follow) ?: throw DustProblem("Message tool unavailable. Use Dust web.")
         val read = catalog.read
         suspend fun messages(id: String) = if (read != null) call(read, catalog.idArgs(read, id)) else emptyList()
-        val previous = if (conversation.isNotEmpty() && nonce == null) DustData.answer(messages(conversation), agent,null)?.first else null
-        val data = call(t, catalog.message(t,agent,prompt,conversation,choice,image))
-        val id = conversation.ifBlank { DustData.conversation(data) }
-        if (id.isNotBlank()) onCreated(id)
+        if (nonce!=null && (agent==null || !ChatBinding.addressed(t))) throw DustProblem("Agent identity required for tab control.")
+        val selected=agent.takeIf { ChatBinding.addressed(t) }
+        val payload=catalog.message(t,selected,prompt,conversation,choice,image)
+        val previous=if (conversation.isNotEmpty() && nonce==null) DustData.messages(messages(conversation)).map { DustData.stamp(it) }.toSet() else emptySet()
+        val data=call(t,payload)
+        val id=conversation.ifBlank { DustData.conversation(data) }
+        if(id.isNotBlank()) onCreated(id)
         fun answer(rows: List<Any>): Reply? {
-            val (text, verified) = DustData.answer(rows,agent,nonce) ?: return null
-            if (previous == text) return null
-            return Reply(id, text, verified)
+            val (text, verified)=DustData.answer(rows,selected,nonce,previous) ?: return null
+            return Reply(id,text,verified)
         }
         answer(data)?.let { return it }
         if (id.isNotBlank() && read != null) {
@@ -205,6 +173,7 @@ internal class DustChat(val wire: DustWire, val catalog: DustCatalog) {
             }
         }
         if (nonce != null) throw DustProblem("No verifiable action reply. No input dispatched.")
-        return Reply(id, data.filterIsInstance<String>().joinToString("\n").take(4000).ifBlank { "Request accepted. Check Dust web for the response." }, false)
+        if(id.isEmpty()) throw DustProblem("CHAT_UNCONFIRMED · No conversation ID or final reply returned. Check Dust web before resending.")
+        return Reply(id, "Thread returned. Check Dust web for the reply.", false)
     }
 }

@@ -124,6 +124,9 @@ internal fun externalDust(context: Context, url: String) {
 @Composable private fun Chat(state: McpSessionManager.State, inTab: Boolean) {
     val cat=Studio.chat?.catalog
     val current=Studio.agent
+    val destination=if(Studio.conversation.isBlank()) cat?.start else cat?.follow
+    val addressed=destination?.let { ChatBinding.addressed(it) }==true
+    val ctx=LocalContext.current
     var image by remember { mutableStateOf(false) }
     var labels by remember { mutableStateOf(false) }
     var resume by remember { mutableStateOf(false) }
@@ -131,11 +134,15 @@ internal fun externalDust(context: Context, url: String) {
     val canImage=cat!=null && cat.start?.let { cat.imageField(it) }!=null
     if (state.connected) {
         Strip {
-            Text(current?.let { "@${it.name}" } ?: "Choose agent under Workspace")
+            Text(if(!addressed) "Dust default" else current?.let { "@${it.name.removePrefix("@")}" } ?: "Choose agent under Workspace")
             TextButton(onClick={Studio.clearChat()},enabled=!Studio.busy) { Text("New chat") }
             if (cat?.read!=null) TextButton(onClick={resume=!resume},enabled=!Studio.busy) { Text("Resume") }
         }
         if (Studio.conversation.isNotBlank()) Hint("Thread · ${Studio.conversation}")
+        if (destination==null) Hint("Dust did not expose this message action. Open Dust web instead.")
+        if (Studio.model!=null) {
+            TextButton(onClick={Studio.model=null},enabled=!Studio.busy) { Text("Use agent default instead of ${Studio.model?.model}") }
+        }
         if (resume) {
             OutlinedTextField(thread,{thread=it.trim().take(100)},label={Text("Dust conversation ID")},singleLine=true)
             OutlinedButton(onClick={Studio.resume(thread);resume=false},enabled=!Studio.busy && thread.isNotBlank()) { Text("Load messages") }
@@ -144,10 +151,11 @@ internal fun externalDust(context: Context, url: String) {
         if (inTab) Row(verticalAlignment=Alignment.CenterVertically) { Checkbox(labels,{labels=it}); Text("Include reviewed control labels") }
         if (canImage && inTab) Row(verticalAlignment=Alignment.CenterVertically) { Checkbox(image,{image=it}); Text("Request image preview") }
         Strip {
-            val ready=Studio.chatDraft.isNotBlank() && current!=null && !Studio.busy
-            Button(onClick={Studio.send(Studio.chatDraft)},enabled=ready && cat?.canChat==true) { Text("Send") }
-            if (inTab) OutlinedButton(onClick={Studio.plan(Studio.chatDraft,image && canImage,labels)},enabled=ready && cat?.canPlan==true) { Text("Plan on tab") }
+            val ready=Studio.chatDraft.isNotBlank() && (!addressed || current!=null) && !Studio.busy
+            Button(onClick={Studio.send(Studio.chatDraft)},enabled=ready && destination!=null) { Text("Send") }
+            if (inTab) OutlinedButton(onClick={Studio.plan(Studio.chatDraft,image && canImage,labels)},enabled=ready && current!=null && cat?.canPlan==true) { Text("Plan on tab") }
         }
+        TextButton(onClick={runCatching { externalDust(ctx,if (state.endpoint==McpSessionManager.EU) "https://eu.dust.tt/" else "https://dust.tt/") }}, enabled=!Studio.busy) { Text("Open Dust web · no draft sent") }
         if (inTab) Hint("Plan on tab starts a new Dust conversation. By default it sends your goal, not the page. Review any labels or image before sharing.")
     } else Hint("Offline mode. Sign in under Settings to chat with Dust.")
 }
@@ -187,7 +195,7 @@ internal fun externalDust(context: Context, url: String) {
         Spacer(Modifier.height(18.dp))
     }
 }
-@Composable fun McpSettingsScreen(onBack: () -> Unit, onBrowser: () -> Unit) {
+@Composable fun McpSettingsScreen(onBack: () -> Unit, onBrowser: () -> Unit, onWeb: (Boolean) -> Unit) {
     val state by McpSessionManager.state.collectAsStateWithLifecycle()
     var eu by remember { mutableStateOf(state.endpoint==McpSessionManager.EU) }
     val ctx=LocalContext.current
@@ -213,12 +221,14 @@ internal fun externalDust(context: Context, url: String) {
                         FilterChip(eu,{eu=!eu},{Text(if(eu) "EU" else "Global")})
                     }
                     TextButton(onClick={Studio.stop();McpSessionManager.connect(eu,false)}) { Text("Use browser sign-in instead") }
-                    Hint("Requests a device code first. Browser approval is the fallback. Session stays in memory for up to one hour.")
+                    Hint("Requests a device code when Dust allows it. Otherwise sign in through the browser. Sessions last up to one hour.")
                 }
                 Strip {
+                    OutlinedButton(onClick={Studio.stop();Studio.visible=false;onWeb(if (state.connected) state.endpoint==McpSessionManager.EU else eu)},enabled=!Studio.busy) { Text("Dust web in Fable") }
                     Button(onClick={Studio.visible=true;Studio.layout=Layout.PANEL;onBrowser()},enabled=!Studio.busy) { Text("Open on tab") }
                     if (state.connected) OutlinedButton(onClick={Studio.reset();McpSessionManager.disconnect()}) { Text("Disconnect") }
                 }
+                Hint("Dust web uses its own sign-in. It cannot run the phone's local tools or see your draft.")
                 Modes()
             }
         }

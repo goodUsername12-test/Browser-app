@@ -15,13 +15,18 @@ class DustDeviceTest {
     @Test fun pendingThenApprovalAndCatalogPagination() {
         val host=ServerSocket(0,16,InetAddress.getByName("127.0.0.1"))
         val base="http://127.0.0.1:${host.localPort}"
+        val denied=AtomicInteger(); val greetings=AtomicInteger()
         val polls=AtomicInteger(); val resource=AtomicBoolean()
         fun respond(path: String, raw: String, auth: String?): Pair<Int, ByteArray> {
             var status=200
             val reply=when(path) {
                 "/.well-known/oauth-protected-resource/mcp" -> """{"resource":"$base/mcp","authorization_servers":["$base"]}"""
                 "/.well-known/oauth-authorization-server" -> """{"device_authorization_endpoint":"$base/device","grant_types_supported":["urn:ietf:params:oauth:grant-type:device_code"],"registration_endpoint":"$base/register","token_endpoint":"$base/token"}"""
-                "/register" -> """{"client_id":"test"}"""
+                "/register" -> {
+                    val registration=JSONObject(raw)
+                    require(registration.getJSONArray("response_types").length()==0 && registration.getString("client_name")=="Fable Browser")
+                    """{"client_id":"test"}"""
+                }
                 "/device" -> { resource.set("resource=" in raw); """{"user_code":"DEMO-1234","device_code":"fixture","expires_in":30,"interval":1,"verification_uri":"$base/approve"}""" }
                 "/token" -> if(polls.incrementAndGet()==1) { status=400; """{"error":"authorization_pending"}""" } else """{"access_token":"demo"}"""
                 "/mcp" -> if (auth != "Bearer demo") { status=401; "{}" } else {
@@ -36,9 +41,19 @@ class DustDeviceTest {
                             when (params.getString("name")) {
                                 "list_agents" -> """{"structuredContent":{"agents":[{"name":"Test","sId":"agent-test"}]}}"""
                                 "create_conversation" -> {
-                                    require(args.getString("agentName")=="Test" && args.getString("message")=="Plan a short wait")
-                                    require(args.getJSONObject("modelSelection").getString("reasoningEffort")=="high")
-                                    """{"structuredContent":{"conversationId":"conv-test"}}"""
+                                    require(args.getString("agentName")=="Test")
+                                    when(args.getString("message")) {
+                                        "hi" -> {
+                                            require(!args.has("modelSelection") && !args.has("podId")); greetings.incrementAndGet()
+                                            """{"structuredContent":{"conversationId":"conv-hi","agentMessage":{"role":"agent_message","configurationId":"agent-test","status":"succeeded","content":"Hello!"}}}"""
+                                        }
+                                        "restricted" -> { denied.incrementAndGet(); status=403; """{"error":"access_denied"}""" }
+                                        else -> {
+                                            require(args.getString("message")=="Plan a short wait")
+                                            require(args.getJSONObject("modelSelection").getString("reasoningEffort")=="high")
+                                            """{"structuredContent":{"conversationId":"conv-test"}}"""
+                                        }
+                                    }
                                 }
                                 "get_conversation" -> {
                                     require(args.getString("conversationId")=="conv-test")
@@ -93,6 +108,10 @@ class DustDeviceTest {
             runBlocking {
                 withTimeout(12000L) {
                     val agent=DustData.agents(chat.call(requireNotNull(catalog.agents))).single()
+                    val greeting=chat.send(agent,"hi","",null)
+                    assertEquals("conv-hi",greeting.conversation);assertEquals("Hello!",greeting.text);assertEquals(1,greetings.get())
+                    val error=runCatching { chat.send(agent,"restricted","",null) }.exceptionOrNull()
+                    assertTrue(error?.message.orEmpty().contains("HTTP 403"));assertEquals(1,denied.get())
                     val reply=chat.send(agent,"Plan a short wait","",ModelChoice("fake","local-test","high"),"n-test")
                     assertEquals("conv-test",reply.conversation); assertTrue(reply.verifiedAgent)
                     assertEquals(25,LiveSpec.parse(reply.text,"n-test").single().ms)

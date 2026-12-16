@@ -76,7 +76,12 @@ internal object Studio {
         busy=false; job=null; activity="Idle"
     }
     fun clearChat() { stop(); conversation=""; log=emptyList(); chatDraft="" }
-    fun choose(value: Agent) { if (!busy) { clearChat(); agent=value; model=null } }
+    fun choose(value: Agent) {
+        if (!busy && value!=agent) {
+            val draft=chatDraft
+            clearChat(); chatDraft=draft; agent=value; model=null
+        }
+    }
     private fun work(label: String, block: suspend ()->Unit) {
         if (busy) return
         busy=true; activity=label; modeAtStart=mode
@@ -99,9 +104,13 @@ internal object Studio {
         val c=channel ?: throw DustProblem("Sign in to Dust.")
         c.catalog.agents?.let { t ->
             val list=DustData.agents(c.call(t)); agents=list.sortedBy { it.name.lowercase() }
-            agent=list.firstOrNull { it.id==agent?.id } ?: list.firstOrNull { it.name.equals("dust",true) } ?: list.firstOrNull()
+            val current=agent
+            agent=list.firstOrNull { it.id==current?.id } ?: if (current==null && conversation.isBlank())
+                list.firstOrNull { it.name.removePrefix("@").equals("dust",true) } ?: list.singleOrNull() else null
+            if (current!=null && agent==null) model=null
         }
-        if (agents.isEmpty()) report("No structured agent list. Open Dust web or browse the available tools.")
+        if (agents.isEmpty() && c.catalog.start?.let { ChatBinding.addressed(it) }==true)
+            report("No usable agent list. Open Dust web or refresh Workspace.")
         c.catalog.models?.let { models=DustData.models(c.call(it)) }
     }
     fun confirm(yes: Boolean) { if (yes) approval?.complete(true) else stop() }
@@ -135,12 +144,21 @@ internal object Studio {
     }
     fun send(text: String) = work("Waiting for Dust") {
         val c=channel ?: throw DustProblem("Connect first.")
-        val a=agent ?: throw DustProblem("Choose an agent first.")
         val selected=conversation
-        val reply=c.send(a,text,selected,model,onCreated={conversation=it})
-        report("You · $text")
-        if (chatDraft==text) chatDraft=""
-        report("${a.name} · ${reply.text}")
+        val tool=(if(selected.isEmpty()) c.catalog.start else c.catalog.follow) ?: throw DustProblem("Message tool unavailable. Open Dust web.")
+        val a=if (ChatBinding.addressed(tool)) agent ?: throw DustProblem("Choose an agent first.") else null
+        var accepted=false
+        val reply=try {
+            c.send(a,text,selected,model,onCreated={
+                conversation=it; accepted=true
+                report("You · $text"); if (chatDraft==text) chatDraft=""
+            })
+        } catch (e:DustProblem) {
+            if (accepted) throw DustProblem("Thread returned. Check it before resending. ${e.message}")
+            throw e
+        }
+        if (!accepted) { report("You · $text"); if (chatDraft==text) chatDraft="" }
+        report("${a?.name ?: "Dust"} · ${reply.text}")
     }
     private fun begin(): Target {
         val t=page?.target() ?: throw DustProblem("Open a normal tab in the browser.")

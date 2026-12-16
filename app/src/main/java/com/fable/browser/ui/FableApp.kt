@@ -170,7 +170,10 @@ private fun FableNavHost(navController: NavHostController, viewModel: BrowserVie
             DownloadsScreen(onBack = { navController.popIfNotRoot() })
         }
         composable(Routes.SETTINGS_MCP) {
-            McpSettingsScreen(onBack = { navController.popIfNotRoot() }, onBrowser = { navController.popBackStack(Routes.BROWSER, false) })
+            McpSettingsScreen(onBack = { navController.popIfNotRoot() }, onBrowser = { navController.popBackStack(Routes.BROWSER, false) }, onWeb = { eu ->
+                viewModel.openTab(if (eu) "https://eu.dust.tt/" else "https://dust.tt/")
+                navController.popBackStack(Routes.BROWSER,false)
+            })
         }
         composable(Routes.SETTINGS) {
             SettingsScreen(

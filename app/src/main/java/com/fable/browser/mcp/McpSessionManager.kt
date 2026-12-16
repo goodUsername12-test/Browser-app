@@ -159,7 +159,7 @@ internal class DustWire(val url: String) {
     }
     private class Http(val code: Int, val meta: String?, val reason: String): Exception()
     private fun http(endpoint: String, data: String? = null, form: Boolean = false, rpc: Boolean = false,
-                     expectedId: Int? = null): JSONObject {
+                     expectedId: Int? = null, operation:String="request"): JSONObject {
         alive()
         val conn = URI(trusted(endpoint)).toURL().openConnection() as HttpURLConnection
         exchange = conn
@@ -182,7 +182,8 @@ internal class DustWire(val url: String) {
             val code = conn.responseCode
             alive()
             if (code !in 200..299) {
-                val error = runCatching { conn.errorStream?.bufferedReader()?.use { JSONObject(readBounded(it, 16384)).optString("error") } }.getOrNull().orEmpty()
+                val raw = runCatching { conn.errorStream?.bufferedReader()?.use { readBounded(it, 16384) } }.getOrNull().orEmpty()
+                val error=if (rpc) raw else runCatching { JSONObject(raw).optString("error") }.getOrDefault("")
                 throw Http(code, conn.getHeaderField("WWW-Authenticate"), error)
             }
             if (rpc) conn.getHeaderField("Mcp-Session-Id")?.let { sessionId = it }
@@ -195,7 +196,7 @@ internal class DustWire(val url: String) {
             alive()
             if (!rpc) return result
             if (result.optInt("id", -1) != expectedId) throw DustProblem("Mismatched MCP response.")
-            if (!result.isNull("error")) throw DustProblem("Dust rejected the request. Check tool and model access in Dust.")
+            if (!result.isNull("error")) throw DustFailure.explain(operation,rpc=result.optJSONObject("error")?.optInt("code",0) ?: 0,detail=result.opt("error").toString())
             return result.getJSONObject("result")
         } finally { exchange = null; conn.disconnect() }
     }
@@ -223,7 +224,7 @@ internal class DustWire(val url: String) {
         val request = JSONObject().put("jsonrpc", "2.0").put("method", method).put("params", params)
         val target = if (notify) null else ++id
         if (target != null) request.put("id", target)
-        return http(url, request.toString(), rpc = true, expectedId = target)
+        return http(url, request.toString(), rpc = true, expectedId = target, operation=params.field("name").ifBlank { method })
     }
     private fun enc(value: String) = URLEncoder.encode(value, "UTF-8")
     private fun query(vararg fields: Pair<String,String>) = fields.joinToString("&") { enc(it.first) + "=" + enc(it.second) }
@@ -243,12 +244,16 @@ internal class DustWire(val url: String) {
         val registration = trusted(config.getString("registration_endpoint"))
         val deviceUrl = config.optString("device_authorization_endpoint")
         val grants = config.optJSONArray("grant_types_supported") ?: JSONArray()
+        var deviceIssued=false
         if (device && !config.isNull("device_authorization_endpoint") && deviceUrl.isNotBlank() && (0 until grants.length()).any { grants.optString(it) == deviceGrant }) {
             try {
+                status("Checking whether Dust accepts device codes for Fable…")
+                // Native public client. A device grant needs no callback or code response type.
                 val body = JSONObject().put("client_name", "Fable Browser").put("token_endpoint_auth_method", "none")
-                    .put("grant_types", JSONArray().put(deviceGrant).put("refresh_token")).put("redirect_uris", JSONArray())
+                    .put("grant_types", JSONArray().put(deviceGrant).put("refresh_token")).put("response_types",JSONArray())
                 clientId = http(registration, body.toString()).getString("client_id")
                 val result = form(trusted(deviceUrl), "scope" to "openid profile offline_access")
+                deviceIssued=true
                 val location = trusted(result.getString("verification_uri"))
                 val code = result.getString("user_code"); require(code.matches(Regex("[A-Za-z0-9 -]{3,32}")))
                 status("Enter this code on Dust and approve Fable.", code, location)
@@ -268,7 +273,8 @@ internal class DustWire(val url: String) {
                 }
                 throw DustProblem("Device code expired. Sign in again.")
             } catch (e: Http) {
-                if (e.code !in listOf(400,401,403,404,405) || e.reason == "access_denied") throw e
+                if (deviceIssued || e.reason=="access_denied") throw DustProblem("Device approval failed or was denied. No browser login started.")
+                if (e.code !in listOf(400,401,403,404,405)) throw e
             }
         }
         status(if (device) "Device grant unavailable. Opening Dust in your browser…" else "Opening Dust in your browser…")
@@ -316,7 +322,7 @@ internal class DustWire(val url: String) {
     }
     private fun initialize() {
         val hello = rpc("initialize", JSONObject().put("protocolVersion", protocol).put("capabilities", JSONObject())
-            .put("clientInfo", JSONObject().put("name", "Fable Browser").put("version", "1.85.2")))
+            .put("clientInfo", JSONObject().put("name", "Fable Browser").put("version", "1.85.3")))
         protocol = hello.getString("protocolVersion")
         require(protocol in listOf("2025-11-25", "2025-06-18", "2025-03-26"))
         rpc("notifications/initialized", notify = true)
@@ -341,17 +347,21 @@ internal class DustWire(val url: String) {
                 if (e.code != 401 || !allow) throw e
                 sessionId = ""; id = 0; auth(e.meta, device); initialize()
             }
-        } catch (e: Http) { throw DustProblem("Dust sign-in unavailable (HTTP ${e.code}). Check region and workspace permissions.") }
+        } catch (e: Http) { throw DustFailure.explain("sign-in",e.code,detail=e.reason) }
     }
     @Synchronized fun call(tool: McpSessionManager.Tool, args: JSONObject): JSONObject {
         alive(); require(tool in tools)
         val params = JSONObject().put("name", tool.name).put("arguments", args)
+        // A write may already have been committed. Do not replay it, even after a timeout.
         val result = try { rpc("tools/call", params) } catch (e: Http) {
-            if (e.code != 401 || refresh == null) throw DustProblem("Dust returned HTTP ${e.code}. Check the workspace or reconnect.")
-            accept(form(tokenUrl, "grant_type" to "refresh_token", "refresh_token" to refresh!!))
-            rpc("tools/call", params)
+            if (e.code!=401 || refresh==null || !tool.name.startsWith("list_") && !tool.name.startsWith("get_"))
+                throw DustFailure.explain(tool.name,e.code,detail=e.reason)
+            try {
+                accept(form(tokenUrl, "grant_type" to "refresh_token", "refresh_token" to refresh!!))
+                rpc("tools/call",params)
+            } catch (failed:Http) { throw DustFailure.explain(tool.name,failed.code,detail=failed.reason) }
         }
-        if (result.optBoolean("isError")) throw DustProblem("Dust rejected ${tool.name}. Check access, input or model in Dust web.")
+        DustFailure.rejectIfError(tool.name,result)
         return result
     }
 }

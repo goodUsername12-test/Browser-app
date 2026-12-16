@@ -31,7 +31,7 @@ for path in pathlib.Path('app/build/test-results/testDebugUnitTest').glob('TEST-
     root=ET.parse(path).getroot()
     if root.get('name','').startswith('com.fable.browser.mcp.'):
         suites[root.get('name').split('.')[-1]]=tuple(int(root.get(k,'0')) for k in ('tests','failures','errors','skipped'))
-expected={'DustStudioTest':11,'DustDeviceTest':1,'McpSessionManagerTest':2}
+expected={'ChatAccessTest':8,'DustStudioTest':11,'DustDeviceTest':1,'McpSessionManagerTest':2}
 lines=[f'{k}: tests={n}, failures={f}, errors={e}, skipped={sk}' for k,(n,f,e,sk) in sorted(suites.items())]
 ok=all(k in suites and suites[k][0]>=count and not any(suites[k][1:]) for k,count in expected.items())
 pathlib.Path(sys.argv[1]).write_text('\n'.join(lines)+'\n')

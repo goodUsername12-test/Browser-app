@@ -1,0 +1,173 @@
+name: Apply Local Bloxd Update
+
+on:
+  issue_comment:
+    types:
+      - created
+
+permissions:
+  contents: write
+  issues: write
+  actions: write
+
+concurrency:
+  group: apply-local-bloxd
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    name: Apply Local Bloxd patch only
+    if: >-
+      github.event.issue.pull_request == null &&
+      github.event.issue.number == 4 &&
+      (
+        github.event.comment.user.login == github.repository_owner ||
+        github.event.comment.user.login == 'dust-agent[bot]'
+      ) &&
+      startsWith(github.event.comment.body, 'LOCAL-BLOXD-PATCH ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BODY: ${{ github.event.comment.body }}
+      OWNER: ${{ github.repository_owner }}
+      ISSUE_NUM: ${{ github.event.issue.number }}
+      BRANCH: ${{ github.event.repository.default_branch }}
+
+    steps:
+      - name: Check out default branch
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+
+      - name: Read update command
+        run: |
+          set -euo pipefail
+          read -r COMMAND VERSION EXPECTED_SHA256 _REST <<< "$(printf '%s\n' "$BODY" | head -n 1 | tr -d '\r')"
+
+          if [ "$COMMAND" != "LOCAL-BLOXD-PATCH" ]; then
+            echo "Invalid command."
+            exit 1
+          fi
+
+          if [[ ! "$VERSION" =~ ^[0-9A-Za-z._-]+$ ]]; then
+            echo "Invalid version."
+            exit 1
+          fi
+
+          if [[ ! "$EXPECTED_SHA256" =~ ^[a-fA-F0-9]{64}$ ]]; then
+            echo "Invalid SHA-256 value."
+            exit 1
+          fi
+
+          {
+            echo "VERSION=$VERSION"
+            echo "EXPECTED_SHA256=$EXPECTED_SHA256"
+          } >> "$GITHUB_ENV"
+
+      - name: Download patch data from authorized comments
+        run: |
+          set -euo pipefail
+
+          COMMENTS="$RUNNER_TEMP/comments.txt"
+          PATCH_B64="$RUNNER_TEMP/local-bloxd.patch.b64"
+          PATCH="$RUNNER_TEMP/local-bloxd.patch"
+
+          gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUM/comments?per_page=100" \
+            --jq '.[] | select((.user.login == env.OWNER) or (.user.login == "dust-agent[bot]")) | .body' > "$COMMENTS"
+
+          awk -v prefix="LOCAL-BLOXD-DATA $VERSION" '
+            index($0, prefix) == 1 {
+              collecting = 1
+              print substr($0, length(prefix) + 1)
+              next
+            }
+            collecting && index($0, "LOCAL-BLOXD-DATA ") == 1 {
+              collecting = 0
+              next
+            }
+            collecting { print }
+          ' "$COMMENTS" \
+            | tr -cd 'A-Za-z0-9+/=\n' \
+            | tr -d '\n' > "$PATCH_B64"
+
+          if [ ! -s "$PATCH_B64" ]; then
+            echo "No Local Bloxd patch data was found."
+            exit 1
+          fi
+
+          base64 --decode "$PATCH_B64" > "$PATCH"
+          echo "PATCH_FILE=$PATCH" >> "$GITHUB_ENV"
+
+      - name: Verify patch SHA-256
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA256="$(sha256sum "$PATCH_FILE" | awk '{print $1}')"
+
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "SHA-256 verification failed."
+            exit 1
+          fi
+
+      - name: Check patch paths
+        run: |
+          set -euo pipefail
+          PATHS=$(grep -E '^(---|\+\+\+) ' "$PATCH_FILE" | sed -E 's#^(---|\+\+\+) [ab]/##' | awk '{print $1}' | sort -u)
+          BAD=$(printf '%s\n' "$PATHS" | grep -v '^local-bloxd/' || true)
+
+          if [ -n "$BAD" ]; then
+            echo "Patch contains files outside local-bloxd/:"
+            echo "$BAD"
+            exit 1
+          fi
+
+      - name: Check patch can be applied
+        run: git apply --check "$PATCH_FILE"
+
+      - name: Apply Local Bloxd patch
+        run: git apply "$PATCH_FILE"
+
+      - name: Verify Fable Browser was not changed
+        run: |
+          set -euo pipefail
+          CHANGED="$(git diff --name-only)"
+          BAD=$(printf '%s\n' "$CHANGED" | grep -v '^local-bloxd/' || true)
+
+          if [ -n "$BAD" ]; then
+            echo "Safety check failed."
+            echo "$BAD"
+            git reset --hard HEAD
+            exit 1
+          fi
+
+      - name: Commit and push Local Bloxd update
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add local-bloxd
+
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            echo "COMMIT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          git commit -m "Update Local Bloxd to $VERSION"
+          git push origin "HEAD:$BRANCH"
+          echo "COMMIT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: Start Local Bloxd APK build
+        run: gh workflow run build-local-bloxd.yml --ref "$BRANCH"
+
+      - name: Report result
+        if: always()
+        run: |
+          gh issue comment "$ISSUE_NUM" --body "LOCAL-BLOXD-APPLIED $VERSION ${{ job.status }} commit ${COMMIT:-none}. The Local Bloxd APK build was started."

@@ -313,6 +313,12 @@ class LocalBloxdAssetServer(context: Context) {
             null
         }
 
+        if (rawPath.startsWith("/local26/")) {
+            val rel = rawPath.trimStart('/')
+            return responseAsset("bloxd/$rel", guessMime(rel), false, requestHeaders)
+                ?: responseBytes("text/plain", "Missing local asset".toByteArray(), 404, "Not Found", false, requestHeaders)
+        }
+
         when (rawPath) {
             "/local_bloxd_engine.js" -> {
                 return responseAsset("bloxd/local_bloxd_engine.js", "application/javascript", false, requestHeaders)

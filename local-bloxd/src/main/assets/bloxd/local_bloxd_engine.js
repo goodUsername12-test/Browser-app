@@ -676,6 +676,9 @@
 
   // ---- Chunk 156 Colyseus Schema + MsgPack Runtime Loader ----
   let cachedRuntimePromise = null;
+  function optsLocalRuntime() {
+    return root && root.Local26 && root.Local26.embeddedRuntime;
+  }
 
   function loadChunk156Runtime(chunk156UrlOrPath) {
     if (cachedRuntimePromise && !chunk156UrlOrPath) return cachedRuntimePromise;
@@ -692,7 +695,7 @@
         const pathMod = require('node:path');
         target = 'file://' + pathMod.resolve(String(target));
       }
-      const c156Mod = await import(target);
+      const c156Mod = optsLocalRuntime() || await import(target);
       const mods = { ...c156Mod.modules };
       const cache = {};
       function req(id) {
@@ -1333,31 +1336,27 @@
 
     async function idbOp(mode, fn) {
       if (typeof indexedDB === 'undefined') return undefined;
-      return new Promise((resolve) => {
+      return new Promise((resolve, reject) => {
         try {
           const req = indexedDB.open('fable_local_bloxd_worlds', 1);
           req.onupgradeneeded = () => {
             const db = req.result;
             if (!db.objectStoreNames.contains('records')) db.createObjectStore('records');
           };
-          req.onerror = () => resolve(undefined);
+          req.onblocked = () => reject(new Error('World storage is locked by another page'));
+          req.onerror = () => reject(req.error || new Error('World storage unavailable'));
           req.onsuccess = () => {
+            const db = req.result;
             try {
-              const db = req.result;
               const tx = db.transaction('records', mode);
-              const st = tx.objectStore('records');
               let out;
-              const r = fn(st);
-              if (r && 'onsuccess' in r) r.onsuccess = () => { out = r.result; };
+              const r = fn(tx.objectStore('records'));
+              r.onsuccess = () => { out = r.result; };
               tx.oncomplete = () => { db.close(); resolve(out); };
-              tx.onerror = () => { db.close(); resolve(undefined); };
-            } catch (_) {
-              resolve(undefined);
-            }
+              tx.onabort = () => { db.close(); reject(tx.error || new Error('Save aborted')); };
+            } catch (e) { db.close(); reject(e); }
           };
-        } catch (_) {
-          resolve(undefined);
-        }
+        } catch (e) { reject(e); }
       });
     }
 
@@ -1374,8 +1373,8 @@
       },
       async set(key, value) {
         const snap = JSON.parse(JSON.stringify(value));
-        mem.set(key, snap);
         await idbOp('readwrite', (st) => st.put(snap, key));
+        mem.set(key, snap);
         return true;
       },
     };
@@ -1388,7 +1387,7 @@
     const protocolMap = opts.protocolMap;
     const worldMeta = opts.worldMeta;
     const persistence = opts.persistence || createPersistenceStore(opts.backingMap);
-    const nativeBridge = opts.nativeBridge || (typeof window !== 'undefined' ? window.FableLocalNative : null);
+    const nativeBridge = opts.nativeBridge === false ? null : opts.nativeBridge || (typeof window !== 'undefined' ? window.FableLocalNative : null);
 
     if (!protocolMap || !worldMeta) {
       throw new Error('createLocalBloxdEngine requires protocolMap and worldMeta');
@@ -1438,7 +1437,7 @@
       try { bridgeInitialName = nativeBridge.getPlayerName() || ''; } catch (_) {}
     }
     let storageInitialName = '';
-    if (typeof localStorage !== 'undefined') {
+    {
       try {
         storageInitialName =
           localStorage.getItem('fable_local_player_name') ||
@@ -1480,13 +1479,22 @@
       return slots;
     }
 
-    async function getOrCreateWorld(worldIdRaw, modeRaw) {
+    const opening = new Map();
+    async function getOrCreateWorld(worldIdRaw, modeRaw, initialSeed) {
+      const id = String(worldIdRaw || 'local_world').trim() || 'local_world';
+      if (worlds.has(id)) return worlds.get(id);
+      if (opening.has(id)) return opening.get(id);
+      const loading = readWorld(id, modeRaw, initialSeed);
+      opening.set(id, loading);
+      try { return await loading; } finally { opening.delete(id); }
+    }
+
+    async function readWorld(worldIdRaw, modeRaw, initialSeed) {
       const worldId = String(worldIdRaw || 'local_world').trim() || 'local_world';
       if (worlds.has(worldId)) return worlds.get(worldId);
 
       const saved = await persistence.get(`world:${worldId}`);
-      const seed = (saved && saved.seed) || worldMeta.defaultSeed || 'fable_1';
-      const seedU32 = seedStringToUint32(seed);
+
       const overrides = new Map();
       if (saved && saved.blockOverrides) {
         for (const [k, v] of Object.entries(saved.blockOverrides)) overrides.set(k, Number(v));
@@ -1495,7 +1503,7 @@
       if (nativeBridge && typeof nativeBridge.loadWorldBundleJson === 'function') {
         try {
           nativeBundle = JSON.parse(nativeBridge.loadWorldBundleJson(worldId) || '{}');
-          if (Array.isArray(nativeBundle.blocks)) {
+          if (Array.isArray(nativeBundle.blocks) && (!saved || !worldId.startsWith('local26:'))) {
             for (const row of nativeBundle.blocks) {
               if (Array.isArray(row) && row.length >= 4) {
                 overrides.set(`${row[0]},${row[1]},${row[2]}`, Number(row[3]));
@@ -1505,6 +1513,11 @@
         } catch (_) {}
       }
 
+      const prior = saved || (nativeBundle && nativeBundle.meta) || {};
+      // Native backups contain player edits only, not deterministic scenario geometry.
+      if (!saved && prior.scenario) prior.scenario.initialized = false;
+      const seed = prior.seed || initialSeed || worldMeta.defaultSeed || 'fable_1';
+      const seedU32 = seedStringToUint32(seed);
       const codeDocs = new Map();
       if (saved && saved.codeDocs) {
         for (const [k, d] of Object.entries(saved.codeDocs)) {
@@ -1542,11 +1555,12 @@
       const state = new rt.RoomState();
       const encoder = new rt.schema.Encoder(state);
 
-      const modeLower = String(modeRaw || '').toLowerCase();
-      const terrainModeId = (saved && typeof saved.terrainModeId === 'number')
-        ? saved.terrainModeId
+      modeRaw = prior.modeRaw || modeRaw || 'classic';
+      const modeLower = String(modeRaw).toLowerCase();
+      const terrainModeId = [0, 2, 3].includes(prior.terrainModeId)
+        ? prior.terrainModeId
         : ((modeLower.includes('flat') || modeLower.includes('plots')) ? 3
-          : ((modeLower.includes('oneblock') || modeLower.includes('skyblock') || modeLower.includes('skygrid')) ? 2 : 0));
+          : ((modeLower.includes('oneblock') || modeLower.includes('skyblock') || modeLower.includes('skygrid') || modeLower === 'parkour') ? 2 : 0));
       const defaultGameMode = (modeLower.includes('creative') || modeLower.includes('plots') || modeLower.includes('worlds'))
         ? 'creative'
         : 'survival';
@@ -1556,8 +1570,10 @@
         seedU32,
         modeRaw: String(modeRaw || 'classic'),
         terrainModeId,
-        gameMode: (saved && saved.gameMode) || defaultGameMode,
-        worldTime: (saved && typeof saved.worldTime === 'number') ? saved.worldTime : 6000,
+        gameMode: prior.gameMode || defaultGameMode,
+        scenario: prior.scenario || {},
+        peaceful: typeof prior.peaceful === 'boolean' ? prior.peaceful : modeLower === 'classic' || modeLower.includes('peaceful'),
+        worldTime: Number.isFinite(prior.worldTime) ? prior.worldTime : 6000,
         overrides,
         codeDocs,
         codeEngine: (saved && saved.codeEngine) || 'default',
@@ -1565,7 +1581,7 @@
         state,
         encoder,
         sessions: new Map(),
-        savedPlayer: (saved && saved.player) || null,
+        savedPlayer: prior.player || null,
         dropsData: new Map(),
         chatLog: [],
       };
@@ -1581,9 +1597,9 @@
           const di = new rt.DroppedItem();
           di.id = Number(d.id) || 2;
           di.amount = Math.max(1, Number(d.amount) || 1);
-          di.x = Number(d.x) || DEFAULT_SPAWN[0];
-          di.y = Number(d.y) || DEFAULT_SPAWN[1];
-          di.z = Number(d.z) || DEFAULT_SPAWN[2];
+          di.x = Number.isFinite(d.x) ? d.x : DEFAULT_SPAWN[0];
+          di.y = Number.isFinite(d.y) ? d.y : DEFAULT_SPAWN[1];
+          di.z = Number.isFinite(d.z) ? d.z : DEFAULT_SPAWN[2];
           di.size = 1;
           di.attributes = d.attributes || '{}';
           state.items.set(dropKey, di);
@@ -1605,7 +1621,7 @@
     }
 
     async function persistWorld(world, activeSession) {
-      if (activeSession) {
+      if (activeSession && activeSession.eId === '1') {
         world.savedPlayer = {
           name: activeSession.playerName,
           x: activeSession.x,
@@ -1620,24 +1636,40 @@
         };
       }
       const blockOverrides = {};
-      for (const [k, v] of world.overrides.entries()) blockOverrides[k] = v;
+      for (const [k, v] of world.overrides.entries()) {
+        if (world.generated?.get(k) !== v) blockOverrides[k] = v;
+      }
       const codeDocs = {};
       for (const [k, d] of world.codeDocs.entries()) codeDocs[k] = { ...d };
-      const drops = Array.from(world.dropsData.values());
+      const drops = Array.from(world.dropsData.values(), drop => ({ ...drop }));
       const snapshot = {
         worldId: world.worldId,
         seed: world.seed,
         gameMode: world.gameMode,
+        modeRaw: world.modeRaw,
+        terrainModeId: world.terrainModeId,
+        peaceful: world.peaceful,
+        scenario: JSON.parse(JSON.stringify({ ...world.scenario, initialized: false })),
         worldTime: world.worldTime,
         blockOverrides,
         codeDocs,
         codeEngine: world.codeEngine,
-        player: world.savedPlayer,
+        player: world.savedPlayer ? JSON.parse(JSON.stringify(world.savedPlayer)) : null,
         drops,
       };
-      await persistence.set(`world:${world.worldId}`, snapshot);
+      const previous = world.writeQueue || Promise.resolve();
+      const write = previous.then(async () => {
+        if (await persistence.set(`world:${world.worldId}`, snapshot) === false) throw new Error('Save rejected');
+      });
+      world.writeQueue = write.catch(() => {});
+      try { await write; world.saveError = null; }
+      catch (err) {
+        world.saveError = String(err.message || err);
+        if (opts.onSaveError) opts.onSaveError(world.saveError);
+        return null;
+      }
       if (nativeBridge && typeof nativeBridge.saveWorldMetaJson === 'function') {
-        try { nativeBridge.saveWorldMetaJson(world.worldId, JSON.stringify({ seed: world.seed, gameMode: world.gameMode, player: world.savedPlayer })); } catch (_) {}
+        try { nativeBridge.saveWorldMetaJson(world.worldId, JSON.stringify({ seed: snapshot.seed, modeRaw: snapshot.modeRaw, terrainModeId: snapshot.terrainModeId, gameMode: snapshot.gameMode, peaceful: snapshot.peaceful, scenario: snapshot.scenario, worldTime: snapshot.worldTime, player: snapshot.player })); } catch (_) {}
       }
       return snapshot;
     }
@@ -1664,6 +1696,7 @@
       const iz = Math.floor(wz);
       const key = `${ix},${iy},${iz}`;
       world.overrides.set(key, blockId >>> 0);
+      if (world.onEdit) world.onEdit(ix, iy, iz, blockId);
       if (nativeBridge && typeof nativeBridge.setWorldBlockEdit === 'function') {
         try { nativeBridge.setWorldBlockEdit(world.worldId, ix, iy, iz, blockId >>> 0); } catch (_) {}
       }
@@ -1695,10 +1728,10 @@
       }
     }
 
-    function buildClientOptions(gameMode, rawModeName) {
+    function buildClientOptions(gameMode, rawModeName, peaceful) {
       const isCreative = gameMode === 'creative';
       const modeLower = String(rawModeName || '').toLowerCase();
-      const isPeaceful = modeLower === 'classic' || modeLower.includes('peaceful');
+      const isPeaceful = peaceful ?? (modeLower === 'classic' || modeLower.includes('peaceful'));
       // Exact official Bloxd.io default ClientOptions (github.com/Bloxdy/code-api/CLIENT_OPTIONS.md)
       return {
         canChange: true,
@@ -1805,15 +1838,6 @@
         }
       }
       return Math.floor(amount) - remaining;
-    }
-
-    function countMatchingIngredient(slots, allowedNames) {
-      const set = new Set(allowedNames);
-      let total = 0;
-      for (let i = 0; i < slots.length; i++) {
-        if (slots[i] && set.has(slots[i].name)) total += slots[i].amount;
-      }
-      return total;
     }
 
     function consumeMatchingIngredient(slots, allowedNames, needed) {
@@ -2359,7 +2383,7 @@
     }
 
     function applyDamage(world, session, amount) {
-      if (!session.isAlive || world.gameMode === 'creative') return;
+      if (!session.isAlive || world.gameMode === 'creative' || world.peaceful) return;
       const dmg = Math.max(0, Number(amount) || 0);
       session.health = Math.max(0, session.health - dmg);
       sendS2C(session, op.lc || 107, {
@@ -2486,7 +2510,7 @@
       const parts = rawText.trim().split(/\s+/);
       const cmd = parts[0].toLowerCase();
       if (cmd === '/help') {
-        emitChatToSessionOrWorld(world, session, 'Commands: /help /spawn /gamemode <survival|creative> /time [val] /seed /clear /give <item> [amt]', '0');
+        emitChatToSessionOrWorld(world, session, 'Commands: /help /spawn /gamemode <survival|peaceful|creative> /time [val] /seed /clear /give <item> [amt]', '0');
         return;
       }
       if (cmd === '/spawn') {
@@ -2506,12 +2530,14 @@
         const nextMode = (parts[1] || '').toLowerCase();
         if (nextMode === 'creative' || nextMode === 'c' || nextMode === '1') world.gameMode = 'creative';
         else if (nextMode === 'survival' || nextMode === 's' || nextMode === '0') world.gameMode = 'survival';
+        else if (nextMode === 'peaceful') world.gameMode = 'survival';
         else {
-          emitChatToSessionOrWorld(world, session, 'Usage: /gamemode <survival|creative>', '0');
+          emitChatToSessionOrWorld(world, session, 'Usage: /gamemode <survival|peaceful|creative>', '0');
           return;
         }
-        broadcastS2C(world, op.sc || 1, buildClientOptions(world.gameMode));
-        emitChatToSessionOrWorld(world, session, `Game mode set to ${world.gameMode}.`, '0');
+        world.peaceful = nextMode === 'peaceful';
+        broadcastS2C(world, op.sc || 1, buildClientOptions(world.gameMode, world.modeRaw, world.peaceful));
+        emitChatToSessionOrWorld(world, session, `Game mode set to ${world.peaceful ? 'peaceful' : world.gameMode}.`, '0');
         persistWorld(world, session);
         return;
       }
@@ -2564,7 +2590,7 @@
       emitChatToSessionOrWorld(world, session, `Unknown command: ${cmd}`, '0');
     }
 
-    function handleClientMessage(world, session, opcode, data) {
+    function handleClientMessage(world, session, opcode, data, dropRule = null) {
       // Ping Qc=6
       if (opcode === (op.Qc || 6)) {
         sendS2C(session, op.Qc || 6, (data && typeof data.jK === 'number') ? data.jK : 0);
@@ -2643,24 +2669,36 @@
           sendS2C(session, op.W || 50, [{ Z5: [bx, by, bz], P5: curBlock, o5: null }]);
           return;
         }
-        const newBlockId = Number(data.jG) || 0;
+        const newBlockId = Number(data.jG);
+        if (!Number.isInteger(newBlockId) || newBlockId < 0 || newBlockId > 65535 ||
+            (newBlockId && (!itemById.has(newBlockId) || newBlockId === 1))) return;
         if (newBlockId === 0) {
           // Breaking block
           if (curBlock <= 0 || (curBlock === 147 && world.gameMode !== 'creative')) {
             sendS2C(session, op.W || 50, [{ Z5: [bx, by, bz], P5: curBlock, o5: null }]);
             return;
           }
-          setWorldBlock(world, bx, by, bz, 0);
-          broadcastS2C(world, op.A || 36, { o_: [bx, by, bz], Q_: 0 });
-          if (world.gameMode !== 'creative') {
+          let replacement = 0;
+          if (world.modeRaw === 'oneBlock' && bx === 16 && by === -4 && bz === 16) {
+            const cycle = [4, 2, 9, 28, 40, 9, 2, 41, 5, 9, 42, 45];
+            world.scenario.broken = (world.scenario.broken || 0) + 1;
+            replacement = cycle[world.scenario.broken % cycle.length];
+          }
+          setWorldBlock(world, bx, by, bz, replacement);
+          broadcastS2C(world, op.A || 36, { o_: [bx, by, bz], Q_: replacement });
+          if (world.gameMode !== 'creative' && dropRule !== 'preventDrop') {
             const bInfo = itemById.get(curBlock);
             const dropId = bInfo ? bInfo.dropItemId : curBlock;
-            spawnWorldDrop(world, dropId, 1, bx + 0.5, by + 0.25, bz + 0.5);
+            const drop = Array.isArray(dropRule) && dropRule.length===3 && dropRule.every(Number.isFinite) &&
+              Math.max(Math.abs(dropRule[0]),Math.abs(dropRule[2]))<=32768 && dropRule[1]>=-64 && dropRule[1]<=256
+              ? dropRule : [bx+0.5,by+0.25,bz+0.5];
+            spawnWorldDrop(world, dropId, 1, ...drop);
             broadcastPatch(world);
           }
           persistWorld(world, session);
         } else {
           // Placing block
+          if (world.worldId.startsWith('local26:') && itemById.get(newBlockId)?.typeFlag !== 1) return;
           if (curBlock !== 0 || playerOverlapsBlock(session.x, session.y, session.z, bx, by, bz) || !hasAdjacentSolidOrOverride(world, bx, by, bz)) {
             sendS2C(session, op.W || 50, [{ Z5: [bx, by, bz], P5: curBlock, o5: null }]);
             return;
@@ -2784,7 +2822,8 @@
       if (opcode === (op.ug || 117)) {
         const outName = String((data && data.VK) || '');
         const recipeIdx = Number(data && data.sK) || 0;
-        const times = Math.max(1, Math.min(999, Number(data && data.jsF) || 1));
+        const times = Number(data && data.jsF != null ? data.jsF : 1);
+        if (!Number.isInteger(times) || times < 1 || times > 999) return;
         const recipeList = recipesByOutput[outName];
         const recipe = Array.isArray(recipeList) ? recipeList[recipeIdx] : null;
         const outInfo = resolveItemInfo(outName);
@@ -2792,22 +2831,22 @@
         const outPerCraft = Math.max(1, Number(recipe[0]) || 1);
         const ingredients = Array.isArray(recipe[1]) ? recipe[1] : [];
 
+        const draft = session.inventory.map(item => item && { ...item });
         if (world.gameMode !== 'creative') {
           for (const ing of ingredients) {
             const alts = Array.isArray(ing[0]) ? ing[0] : [String(ing[0])];
-            const need = (Number(ing[1]) || 1) * times;
-            if (countMatchingIngredient(session.inventory, alts) < need) {
+            if (!consumeMatchingIngredient(draft, alts, (Number(ing[1]) || 1) * times)) {
               syncInventoryS2C(session);
               return;
             }
           }
-          for (const ing of ingredients) {
-            const alts = Array.isArray(ing[0]) ? ing[0] : [String(ing[0])];
-            const need = (Number(ing[1]) || 1) * times;
-            consumeMatchingIngredient(session.inventory, alts, need);
-          }
         }
-        addItemToInventory(session.inventory, outInfo.name, outPerCraft * times);
+        const total = outPerCraft * times;
+        if (addItemToInventory(draft, outInfo.name, total) !== total) {
+          syncInventoryS2C(session);
+          return;
+        }
+        session.inventory = draft;
         syncInventoryS2C(session);
         broadcastPatch(world);
         persistWorld(world, session);
@@ -2826,14 +2865,16 @@
         const outPerCraft = Math.max(1, Number(recipe[0]) || 1);
         const salvageSets = Math.floor(Math.min(reqAmt, item.amount) / outPerCraft);
         if (salvageSets <= 0) return;
-        item.amount -= salvageSets * outPerCraft;
-        if (item.amount <= 0) session.inventory[slot] = null;
+        const draft = session.inventory.map(entry => entry && { ...entry });
+        draft[slot].amount -= salvageSets * outPerCraft;
+        if (draft[slot].amount <= 0) draft[slot] = null;
         const ingredients = Array.isArray(recipe[1]) ? recipe[1] : [];
         for (const ing of ingredients) {
           const alts = Array.isArray(ing[0]) ? ing[0] : [String(ing[0])];
           const retAmt = Math.max(1, Math.floor((Number(ing[1]) || 1) * salvageSets));
-          if (alts[0]) addItemToInventory(session.inventory, alts[0], retAmt);
+          if (!alts[0] || addItemToInventory(draft, alts[0], retAmt) !== retAmt) return;
         }
+        session.inventory = draft;
         syncInventoryS2C(session);
         broadcastPatch(world);
         persistWorld(world, session);
@@ -2872,7 +2913,7 @@
       const parts = urlObj.pathname.split('/').filter(Boolean);
       const roomSegment = parts[parts.length - 1] || 'game_room_classic__local_world';
       const sessionId = urlObj.searchParams.get('sessionId') || `sess_${Math.random().toString(36).slice(2, 8)}`;
-      const isSocial = roomSegment.includes('social');
+      const isSocial = roomSegment === 'social' || roomSegment.startsWith('social_room_');
       let mode = 'survival';
       let worldId = 'local_world';
       if (!isSocial && roomSegment.startsWith('game_room_')) {
@@ -2939,6 +2980,7 @@
         }
 
         const world = await getOrCreateWorld(route.worldId, route.mode);
+        if (this.readyState !== LocalWebSocket.OPEN) return;
         const eId = world.sessions.size === 0 ? '1' : String(++nextEntityNum);
         const savedP = eId === '1' ? world.savedPlayer : null;
 
@@ -2954,7 +2996,7 @@
         const inventory = savedP && Array.isArray(savedP.inventory) && savedP.inventory.length === INVENTORY_SLOTS
           ? JSON.parse(JSON.stringify(savedP.inventory))
           : createStarterInventory();
-        const selectedSlot = savedP && Number.isInteger(savedP.selectedSlot) ? savedP.selectedSlot : 0;
+        const selectedSlot = savedP && Number.isInteger(savedP.selectedSlot) && savedP.selectedSlot >= 0 && savedP.selectedSlot < INVENTORY_SLOTS ? savedP.selectedSlot : 0;
         entity.heldItemName = inventory[selectedSlot] ? inventory[selectedSlot].name : '';
 
         world.state.entities.set(eId, entity);
@@ -3043,7 +3085,7 @@
           const fullState = world.encoder.encodeAll();
           session.deliverFrame(buildRoomStateFrame(fullState));
           // Send initialization burst
-          sendS2C(session, op.sc || 1, buildClientOptions(world.gameMode, world.modeRaw));
+          sendS2C(session, op.sc || 1, buildClientOptions(world.gameMode, world.modeRaw, world.peaceful));
           sendS2C(session, op.Tb || 64, { aE: session.eId, qE: session.cipherAdjustments.slice() });
           sendS2C(session, op.oc || 56, { FE: false, pE: world.seed, Bk: [], ck: null });
           sendS2C(session, op.wc || 106, {
@@ -3064,7 +3106,8 @@
           });
           // Notify other connected local sessions of the newly joined entity
           broadcastPatch(world);
-          persistWorld(world, session);
+          // The direct client initializes spawn and camera before the first save.
+          if (!world.worldId.startsWith('local26:')) persistWorld(world, session);
           return;
         }
         if (decoded.kind === 'leave') {
@@ -3120,7 +3163,7 @@
     function setPlayerName(rawName) {
       const next = normalizeUsername(rawName, persistedPlayerName);
       persistedPlayerName = next;
-      if (typeof localStorage !== 'undefined') {
+      {
         try {
           localStorage.setItem('fable_local_player_name', next);
           localStorage.setItem('fable_player_name', next);
@@ -3159,6 +3202,70 @@
       stepSessionPhysics,
       collectNearbyDrops,
       codeApi,
+      // Direct on-device sessions use the same handlers as the bundled legacy UI.
+      localSession(socket) {
+        const player = socket._session;
+        if (!(socket instanceof LocalWebSocket) || !player || !player.joined) throw new Error('Room unavailable');
+        const world = player.world;
+        function active() {
+          if (socket._session !== player || !player.joined) throw new Error('Session closed');
+        }
+        return {
+          world, player, resolveItemInfo,
+          act(key, payload, dropRule) {
+            active();
+            if (!['Jf', 'Eh', 'ej', 'ug', 'Ki', 'Nf', 'Ag', 'Oi'].includes(key)) throw new Error('Unknown action');
+            handleClientMessage(world, player, op[key], payload, dropRule);
+          },
+          edit(x, y, z, id) {
+            active();
+            if (![x,y,z,id].every(Number.isInteger) || Math.max(Math.abs(x),Math.abs(z)) > 32768 ||
+                y < -64 || y > 256 || (id !== 0 && (!itemById.has(id) || id === 1))) throw new RangeError('Invalid block edit');
+            setWorldBlock(world, x, y, z, id);
+            broadcastS2C(world, op.A || 36, { o_: [x, y, z], Q_: id });
+          },
+          message(text) { active(); emitChatToSessionOrWorld(world, player, String(text).slice(0, 512), '0'); },
+          moveTo(x,y,z) {
+            active();
+            if (![x,y,z].every(Number.isFinite) || Math.max(Math.abs(x),Math.abs(z)) > 32768 || y < -60 || y > 250 || collidesWorldSolid(world,x,y,z)) return false;
+            Object.assign(player, { x,y,z, vx:0,vy:0,vz:0,onGround:false });
+            Object.assign(player.entity,{x,y,z}); broadcastPatch(world); return true;
+          },
+          grant(name, amount) {
+            active();
+            if (!Number.isInteger(amount) || amount < 1 || amount > 999) throw new RangeError('Invalid quantity');
+            const n = addItemToInventory(player.inventory, name, amount);
+            syncInventoryS2C(player);
+            return n;
+          },
+          take(name, amount) {
+            active();
+            const item=resolveItemInfo(name);
+            if(!item || !Number.isInteger(amount) || amount<=0 || amount>999) throw new RangeError('Invalid item or quantity');
+            const draft=player.inventory.map(i=>i && {...i});
+            if(!consumeMatchingIngredient(draft,[item.name],amount))return false;
+            player.inventory=draft;syncInventoryS2C(player);return true;
+          },
+          select(slot) {
+            active();
+            if (!Number.isInteger(slot) || slot < 0 || slot >= INVENTORY_SLOTS) throw new RangeError('Invalid slot');
+            player.selectedSlot = slot;
+            syncHeldItemOnEntity(player);
+          },
+          setHealth(amount) {
+            active();
+            if (!Number.isFinite(amount) || amount < 0 || amount > 100) throw new RangeError('Health out of range');
+            player.health=amount;player.isAlive=amount>0;
+            if (!player.isAlive) player.vx=player.vy=player.vz=0;
+            broadcastPatch(world);
+          },
+          async save() {
+            active();
+            if (!await persistWorld(world, player)) throw new Error(world.saveError || 'Save failed');
+          },
+          close() { socket.close(); },
+        };
+      },
       CAPTURED_JS_EFFECTIVE_BASE,
       cipherOpcode,
       cipherPayloadBytes,
@@ -3341,7 +3448,7 @@
     }
   }
 
-  if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  if (typeof window !== 'undefined' && typeof document !== 'undefined' && !root.Local26) {
     bootBrowserEngine();
   }
 

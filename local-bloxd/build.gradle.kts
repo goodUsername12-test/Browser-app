@@ -22,8 +22,9 @@ android {
         applicationId = "com.fable.localbloxd"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0-offline"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        versionCode = 4
+        versionName = "1.3.0-offline"
 
         externalNativeBuild {
             cmake {
@@ -124,11 +125,19 @@ android {
     }
 }
 
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    }
+}
+
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.webkit)
     implementation(libs.kotlinx.coroutines.android)
     testImplementation(libs.junit)
+    androidTestImplementation(libs.androidx.junit)
+    androidTestImplementation(libs.androidx.espresso.core)
 }
 
 abstract class BuildLocalBloxdRustTask : DefaultTask() {
@@ -211,40 +220,46 @@ tasks.matching { it.name.startsWith("merge") && it.name.endsWith("JniLibFolders"
     dependsOn(buildLocalBloxdRust)
 }
 
-// Copy arm64-v8a APKs alongside app's APKs via finalizedBy tasks so GitHub Actions
-// ALWAYS gets both separate APKs even when assembleDebug/assembleRelease hits Gradle build cache!
-val copyLocalBloxdDebugApkToApp by tasks.registering {
-    outputs.upToDateWhen { false }
-    mustRunAfter(":app:assembleDebug")
-    doLast {
-        val srcDir = layout.buildDirectory.dir("outputs/apk/debug").get().asFile
-        val dstDir = rootProject.file("app/build/outputs/apk/debug").apply { mkdirs() }
-        srcDir.listFiles()?.filter { it.extension == "apk" }?.forEach { apk ->
-            apk.copyTo(File(dstDir, "z-local-bloxd-${apk.name.removePrefix("local-bloxd-")}"), overwrite = true)
+// Limit legacy APK staging to the unqualified combined GitHub Actions build.
+// A :local-bloxd:assemble* build neither registers nor invokes cross-module tasks.
+val combinedCiTasks = gradle.startParameter.taskNames
+if (System.getenv("GITHUB_ACTIONS") == "true" &&
+    combinedCiTasks.any { it == "assembleDebug" || it == "assembleRelease" }) {
+    // Copy arm64-v8a APKs alongside app's APKs via finalizedBy tasks so GitHub Actions
+    // ALWAYS gets both separate APKs even when assembleDebug/assembleRelease hits Gradle build cache!
+    val copyLocalBloxdDebugApkToApp by tasks.registering {
+        outputs.upToDateWhen { false }
+        mustRunAfter(":app:assembleDebug")
+        doLast {
+            val srcDir = layout.buildDirectory.dir("outputs/apk/debug").get().asFile
+            val dstDir = rootProject.file("app/build/outputs/apk/debug").apply { mkdirs() }
+            srcDir.listFiles()?.filter { it.extension == "apk" }?.forEach { apk ->
+                apk.copyTo(File(dstDir, "z-local-bloxd-${apk.name.removePrefix("local-bloxd-")}"), overwrite = true)
+            }
         }
     }
-}
 
-val copyLocalBloxdReleaseApkToApp by tasks.registering {
-    outputs.upToDateWhen { false }
-    mustRunAfter(":app:assembleRelease")
-    doLast {
-        val srcDir = layout.buildDirectory.dir("outputs/apk/release").get().asFile
-        val dstDir = rootProject.file("app/build/outputs/apk/release").apply { mkdirs() }
-        srcDir.listFiles()?.filter { it.extension == "apk" }?.forEach { apk ->
-            apk.copyTo(File(dstDir, "z-local-bloxd-${apk.name.removePrefix("local-bloxd-")}"), overwrite = true)
+    val copyLocalBloxdReleaseApkToApp by tasks.registering {
+        outputs.upToDateWhen { false }
+        mustRunAfter(":app:assembleRelease")
+        doLast {
+            val srcDir = layout.buildDirectory.dir("outputs/apk/release").get().asFile
+            val dstDir = rootProject.file("app/build/outputs/apk/release").apply { mkdirs() }
+            srcDir.listFiles()?.filter { it.extension == "apk" }?.forEach { apk ->
+                apk.copyTo(File(dstDir, "z-local-bloxd-${apk.name.removePrefix("local-bloxd-")}"), overwrite = true)
+            }
         }
     }
-}
 
-afterEvaluate {
-    val abisProp = (project.findProperty("fable.abis") as String?).orEmpty()
-    if (!abisProp.contains("x86_64")) {
-        tasks.matching { it.name == "assembleDebug" }.configureEach {
-            finalizedBy(copyLocalBloxdDebugApkToApp)
-        }
-        tasks.matching { it.name == "assembleRelease" }.configureEach {
-            finalizedBy(copyLocalBloxdReleaseApkToApp)
+    afterEvaluate {
+        val abisProp = (project.findProperty("fable.abis") as String?).orEmpty()
+        if (!abisProp.contains("x86_64")) {
+            tasks.matching { it.name == "assembleDebug" }.configureEach {
+                finalizedBy(copyLocalBloxdDebugApkToApp)
+            }
+            tasks.matching { it.name == "assembleRelease" }.configureEach {
+                finalizedBy(copyLocalBloxdReleaseApkToApp)
+            }
         }
     }
 }

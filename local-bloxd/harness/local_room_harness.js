@@ -226,7 +226,7 @@ async function run() {
   });
 
   await check('4. inventory, crafting, salvage, health/death/respawn, chat & slash commands', async () => {
-    const c1 = new TestRoomClient(engine, 'wss://game-server-local1.bloxd.io/game_room_classic__craft_world?sessionId=s3');
+    const c1 = new TestRoomClient(engine, 'wss://game-server-local1.bloxd.io/game_room_classic_survival__craft_world?sessionId=s3');
     await flushAsync();
     const world = await engine.getOrCreateWorld('craft_world');
     const sess = Array.from(world.sessions.values())[0];

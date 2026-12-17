@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; worker-src blob:; base-uri 'none'; form-action 'none'">
+<title>Local Bloxd</title><link rel="stylesheet" href="style.css"></head>
+<body><canvas id="view" tabindex="0"></canvas>
+<main id="picker"><header><strong>Local Bloxd</strong><span class="pill">OFFLINE</span><span class="spacer"></span><button id="recent">Saved worlds</button><a id="legacy" href="/index.html">Old client</a></header>
+<section id="choose"><div class="line"><h1>Play on this device</h1><label>Player <input id="nickname" maxlength="128" placeholder="Name" value="Explorer"></label></div>
+<div id="tiles"></div><p id="loading">Loading the local engine…</p>
+<small>Local rules, single player. World names are separate for each mode. No account or server required.</small></section></main>
+<section id="hud" hidden>
+<div id="stats"></div><div id="goal" hidden></div><div id="tools"><button id="card" hidden>Card</button><button id="talk">Chat</button><button id="code">&lt;/&gt;</button><button id="bag">Bag</button><button id="menu">Ⅱ</button></div>
+<div id="aim">+</div><div id="object"></div><div id="pad"><b></b></div><button id="jump">Jump</button><button id="down" hidden>Down</button>
+<div id="hotbar"></div><button id="runblock" hidden>Run block</button><div id="actions"><button id="break">Mine</button><button id="put">Place</button></div>
+</section><div id="overlay" hidden><div id="panel"><div id="bar"><h2 id="heading"></h2><button id="close">Close</button></div><div id="body"></div></div></div><output id="notice" hidden></output>
+<script>window.Local26={};</script>
+<script src="../local_bloxd_engine.js"></script><script src="challenges.js"></script><script src="world.js"></script><script src="view.js"></script><script src="code.js"></script><script src="client.js"></script>
+</body></html>

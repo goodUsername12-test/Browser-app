@@ -316,7 +316,7 @@ class LocalBloxdActivity : Activity() {
         if (data != null && isAllowedBloxdUrl(data.toString())) {
             return data.toString()
         }
-        return "https://bloxd.io/"
+        return "https://bloxd.io/local26/home.html"
     }
 
     private fun applyMaxRefreshRate() {
@@ -373,25 +373,30 @@ class LocalBloxdActivity : Activity() {
 
     private fun handleBackNavigation() {
         val wv = webView
-        if (wv != null && wv.canGoBack()) {
-            wv.goBack()
+        if (wv == null) {
+            finish()
             return
         }
-        finish()
+        if (wv.url == "https://bloxd.io/local26/home.html") {
+            wv.evaluateJavascript("!!(window.Local26 && window.Local26.back && window.Local26.back())") { handled ->
+                if (handled != "true" && webView === wv && !isFinishing) {
+                    if (wv.canGoBack()) wv.goBack() else finish()
+                }
+            }
+        } else if (wv.canGoBack()) {
+            wv.goBack()
+        } else {
+            finish()
+        }
     }
 
     @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
-        val wv = webView
-        if (wv != null && wv.canGoBack()) {
-            wv.goBack()
-            return
-        }
-        @Suppress("DEPRECATION")
-        super.onBackPressed()
-    }
+    override fun onBackPressed() = handleBackNavigation()
 
     override fun onPause() {
+        if (webView?.url == "https://bloxd.io/local26/home.html") {
+            webView?.evaluateJavascript("window.Local26 && window.Local26.background && window.Local26.background()", null)
+        }
         NativeBloxdBridge.flushNowBlocking(applicationContext, 1500L)
         NativeBloxdBridge.relaxAsync()
         webView?.onPause()

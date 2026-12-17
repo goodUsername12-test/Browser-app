@@ -1,4 +1,6 @@
 import java.io.FileInputStream
+import java.util.zip.ZipFile
+import java.security.MessageDigest
 import java.util.Properties
 
 plugins {
@@ -14,7 +16,11 @@ val signingProps = Properties().apply {
 val ciKeystorePath: String? = System.getenv("FABLE_KEYSTORE_FILE")?.takeIf { it.isNotBlank() }
 val ciKeystoreFile: File? = ciKeystorePath?.let { File(it) }?.takeIf { it.isFile }
 
-val wifiEdition = providers.gradleProperty("localBloxdWifi").orNull == "true"
+
+// Keep the existing repository-wide unit-test entry point after splitting the flavors.
+if (tasks.findByName("testDebugUnitTest") == null) {
+    tasks.register("testDebugUnitTest") { dependsOn("testOfflineDebugUnitTest", "testWifiDebugUnitTest") }
+}
 val deviceAssets = tasks.register<Sync>("stageDeviceAssets") {
     from("src/main/assets") {
         include("bloxd/local_bloxd_engine.js", "bloxd/original-terrain.js", "bloxd/local-device.js", "bloxd/peer.js",
@@ -26,18 +32,26 @@ val deviceAssets = tasks.register<Sync>("stageDeviceAssets") {
 android {
     sourceSets.getByName("main") {
         assets.setSrcDirs(listOf(layout.buildDirectory.dir("deviceAssets").get().asFile))
-        if (wifiEdition) manifest.srcFile("src/wifi/AndroidManifest.xml")
+
+    }
+    flavorDimensions += "network"
+    productFlavors {
+        create("offline") { dimension = "network" }
+        create("wifi") {
+            dimension = "network"
+            applicationId = "com.fable.localbloxd.wifi"
+        }
     }
     namespace = "com.fable.localbloxd"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = if (wifiEdition) "com.fable.localbloxd.wifi" else "com.fable.localbloxd.preview"
+        applicationId = "com.fable.localbloxd.preview"
         minSdk = 26
         targetSdk = 35
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 6
-        versionName = "1.5.1-preview"
+        versionCode = 7
+        versionName = "1.5.2-preview"
 
         externalNativeBuild {
             cmake {
@@ -138,7 +152,7 @@ android {
     }
 }
 
-tasks.matching { it.name == "preBuild" || it.name in setOf("mergeDebugAssets", "mergeReleaseAssets", "generateDebugAssets", "generateReleaseAssets") }.configureEach {
+tasks.matching { it.name == "preBuild" || (it.name.startsWith("merge") && it.name.endsWith("Assets")) }.configureEach {
     dependsOn(deviceAssets)
 }
 kotlin {
@@ -236,46 +250,56 @@ tasks.matching { it.name.startsWith("merge") && it.name.endsWith("JniLibFolders"
     dependsOn(buildLocalBloxdRust)
 }
 
-// Limit legacy APK staging to the unqualified combined GitHub Actions build.
-// A :local-bloxd:assemble* build neither registers nor invokes cross-module tasks.
-val combinedCiTasks = gradle.startParameter.taskNames
+// Limit legacy APK staging to unqualified combined CI tasks. The existing workflow
+// collects the APKs and a small, separately downloadable verification bundle.
 if (System.getenv("GITHUB_ACTIONS") == "true" &&
-    combinedCiTasks.any { it == "assembleDebug" || it == "assembleRelease" }) {
-    // Copy arm64-v8a APKs alongside app's APKs via finalizedBy tasks so GitHub Actions
-    // ALWAYS gets both separate APKs even when assembleDebug/assembleRelease hits Gradle build cache!
-    val copyLocalBloxdDebugApkToApp by tasks.registering {
-        outputs.upToDateWhen { false }
-        mustRunAfter(":app:assembleDebug")
-        doLast {
-            val srcDir = layout.buildDirectory.dir("outputs/apk/debug").get().asFile
-            val dstDir = rootProject.file("app/build/outputs/apk/debug").apply { mkdirs() }
-            srcDir.listFiles()?.filter { it.extension == "apk" }?.forEach { apk ->
-                apk.copyTo(File(dstDir, "z-local-bloxd-${apk.name.removePrefix("local-bloxd-")}"), overwrite = true)
+    gradle.startParameter.taskNames.any { it == "assembleDebug" || it == "assembleRelease" } &&
+    !providers.gradleProperty("fable.abis").orNull.orEmpty().contains("x86_64")) {
+    for (kind in listOf("debug", "release")) {
+        val cap = if (kind == "release") "Release" else "Debug"
+        val generated = layout.buildDirectory.dir("outputs/apk")
+        val output = rootProject.layout.projectDirectory.dir("app/build/outputs/apk/$kind")
+        val report = rootProject.layout.projectDirectory.dir("app/build/reports/local-bloxd/$kind")
+        val stage = tasks.register("reportLocalBloxd$cap") {
+            mustRunAfter(":app:assemble$cap")
+            doLast {
+                output.asFile.mkdirs()
+                report.asFile.mkdirs()
+                val results = mutableListOf<String>()
+                val sdk = System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT")
+                    ?: error("Android SDK path unavailable")
+                val tools = File(sdk, "build-tools").listFiles().orEmpty().filter { File(it, "aapt").isFile && File(it, "apksigner").isFile }.maxByOrNull { it.name }
+                    ?: error("SDK build-tools unavailable")
+                fun runSdk(tool: String, vararg args: String): String {
+                    val p = ProcessBuilder(listOf(File(tools, tool).absolutePath) + args.toList()).redirectErrorStream(true).start()
+                    val text = p.inputStream.bufferedReader().use { it.readText() }
+                    check(p.waitFor() == 0) { "$tool failed: $text" }
+                    return text
+                }
+                for (edition in listOf("offline", "wifi")) {
+                    val apk = generated.get().dir("$edition/$kind").asFile
+                        .listFiles().orEmpty().single { it.name.endsWith("arm64-v8a-$kind.apk") }
+                    ZipFile(apk).use { zip ->
+                        val names = zip.entries().asSequence().map { it.name }.toSet()
+                        check(names.containsAll(listOf("classes.dex", "AndroidManifest.xml", "assets/bloxd/original-terrain.js",
+                            "assets/bloxd/peer.js", "assets/bloxd/local-device.js", "assets/bloxd/local_bloxd_engine.js")))
+                        check(names.none { it.startsWith("assets/bloxd/local26/") || it.endsWith("December-client.zip") })
+                    }
+                    runSdk("apksigner", "verify", apk.absolutePath)
+                    val perms = runSdk("aapt", "dump", "permissions", apk.absolutePath)
+                    check(perms.contains("android.permission.INTERNET") == (edition == "wifi"))
+                    check(perms.contains(if (edition == "wifi") "com.fable.localbloxd.wifi" else "com.fable.localbloxd.preview"))
+                    report.file("permissions-$edition.txt").asFile.writeText(perms)
+                    val name = "z-local-bloxd-$edition-arm64-v8a-$kind.apk"
+                    val sha = MessageDigest.getInstance("SHA-256").digest(apk.readBytes()).joinToString("") { "%02x".format(it) }
+                    apk.copyTo(output.file(name).asFile, overwrite = true)
+                    if (kind == "release") apk.copyTo(report.file(name).asFile, overwrite = true)
+                    results.add("$sha  $name")
+                    println("Local Bloxd verified contents: $name ${apk.length()} bytes $sha")
+                }
+                report.file("SHA256SUMS.txt").asFile.writeText(results.joinToString("\n", postfix = "\n"))
             }
         }
-    }
-
-    val copyLocalBloxdReleaseApkToApp by tasks.registering {
-        outputs.upToDateWhen { false }
-        mustRunAfter(":app:assembleRelease")
-        doLast {
-            val srcDir = layout.buildDirectory.dir("outputs/apk/release").get().asFile
-            val dstDir = rootProject.file("app/build/outputs/apk/release").apply { mkdirs() }
-            srcDir.listFiles()?.filter { it.extension == "apk" }?.forEach { apk ->
-                apk.copyTo(File(dstDir, "z-local-bloxd-${apk.name.removePrefix("local-bloxd-")}"), overwrite = true)
-            }
-        }
-    }
-
-    afterEvaluate {
-        val abisProp = (project.findProperty("fable.abis") as String?).orEmpty()
-        if (!abisProp.contains("x86_64")) {
-            tasks.matching { it.name == "assembleDebug" }.configureEach {
-                finalizedBy(copyLocalBloxdDebugApkToApp)
-            }
-            tasks.matching { it.name == "assembleRelease" }.configureEach {
-                finalizedBy(copyLocalBloxdReleaseApkToApp)
-            }
-        }
+        tasks.matching { it.name == "assemble$cap" }.configureEach { finalizedBy(stage) }
     }
 }

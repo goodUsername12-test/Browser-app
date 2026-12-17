@@ -1384,6 +1384,24 @@
   async function createLocalBloxdEngine(options) {
     const opts = options || {};
     const terrain=opts.terrain;
+    const december = opts.client === 'december';
+    if (december && !terrain) throw Error('The December service requires the supplied generator');
+    const status = { withheld: new Set(), sentChunks: 0, roomAccepted: false, generationError: false };
+    // Only route payloads with an observed positive signal from the supplied December receiver.
+    // The receiver interprets a wire type before passing a logical event to its UI.
+    const verifiedTypes = new Map([[1,72],[106,90],[107,19],[105,73],[18,8],[24,114]]);
+    function decemberFrame(socket, input) {
+      if (!december || socket._isSocial || (input[0] !== 13 && input[0] !== 17)) return input;
+      const local = input[1];
+      const mapped = verifiedTypes.get(local);
+      if (mapped === undefined || (input[0] === 13) !== (local === 1 || local === 106)) {
+        status.withheld.add(local);
+        return null;
+      }
+      const bytes = input.slice(); bytes[1] = mapped;
+      if (mapped === 114) status.sentChunks++;
+      return bytes;
+    }
     const rt = await loadChunk156Runtime(opts.chunk156Path);
     const protocolMap = opts.protocolMap;
     const worldMeta = opts.worldMeta;
@@ -1504,7 +1522,7 @@
       if (nativeBridge && typeof nativeBridge.loadWorldBundleJson === 'function') {
         try {
           nativeBundle = JSON.parse(nativeBridge.loadWorldBundleJson(worldId) || '{}');
-          if (Array.isArray(nativeBundle.blocks) && (!saved || !worldId.startsWith('local26:'))) {
+          if (Array.isArray(nativeBundle.blocks) && (!saved || (!december && !worldId.startsWith('local26:')))) {
             for (const row of nativeBundle.blocks) {
               if (Array.isArray(row) && row.length >= 4) {
                 overrides.set(`${row[0]},${row[1]},${row[2]}`, Number(row[3]));
@@ -3051,6 +3069,8 @@
 
       _deliver(u8) {
         if (this.readyState !== LocalWebSocket.OPEN) return;
+        u8 = decemberFrame(this, u8);
+        if (!u8) return;
         const copy = u8.slice();
         const data = this.binaryType === 'arraybuffer'
           ? copy.buffer.slice(copy.byteOffset, copy.byteOffset + copy.byteLength)
@@ -3082,6 +3102,14 @@
         const session = this._session;
         if (!session) return;
         const world = session.world;
+        if (december) {
+          // Until the current request formats are verified, do not route December bytes
+          // through legacy edit, inventory or code handlers that may modify a save.
+          const incoming = ArrayBuffer.isView(rawData) ? new Uint8Array(rawData.buffer,rawData.byteOffset,rawData.byteLength) : rawData instanceof ArrayBuffer ? new Uint8Array(rawData) : null;
+          if (!incoming || !incoming.length) return;
+          if (incoming[0] === PROTOCOL.LEAVE_ROOM) { this.close(1000, 'Client left room'); return; }
+          if (incoming.length !== 1 || incoming[0] !== PROTOCOL.JOIN_ROOM) { status.unsupportedRequests = (status.unsupportedRequests || 0)+1; return; }
+        }
         const decoded = decodeClientWireFrame(rt, c2sCodecs, rawData, {
           adjustments: session.cipherAdjustments,
           knownOpcodes: knownC2SOpcodes,
@@ -3090,6 +3118,7 @@
         if (decoded.kind === 'join_ack') {
           if (session.joined) return;
           session.joined = true;
+          if (!session.guest) { status.roomAccepted = true;status.sentChunks = 0;status.generationError = false;status.withheld.clear(); }
           if (typeof window !== 'undefined') {
             window.__fableRuntimeStats = window.__fableRuntimeStats || { errors: 0, wsJoins: 0 };
             window.__fableRuntimeStats.wsJoins = (window.__fableRuntimeStats.wsJoins || 0) + 1;
@@ -3127,6 +3156,21 @@
           broadcastPatch(world);
           // The direct client initializes spawn and camera before the first save.
           if (!world.worldId.startsWith('local26:')) persistWorld(world, session);
+          if (december) {
+            // Preload a bounded 3x3 column around the player's actual saved location.
+            // Do not infer playable state from a successful WebSocket handshake.
+            const cx = Math.floor(session.x/32), cy = Math.floor(session.y/32), cz = Math.floor(session.z/32);
+            const positions = [[0,0],[0,1],[1,0],[0,-1],[-1,0],[1,1],[1,-1],[-1,-1],[-1,1]];
+            (async () => {
+              for (const dy of [0,-1,1]) for (const [dx,dz] of positions) {
+                if (this._session !== session || !session.joined) return;
+                const w = [cx+dx,cy+dy,cz+dz];
+                const bytes = await terrain.chunk(world,...w,rleEncode);
+                if (this._session !== session || !session.joined) return;
+                sendS2C(session,op.db||24,{W9:w.join('|'),ci:false,q_:bytes,sharedBlockData:null,F_:null,Sf:null});
+              }
+            })().catch(() => {if (this._session === session) { status.generationError=true; this.close(1011,'Cannot prepare the original terrain'); }});
+          }
           return;
         }
         if (decoded.kind === 'leave') {
@@ -3147,6 +3191,7 @@
         const session = this._session;
         if (session) {
           const world = session.world;
+          if (!session.guest) status.roomAccepted = false;
           for (const docKey of session.joinedDocs) {
             const set = world.codePeers.get(docKey);
             if (set) set.delete(session);
@@ -3213,6 +3258,7 @@
       s2cCodecs,
       c2sCodecs,
       LocalWebSocket,
+      roomStatus() { return {...status, withheld: Array.from(status.withheld)}; },
       setPlayerName,
       getPlayerName: () => persistedPlayerName,
       getOrCreateWorld,
@@ -3406,7 +3452,8 @@
       } catch (_) {}
 
       if(!window.originalTerrain || !window.installDeviceRoom || !mainSrc)throw Error('Missing December integration');
-      const engine = await createLocalBloxdEngine({protocolMap,worldMeta,terrain:window.originalTerrain});
+      const engine = await createLocalBloxdEngine({protocolMap,worldMeta,terrain:window.originalTerrain,client:'december'});
+      window.__localRoomStatus = engine.roomStatus;
       window.__fableLocalEngine = engine;
       window.__fableSetPlayerName = (name) => engine.setPlayerName(name);
       window.installDeviceRoom(engine);
@@ -3427,6 +3474,8 @@
     if (engineReady && mainSrc && !document.querySelector(`script[src="${mainSrc}"]`)) {
       const mainScript = document.createElement('script');
       mainScript.type = "module";
+      mainScript.addEventListener('load', () => { stats.moduleLoaded = true; });
+      mainScript.addEventListener('error', () => { stats.errors++; stats.moduleFailed = true; window.DeviceLink?.loadIssue(); });
       mainScript.src = mainSrc;
       mainScript.onerror = () => {
         stats.errors += 1;

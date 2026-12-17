@@ -22,7 +22,7 @@ import static org.junit.Assert.fail;
 /** Launches the real offline layout in a disposable debug installation, never the browser app. */
 @RunWith(AndroidJUnit4.class)
 public final class OfflineGameTest {
-    private static final String READY = "!!window.__fableRuntimeStats?.booted && !!window.DeviceRoom && !!document.querySelector('#root > :not(.PreloadLoader)')";
+    private static final String READY = "!!window.__fableRuntimeStats?.moduleLoaded && !!window.DeviceRoom && !!document.querySelector('#root > :not(.PreloadLoader)')";
 
     private static WebView findWebView(View node) {
         if (node instanceof WebView) return (WebView) node;

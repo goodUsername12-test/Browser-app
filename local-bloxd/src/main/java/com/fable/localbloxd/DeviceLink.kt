@@ -114,10 +114,24 @@ class DeviceLink(private val activity: Activity, private val view: () -> WebView
             }.show()
     }
     fun menu(back: () -> Unit) {
-        val choices = if (enabled) arrayOf("Back / exit", "Local name", "Share current world", "Paste Wi-Fi invite", "Disconnect and return home", "Retry original client") else arrayOf("Back / exit", "Local name", "Retry original client")
+        val choices = if (enabled) arrayOf("Back / exit", "Local name", "Room check", "Share current world", "Paste Wi-Fi invite", "Disconnect and return home", "Retry original client") else arrayOf("Back / exit", "Local name", "Room check", "Retry original client")
         AlertDialog.Builder(activity).setTitle("On this device").setItems(choices) { _,index ->
             when (choices[index]) {
                 "Back / exit" -> back()
+                "Room check" -> view()?.evaluateJavascript("JSON.stringify({module:!!window.__fableRuntimeStats?.moduleLoaded,room:window.__localRoomStatus?.() ?? null})") { data ->
+                    val parsed = runCatching { org.json.JSONObject(org.json.JSONTokener(data).nextValue() as String) }.getOrNull()
+                    val state = parsed?.optJSONObject("room")
+                    val lines = listOf(
+                        "Client module loaded: ${parsed?.optBoolean("module") == true}",
+                        "Room acknowledged: ${state?.optBoolean("roomAccepted") == true}",
+                        "Terrain chunks sent: ${state?.optInt("sentChunks") ?: 0}",
+                        "Generation failure: ${state?.optBoolean("generationError") == true}",
+                        "Unsupported room messages: ${state?.optJSONArray("withheld") ?: "none reported"}",
+                        "Unrecognized client requests: ${state?.optInt("unsupportedRequests") ?: 0}",
+                        "These are server counts, not proof of gameplay."
+                    )
+                    if (!activity.isFinishing && !activity.isDestroyed) AlertDialog.Builder(activity).setTitle("Local room status").setMessage(lines.joinToString("\n")).setPositiveButton("OK", null).show()
+                }
                 "Local name" -> {
                     val box = EditText(activity).apply { setSingleLine(true); setText(NativeBloxdBridge.persistedPlayerName) }
                     AlertDialog.Builder(activity).setTitle("Local name").setView(box).setNegativeButton("Cancel",null)

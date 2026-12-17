@@ -192,8 +192,8 @@ server_bridge_calls = set(re.findall(r'NativeBloxdBridge\.(\w+)\s*\(', server_sr
 for fn in sorted(server_bridge_calls):
     check(fn in bridge_funcs, f"LocalBloxdAssetServer.kt -> NativeBloxdBridge.{fn}() resolves")
 
-check("assetServer.intercept(uri, request.method ?: \"GET\", request.requestHeaders ?: emptyMap())" in act_src,
-      "LocalBloxdActivity forwards requestHeaders to LocalBloxdAssetServer.intercept")
+check("assetServer.intercept(uri, request.method ?: \"GET\", request.requestHeaders ?: emptyMap(), request.isForMainFrame)" in act_src and act_src.count("request.requestHeaders ?: emptyMap(), request.isForMainFrame)") == 2,
+      "LocalBloxdActivity forwards requestHeaders and main-frame state for WebView and service worker")
 act_no_comments = re.sub(r'//.*', '', re.sub(r'/\*.*?\*/', '', act_src, flags=re.S))
 check(not re.search(r'\bblockNetworkLoads\s*=\s*false\b', act_no_comments),
       "LocalBloxdActivity never sets blockNetworkLoads = false (avoids SecurityException without INTERNET)")

@@ -113,8 +113,69 @@ class DeviceLink(private val activity: Activity, private val view: () -> WebView
                 }
             }.show()
     }
+    private var panel: AlertDialog? = null
+    private fun show(d: AlertDialog) {
+        panel?.dismiss()
+        panel = d
+        d.setOnDismissListener { if (panel === d) panel = null }
+        d.show()
+    }
+    private fun profile() {
+        val box = EditText(activity).apply {
+            setSingleLine(true); setText(NativeBloxdBridge.persistedPlayerName); selectAll()
+            hint = "Player name"; contentDescription = "Local player name"
+        }
+        val d = AlertDialog.Builder(activity).setTitle("Local profile")
+            .setMessage("This name is saved on this device. Up to 64 characters.")
+            .setView(box).setPositiveButton("Save",null).setNegativeButton("Cancel",null).create()
+        show(d)
+        d.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+            val raw = box.text.toString()
+            if (raw.isEmpty() || raw.codePointCount(0,raw.length) > 64) {
+                box.error = "Enter 1 to 64 characters"; return@setOnClickListener
+            }
+            if (NativeBloxdBridge.updatePlayerName(activity,raw) == null) {
+                box.error = "Could not save name"; return@setOnClickListener
+            }
+            d.dismiss()
+            view()?.evaluateJavascript("window.__fableSetPlayerName?.(window.FableLocalNative.getPlayerName());location.pathname==='/' && !window.DeviceRoom?.canHost()") { idle ->
+                if (idle == "true" && !guest && !connected) view()?.reload() else note("Name saved on this device")
+            }
+        }
+    }
+    @JavascriptInterface fun localAction(action: String?) {
+        if (action == null || action.length > 24) return
+        ui {
+            if (panel?.isShowing == true) return@ui
+            when (action) {
+                "profile" -> profile()
+                "settings" -> deviceSettings()
+                "friends" -> if (enabled) menu { } else explain("Play with friends", "Use the Wi-Fi edition on both phones for local invitations. This edition is offline.")
+                "login" -> explain("Local account", "Online sign-in is unavailable. Use a profile stored on this device.", true)
+                "studio" -> explain("Studio", "The Studio editor is not included in the December pack.")
+                "published" -> explain("Published games", "The live catalogue needs Internet. Your current screen is still open.")
+                "store" -> explain("Store", "Purchases and account balances are not available offline.")
+                "document", "external", "unavailable" -> explain("Offline link", "This page is not available locally. Your current screen is still open.")
+            }
+        }
+    }
+    private fun explain(title: String, message: String, edit: Boolean = false) {
+        val d = AlertDialog.Builder(activity).setTitle(title).setMessage(message).setNegativeButton("Close", null)
+        if (edit) d.setPositiveButton("Local profile") { _, _ -> profile() }
+        show(d.create())
+    }
+    private fun deviceSettings() {
+        val options = arrayOf("Edit local profile", "Keep screen on", "Allow screen timeout")
+        show(AlertDialog.Builder(activity).setTitle("Device settings").setItems(options) { _, i ->
+            if (i == 0) profile() else {
+                activity.getSharedPreferences("local_display", Context.MODE_PRIVATE).edit().putBoolean("keep", i == 1).apply()
+                view()?.keepScreenOn = (i == 1)
+                note(if (i == 1) "Screen stays on while playing" else "Screen timeout restored")
+            }
+        }.setNegativeButton("Close",null).create())
+    }
     fun menu(back: () -> Unit) {
-        val choices = if (enabled) arrayOf("Back / exit", "Local name", "Room check", "Share current world", "Paste Wi-Fi invite", "Disconnect and return home", "Retry original client") else arrayOf("Back / exit", "Local name", "Room check", "Retry original client")
+        val choices = if (enabled) arrayOf("Back / exit", "Local name", "Device settings", "Room check", "Share current world", "Paste Wi-Fi invite", "Disconnect and return home", "Retry original client") else arrayOf("Back / exit", "Local name", "Device settings", "Room check", "Retry original client")
         AlertDialog.Builder(activity).setTitle("On this device").setItems(choices) { _,index ->
             when (choices[index]) {
                 "Back / exit" -> back()
@@ -132,16 +193,8 @@ class DeviceLink(private val activity: Activity, private val view: () -> WebView
                     )
                     if (!activity.isFinishing && !activity.isDestroyed) AlertDialog.Builder(activity).setTitle("Local room status").setMessage(lines.joinToString("\n")).setPositiveButton("OK", null).show()
                 }
-                "Local name" -> {
-                    val box = EditText(activity).apply { setSingleLine(true); setText(NativeBloxdBridge.persistedPlayerName) }
-                    AlertDialog.Builder(activity).setTitle("Local name").setView(box).setNegativeButton("Cancel",null)
-                        .setPositiveButton("Save") { _,_ ->
-                            NativeBloxdBridge.updatePlayerName(activity,box.text.toString())?.let {
-                                js("window.__fableSetPlayerName?.(window.FableLocalNative.getPlayerName())")
-                                note("Local name saved. Reopen the menu to refresh your profile.")
-                            }
-                        }.show()
-                }
+                "Local name" -> profile()
+                "Device settings" -> deviceSettings()
                 "Share current world" -> invite()
                 "Paste Wi-Fi invite" -> {
                     val box = EditText(activity).apply { hint = "bloxd-local://join/…"; setSingleLine(true) }
@@ -151,5 +204,5 @@ class DeviceLink(private val activity: Activity, private val view: () -> WebView
             }
         }.setNegativeButton("Cancel",null).show()
     }
-    fun close() { generation.incrementAndGet(); pipe?.close(); work.shutdownNow() }
+    fun close() { panel?.dismiss(); generation.incrementAndGet(); pipe?.close(); work.shutdownNow() }
 }

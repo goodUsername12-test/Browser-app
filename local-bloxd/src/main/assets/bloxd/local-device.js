@@ -1,3 +1,40 @@
+// Prefer the supplied December Settings UI to the missing legacy alternative.
+(() => {
+  'use strict';
+  const pref='bloxd-ab_p_pause_menu_v1';
+  try{const v=localStorage.getItem(pref);if(v==null||!Number.isFinite(+v)||+v>=0.5||+v<0)localStorage.setItem(pref,'0.25');}catch(_){}
+  const routes={player:'profile',account:'profile',profile:'profile',studio:'studio',billing:'store',store:'store',place:'published','custom-games':'published','shader-packs':'document',docs:'document','privacy-policy':'document','terms-of-service':'document'};
+  const lookup=value=>{
+    if(value==null)return null;
+    let dest;try{dest=new URL(String(value),location.href)}catch(_){return 'unavailable'}
+    if(dest.origin!==location.origin)return 'external';
+    const part=dest.pathname.split('/')[1];
+    if(['','index.html','game','play','worlds'].includes(part))return null;
+    return Object.hasOwn(routes,part)?routes[part]:'unavailable';
+  };
+  let recent='',stamp=-Infinity,epoch=0;
+  function open(action){const now=performance.now();if(action===recent&&now-stamp<350)return;stamp=now;recent=action;window.DeviceLink?.localAction?.(action);}
+  const menu='.EverythingMenuShown,.EverythingMenuBody,.PauseMenuMain,[data-menu-tab]';
+  function clicked(e){
+    const t=e.target;if(!t?.closest)return;
+    if(t.closest('.HomeHeader [aria-label="Settings"],.HomeHeader [aria-label="Menu"],.HomeHeader [data-icon="gear"],.HomeHeader .TopRightIcons > .TopRightIcon:first-child:not(.TopRightIconSearch)')){
+      const mine=++epoch;
+      function watch(n){if(epoch!==mine||document.querySelector(menu))return;if(n>18)open('settings');else setTimeout(()=>watch(n+1),175);}
+      setTimeout(()=>watch(0),100);return;
+    }
+    if(e.type==='pointerup')return;
+    const local=[['.PlayerNamePreview,.MinimalAccountButton,.AccountSettingsViewProfile','profile'],['.HomeHeader .LoginButton,.HomeHeader .LoginButtonContainer','login'],['.HomeLinkButtonStudio','studio'],['.HomeHeaderSocialButton,.PlayWithFriendsButtonWithQr,.PlayWithFriendsButtonCode','friends'],['.HomeHeaderStoreButton,.HomeHeaderClassicShop,.HomeHeaderRankButton','store']];
+    const action=local.find(([q])=>t.closest(q))?.[1]||lookup(t.closest('a[href]')?.getAttribute('href'));
+    if(action){e.preventDefault();e.stopImmediatePropagation();open(action);}
+  }
+  window.addEventListener('click',clicked,true);window.addEventListener('pointerup',clicked,true);
+  for(const key of ['replaceState','pushState']){
+    const fn=history[key];history[key]=function(data,title,url){const a=lookup(url);if(a){open(a);return;}return fn.apply(this,arguments)};
+  }
+  function check(){const action=lookup(location.href);if(action){history.replaceState(null,'','/');open(action);}}
+  window.addEventListener('popstate',check,true);check();
+  window.__localHeader={close(){++epoch;const el=document.querySelector('.EverythingMenuCloseButton,.EverythingMenuCloseButtonClickZone,.HomeSearchBackdrop');if(!el)return false;el.click();return true;}};
+})();
 (() => {
   'use strict';
   const native=window.FableLocalNative;

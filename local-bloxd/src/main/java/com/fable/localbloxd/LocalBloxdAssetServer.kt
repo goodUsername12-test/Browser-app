@@ -242,7 +242,8 @@ class LocalBloxdAssetServer(context: Context, private val pack: ClientPack) {
     fun intercept(
         uri: Uri,
         method: String,
-        requestHeaders: Map<String, String> = emptyMap()
+        requestHeaders: Map<String, String> = emptyMap(),
+        mainFrame: Boolean = false
     ): WebResourceResponse {
         // Handle CORS preflight immediately without consuming any staged POST body token
         if (method.equals("OPTIONS", ignoreCase = true)) {
@@ -271,8 +272,8 @@ class LocalBloxdAssetServer(context: Context, private val pack: ClientPack) {
         }
         val rel = rawPath.trimStart('/')
         if (method == "GET" || method == "HEAD") {
-            val page = host == "bloxd.io" && (rel == "" || rel == "index.html" || rel == "game" || rel.startsWith("game/") || rel.startsWith("play/") || rel == "worlds" || rel.startsWith("worlds/"))
-            val target = if (page) "index.html" else rel
+            val page = host == "bloxd.io" && (mainFrame || ClientRoutes.action(rawPath) == null)
+            val target = if (page) "index.html" else ClientRoutes.asset(rel)
             pack.read(target)?.let { return responseBytes(guessMime(target), it, 200, "OK", false, requestHeaders) }
             responseAsset("bloxd/$target", guessMime(target), false, requestHeaders)?.let { return it }
         }
@@ -342,6 +343,8 @@ class LocalBloxdAssetServer(context: Context, private val pack: ClientPack) {
         }
 
         return when (rawPath) {
+            "/social/get-published-game-previews" -> responseJson(200, "{\"results\":[],\"hasMore\":false}", requestHeaders)
+            "/social/get-top-published-game-previews" -> responseJson(200, "{}", requestHeaders)
             "/persisted/keep-alive" -> responseJson(200, "{}", requestHeaders)
             "/social/get-friends", "/social/get-notifications" -> responseJson(200, "[]", requestHeaders)
             else -> responseJson(404, "{\"error\":\"unavailable_offline\"}", requestHeaders)

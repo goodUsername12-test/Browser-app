@@ -106,7 +106,7 @@ class LocalBloxdActivity : Activity() {
                     val scheme = uri.scheme?.lowercase() ?: return null
                     if (scheme == "data" || scheme == "blob" || scheme == "about") return null
                     return runCatching {
-                        assetServer.intercept(uri, request.method ?: "GET", request.requestHeaders ?: emptyMap())
+                        assetServer.intercept(uri, request.method ?: "GET", request.requestHeaders ?: emptyMap(), request.isForMainFrame)
                     }.onFailure { err ->
                         Log.e(TAG, "ServiceWorker intercept error for $uri: ${err.message}", err)
                     }.getOrElse {
@@ -160,6 +160,7 @@ class LocalBloxdActivity : Activity() {
 
             addJavascriptInterface(NativeBloxdBridge.JsBridge(applicationContext), "FableLocalNative")
 
+            keepScreenOn = this@LocalBloxdActivity.getSharedPreferences("local_display", android.content.Context.MODE_PRIVATE).getBoolean("keep", false)
             addJavascriptInterface(link, "DeviceLink")
             webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(
@@ -170,7 +171,7 @@ class LocalBloxdActivity : Activity() {
                     val scheme = uri.scheme?.lowercase() ?: return null
                     if (scheme == "data" || scheme == "blob" || scheme == "about") return null
                     return runCatching {
-                        assetServer.intercept(uri, request.method ?: "GET", request.requestHeaders ?: emptyMap())
+                        assetServer.intercept(uri, request.method ?: "GET", request.requestHeaders ?: emptyMap(), request.isForMainFrame)
                     }.onFailure { err ->
                         Log.e(TAG, "Intercept error for $uri: ${err.message}", err)
                     }.getOrElse {
@@ -192,11 +193,14 @@ class LocalBloxdActivity : Activity() {
                     val scheme = uri.scheme?.lowercase().orEmpty()
                     val host = uri.host?.lowercase().orEmpty()
                     val allowed = scheme == "https" && host == "bloxd.io" && uri.userInfo == null && uri.port in listOf(-1, 443)
+                    if (!request.isForMainFrame) return !allowed
                     if (allowed) {
+                        val action = ClientRoutes.action(uri.path ?: "/")
+                        if (action != null) { link.localAction(action); return true }
                         currentUrl = uri.toString()
                         return false
                     }
-                    Log.w(TAG, "Blocked external navigation in offline mode: $uri")
+                    link.localAction("external")
                     return true
                 }
 
@@ -375,7 +379,11 @@ class LocalBloxdActivity : Activity() {
             finish()
             return
         }
-        link.menu { if (wv.canGoBack()) wv.goBack() else finish() }
+        wv.evaluateJavascript("window.__localHeader?.close() === true") { closed ->
+            if (closed != "true" && !isFinishing && !isDestroyed && webView === wv) {
+                link.menu { if (wv.canGoBack()) wv.goBack() else finish() }
+            }
+        }
     }
 
     @Deprecated("Deprecated in Java")

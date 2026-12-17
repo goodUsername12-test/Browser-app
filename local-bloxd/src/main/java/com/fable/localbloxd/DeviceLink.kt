@@ -1,0 +1,141 @@
+package com.fable.localbloxd
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.util.Base64
+import android.webkit.JavascriptInterface
+import android.webkit.WebView
+import android.widget.EditText
+import android.widget.Toast
+import java.net.Inet4Address
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+
+class DeviceLink(private val activity: Activity, private val view: () -> WebView?) {
+    private val work = Executors.newSingleThreadExecutor()
+    private val enabled = activity.packageName.contains(".wifi") && activity.checkSelfPermission(android.Manifest.permission.INTERNET) == PackageManager.PERMISSION_GRANTED
+    @Volatile private var pipe: LanPipe? = null
+    @Volatile private var guest = false
+    @Volatile private var connected = false
+    private val generation = AtomicInteger()
+    private val waiting = AtomicInteger()
+    private var lastInvite = 0L
+    private fun ui(action: () -> Unit) = activity.runOnUiThread { if (!activity.isFinishing && !activity.isDestroyed) action() }
+    private fun js(expr: String) { view()?.evaluateJavascript(expr, null) }
+    private fun note(text: String) = Toast.makeText(activity, text, Toast.LENGTH_LONG).show()
+    private fun wifi(): Inet4Address {
+        val cm = activity.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        for (n in cm.allNetworks) {
+            if (cm.getNetworkCapabilities(n)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) != true) continue
+            val addr = cm.getLinkProperties(n)?.linkAddresses?.map { it.address }?.filterIsInstance<Inet4Address>()?.firstOrNull { it.isSiteLocalAddress }
+            if (addr != null) return addr
+        }
+        error("No local Wi-Fi IPv4 address")
+    }
+    @JavascriptInterface fun canUseLAN() = enabled
+    @JavascriptInterface fun isGuest() = guest
+    @JavascriptInterface fun isConnected() = connected
+    @JavascriptInterface fun transmit(data: String): Boolean {
+        if (!connected || data.length > 700000) return false
+        return runCatching { pipe?.send(Base64.decode(data, Base64.NO_WRAP)) == true }.getOrDefault(false)
+    }
+    @JavascriptInterface fun stop() { ui { disconnect() } }
+    @JavascriptInterface fun invite() { ui {
+        if (enabled && System.currentTimeMillis() - lastInvite > 3000L) {
+            lastInvite = System.currentTimeMillis()
+            AlertDialog.Builder(activity).setTitle("Invite one player over Wi-Fi?").setMessage("Anyone with the link can join and edit this local world. Share it only with someone you trust.").setPositiveButton("Share") { _,_ -> host() }.setNegativeButton("Cancel", null).show()
+        }
+    } }
+    @JavascriptInterface fun loadIssue() { ui { note("Client still loading. Press Back for device options. No world join confirmed.") } }
+    fun disconnect() {
+        generation.incrementAndGet(); val old = pipe; pipe = null; guest = false; connected = false; old?.close()
+        js("window.DeviceRoom?.state('solo')")
+    }
+    private fun start(invite: LanPipe.Invite?) {
+        if (!enabled) { note("This is the strict offline build."); return }
+        disconnect(); val gen = generation.get(); guest = invite != null
+        js(if (guest) "window.DeviceRoom?.state('guest')" else "window.DeviceRoom?.state('host')")
+        val endpoint = LanPipe(object : LanPipe.Events {
+            override fun state(state: String) { ui {
+                if (generation.get() == gen) {
+                    connected = state == "connected"
+                    if (connected) {
+                        js("window.DeviceRoom?.state('connected')")
+                        note(if (guest) "Wi-Fi link connected. Open the host's game mode to enter the room." else "Device connected. Waiting for room join.")
+                    } else {
+                        js("window.DeviceRoom?.state('closed')"); pipe = null
+                        note("Wi-Fi link closed or expired. Use Back to return to offline mode.")
+                    }
+                }
+            } }
+            override fun receive(data: ByteArray) {
+                if (generation.get() != gen) return
+                if (waiting.addAndGet(data.size) > 4*1024*1024) { waiting.addAndGet(-data.size); pipe?.close(); return }
+                val encoded = Base64.encodeToString(data, Base64.NO_WRAP)
+                ui {
+                    waiting.addAndGet(-data.size)
+                    if (generation.get() == gen) js("window.deviceReceive?.('$encoded')")
+                }
+            }
+        })
+        pipe = endpoint
+        work.execute {
+            try {
+                val addr = wifi()
+                if (invite != null) endpoint.join(addr, invite) else {
+                    val link = endpoint.host(addr).link()
+                    ui { if (generation.get() == gen) {
+                        val intent = Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, link) }
+                        activity.startActivity(Intent.createChooser(intent, "Wi-Fi invitation · 5 minutes"))
+                    } }
+                }
+            } catch (e: Exception) { endpoint.close(); ui { if (generation.get() == gen) note("Could not open a private Wi-Fi link. Check the network and try again.") } }
+        }
+    }
+    private fun host() {
+        view()?.evaluateJavascript("window.DeviceRoom?.canHost()===true") { ok ->
+            if (ok == "true") start(null) else note("Enter a local world before sharing.")
+        }
+    }
+    fun offer(link: String) {
+        if (!enabled) return
+        val ticket = runCatching { LanPipe.Invite.parse(link.trim()) }.getOrNull()
+        if (ticket == null) { note("Invalid or expired Wi-Fi invitation."); return }
+        AlertDialog.Builder(activity).setTitle("Join ${ticket.host()}?").setMessage("Your local name and game actions will be sent to this host. Use only trusted Wi-Fi invitations. This leaves the current world.")
+            .setNegativeButton("Cancel", null).setPositiveButton("Join") { _, _ ->
+                view()?.evaluateJavascript("window.DeviceRoom?.save()") {
+                    start(ticket); view()?.loadUrl("https://bloxd.io/")
+                }
+            }.show()
+    }
+    fun menu(back: () -> Unit) {
+        val choices = if (enabled) arrayOf("Back / exit", "Local name", "Share current world", "Paste Wi-Fi invite", "Disconnect and return home", "Retry original client") else arrayOf("Back / exit", "Local name", "Retry original client")
+        AlertDialog.Builder(activity).setTitle("On this device").setItems(choices) { _,index ->
+            when (choices[index]) {
+                "Back / exit" -> back()
+                "Local name" -> {
+                    val box = EditText(activity).apply { setSingleLine(true); setText(NativeBloxdBridge.persistedPlayerName) }
+                    AlertDialog.Builder(activity).setTitle("Local name").setView(box).setNegativeButton("Cancel",null)
+                        .setPositiveButton("Save") { _,_ ->
+                            NativeBloxdBridge.updatePlayerName(activity,box.text.toString())?.let {
+                                js("window.__fableSetPlayerName?.(window.FableLocalNative.getPlayerName())")
+                                note("Local name saved. Reopen the menu to refresh your profile.")
+                            }
+                        }.show()
+                }
+                "Share current world" -> invite()
+                "Paste Wi-Fi invite" -> {
+                    val box = EditText(activity).apply { hint = "bloxd-local://join/…"; setSingleLine(true) }
+                    AlertDialog.Builder(activity).setView(box).setPositiveButton("Review") { _, _ -> offer(box.text.toString()) }.setNegativeButton("Cancel",null).show()
+                }
+                else -> { disconnect(); view()?.loadUrl("https://bloxd.io/") }
+            }
+        }.setNegativeButton("Cancel",null).show()
+    }
+    fun close() { generation.incrementAndGet(); pipe?.close(); work.shutdownNow() }
+}

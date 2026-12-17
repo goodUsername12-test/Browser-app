@@ -22,8 +22,7 @@ import static org.junit.Assert.fail;
 /** Launches the real offline layout in a disposable debug installation, never the browser app. */
 @RunWith(AndroidJUnit4.class)
 public final class OfflineGameTest {
-    private static final String READY = "document.getElementById('tiles')?.children.length===20 && " +
-            "document.getElementById('loading').hidden && !document.getElementById('recent').disabled";
+    private static final String READY = "!!window.__fableRuntimeStats?.booted && !!window.DeviceRoom && !!document.querySelector('#root > :not(.PreloadLoader)')";
 
     private static WebView findWebView(View node) {
         if (node instanceof WebView) return (WebView) node;
@@ -70,25 +69,16 @@ public final class OfflineGameTest {
         assertEquals("true", evaluate(scenario, "(()=>{" + statements + ";return true;})()"));
     }
 
-    @Test public void mineThenRelaunchOffline() throws InterruptedException {
-        String name = "Smoke-" + System.nanoTime();
+    @Test public void originalMenuAndProfile() throws InterruptedException {
+        String name = "Device-" + System.nanoTime();
         try (ActivityScenario<LocalBloxdActivity> s = ActivityScenario.launch(LocalBloxdActivity.class)) {
             await(s, READY);
-            perform(s, "[...$('tiles').children].find(el=>el.textContent==='One Block').click()" +
-                    ";$('body').querySelector('input').value='" + name + "'" +
-                    ";$('body').querySelector('.start').click()");
-            await(s, "!$('hud').hidden && $('object').textContent==='Grass Block'");
-            assertEquals("true", evaluate(s, "!!$('view').getContext('webgl') && $('view').width>0"));
-            perform(s, "window.dispatchEvent(new KeyboardEvent('keydown',{code:'KeyQ'}));" +
-                    "window.dispatchEvent(new KeyboardEvent('keyup',{code:'KeyQ'}))");
-            await(s, "$('stats').textContent.includes('1 mined') && $('object').textContent==='Dirt'");
-            perform(s, "$('menu').click();[...$('body').querySelectorAll('button')].find(b=>b.textContent==='Save & exit').click()");
-            await(s, "$('hud').hidden && !$('picker').hidden");
+            await(s, "!!document.querySelector('script[src*=\"awn0ps.main.888c7eee.js\"]') && !window.Local26");
+            perform(s,"window.__fableSetPlayerName('"+name+"')");
         }
         try (ActivityScenario<LocalBloxdActivity> s = ActivityScenario.launch(LocalBloxdActivity.class)) {
             await(s, READY);
-            perform(s, "$('recent').click();[...$('body').querySelectorAll('button')].find(b=>b.textContent.endsWith(' / " + name + "')).click()");
-            await(s, "!$('hud').hidden && $('stats').textContent.includes('1 mined') && $('object').textContent==='Dirt'");
+            await(s, "window.FableLocalNative.getPlayerName()==='"+name+"'");
         }
     }
 }

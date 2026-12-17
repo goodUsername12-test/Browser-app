@@ -8,6 +8,7 @@ bloxd/favicon.svg
 bloxd/halloweenLogo.webp
 bloxd/images/Diorite.png
 bloxd/index.html
+bloxd/local-device.js
 bloxd/local26/art.json
 bloxd/local26/bedwars_solo.jpg
 bloxd/local26/bingo.jpg
@@ -56,6 +57,8 @@ bloxd/models/Wood Hoe.glb
 bloxd/models/rubellite_pickaxe.glb
 bloxd/models/sanguine_sword.glb
 bloxd/offline_api_cache.json
+bloxd/original-terrain.js
+bloxd/peer.js
 bloxd/push-sw.js
 bloxd/sounds/generatedSprites/dig.ogg
 bloxd/sounds/generatedSprites/step.ogg

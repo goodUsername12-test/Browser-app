@@ -1383,6 +1383,7 @@
   // ---- Main Local Bloxd Engine (Rooms, Survival Gameplay, Code Collab, In-Process WebSocket) ----
   async function createLocalBloxdEngine(options) {
     const opts = options || {};
+    const terrain=opts.terrain;
     const rt = await loadChunk156Runtime(opts.chunk156Path);
     const protocolMap = opts.protocolMap;
     const worldMeta = opts.worldMeta;
@@ -1516,7 +1517,7 @@
       const prior = saved || (nativeBundle && nativeBundle.meta) || {};
       // Native backups contain player edits only, not deterministic scenario geometry.
       if (!saved && prior.scenario) prior.scenario.initialized = false;
-      const seed = prior.seed || initialSeed || worldMeta.defaultSeed || 'fable_1';
+      const seed = prior.seed || initialSeed || (terrain ? worldId : worldMeta.defaultSeed) || 'fable_1';
       const seedU32 = seedStringToUint32(seed);
       const codeDocs = new Map();
       if (saved && saved.codeDocs) {
@@ -1616,6 +1617,7 @@
         }
       }
 
+      if (terrain) world.spawn=await terrain.spawnPoint(world);
       worlds.set(worldId, world);
       return world;
     }
@@ -1680,6 +1682,7 @@
       const iz = Math.floor(wz);
       const key = `${ix},${iy},${iz}`;
       if (world.overrides.has(key)) return world.overrides.get(key);
+      if (terrain) return terrain.block(world,ix,iy,iz) ?? 1;
       return baseBlockAt(ix, iy, iz, world.seedU32, world.terrainModeId || 0);
     }
 
@@ -2407,9 +2410,9 @@
     function respawnSession(world, session) {
       session.health = 100;
       session.isAlive = true;
-      session.x = DEFAULT_SPAWN[0];
-      session.y = DEFAULT_SPAWN[1];
-      session.z = DEFAULT_SPAWN[2];
+      session.x = (world.spawn || DEFAULT_SPAWN)[0];
+      session.y = (world.spawn || DEFAULT_SPAWN)[1];
+      session.z = (world.spawn || DEFAULT_SPAWN)[2];
       session.vx = 0;
       session.vy = 0;
       session.vz = 0;
@@ -2514,9 +2517,9 @@
         return;
       }
       if (cmd === '/spawn') {
-        session.x = DEFAULT_SPAWN[0];
-        session.y = DEFAULT_SPAWN[1];
-        session.z = DEFAULT_SPAWN[2];
+        session.x = (world.spawn || DEFAULT_SPAWN)[0];
+        session.y = (world.spawn || DEFAULT_SPAWN)[1];
+        session.z = (world.spawn || DEFAULT_SPAWN)[2];
         session.entity.x = session.x;
         session.entity.y = session.y;
         session.entity.z = session.z;
@@ -2591,6 +2594,7 @@
     }
 
     function handleClientMessage(world, session, opcode, data, dropRule = null) {
+      if (session.guest && ![op.Qc,op.Vf,op.Zf,op.rg,op.Ah,op.yh,op.Jf,op.Eh,op.ej,op.Ag,op.ug,op.Oi,op.Ki].includes(opcode)) return;
       // Ping Qc=6
       if (opcode === (op.Qc || 6)) {
         sendS2C(session, op.Qc || 6, (data && typeof data.jK === 'number') ? data.jK : 0);
@@ -2607,6 +2611,14 @@
         const cx = Number(parts[0]) || 0;
         const cy = Number(parts[1]) || 0;
         const cz = Number(parts[2]) || 0;
+        if (terrain) {
+          if(!/^-?[0-9]{1,5}\|-?[0-9]{1,5}\|-?[0-9]{1,5}$/.test(chunkId))return;
+          terrain.chunk(world,cx,cy,cz,rleEncode).then(bytes=>{
+            if(session.ws._session!==session||!session.joined)return;
+            sendS2C(session,op.db||24,{W9:chunkId,ci:false,q_:bytes,sharedBlockData:null,F_:null,Sf:null});
+          }).catch(err=>{console.error('Original world generation failed',err.message);session.ws.close(1011,'Generation failed');});
+          return;
+        }
         const rle = buildChunk32Rle(cx, cy, cz, world.seedU32, world.overrides, nativeBridge, world.terrainModeId || 0);
         sendS2C(session, op.db || 24, {
           W9: chunkId,
@@ -2981,15 +2993,16 @@
 
         const world = await getOrCreateWorld(route.worldId, route.mode);
         if (this.readyState !== LocalWebSocket.OPEN) return;
+        if (this._deviceVisitor && !world.sessions.size) throw Error('Host left');
         const eId = world.sessions.size === 0 ? '1' : String(++nextEntityNum);
         const savedP = eId === '1' ? world.savedPlayer : null;
 
         const entity = new rt.EntityState();
         entity.type = 'Player';
-        entity.name = persistedPlayerName;
-        entity.x = savedP && Number.isFinite(savedP.x) ? savedP.x : DEFAULT_SPAWN[0];
-        entity.y = savedP && Number.isFinite(savedP.y) ? savedP.y : DEFAULT_SPAWN[1];
-        entity.z = savedP && Number.isFinite(savedP.z) ? savedP.z : DEFAULT_SPAWN[2];
+        entity.name = this._deviceVisitor || persistedPlayerName;
+        entity.x = savedP && Number.isFinite(savedP.x) ? savedP.x : (world.spawn || DEFAULT_SPAWN)[0];
+        entity.y = savedP && Number.isFinite(savedP.y) ? savedP.y : (world.spawn || DEFAULT_SPAWN)[1];
+        entity.z = savedP && Number.isFinite(savedP.z) ? savedP.z : (world.spawn || DEFAULT_SPAWN)[2];
         entity.xRotation = (savedP && Number.isFinite(savedP.xRotation)) ? savedP.xRotation : 0;
         entity.yRotation = (savedP && Number.isFinite(savedP.yRotation)) ? savedP.yRotation : 0;
 
@@ -3008,6 +3021,7 @@
           sessionId: route.sessionId,
           eId,
           playerName: entity.name,
+          guest: !!this._deviceVisitor,
           entity,
           x: entity.x,
           y: entity.y,
@@ -3087,7 +3101,12 @@
           // Send initialization burst
           sendS2C(session, op.sc || 1, buildClientOptions(world.gameMode, world.modeRaw, world.peaceful));
           sendS2C(session, op.Tb || 64, { aE: session.eId, qE: session.cipherAdjustments.slice() });
-          sendS2C(session, op.oc || 56, { FE: false, pE: world.seed, Bk: [], ck: null });
+          if (terrain) {
+            // December map settings: bool, optional seed, empty fixed prefabs, no custom layers, bool.
+            const base=s2cCodecs.get('56').encode({FE:false,pE:world.seed,Bk:[],ck:null});
+            const map=new Uint8Array(base.length+1);map.set(base);
+            session.deliverFrame(buildRoomDataBytesFrame(rt,81,map));
+          } else sendS2C(session, op.oc || 56, { FE: false, pE: world.seed, Bk: [], ck: null });
           sendS2C(session, op.wc || 106, {
             eId: session.eId,
             settings: { _isAlive: session.isAlive, canSee: true },
@@ -3338,7 +3357,7 @@
   async function bootBrowserEngine() {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
     const scriptEl = document.querySelector('script[data-bloxd-main]');
-    const mainSrc = scriptEl ? scriptEl.getAttribute('data-bloxd-main') : '/static/js/7rp1w.main.57cd8edd.js';
+    const mainSrc = scriptEl ? scriptEl.getAttribute('data-bloxd-main') : null;
     const stats = (window.__fableRuntimeStats = window.__fableRuntimeStats || {
       booted: false,
       wsInstalled: false,
@@ -3386,10 +3405,11 @@
         }
       } catch (_) {}
 
-      const engine = await createLocalBloxdEngine({ protocolMap, worldMeta });
+      if(!window.originalTerrain || !window.installDeviceRoom || !mainSrc)throw Error('Missing December integration');
+      const engine = await createLocalBloxdEngine({protocolMap,worldMeta,terrain:window.originalTerrain});
       window.__fableLocalEngine = engine;
       window.__fableSetPlayerName = (name) => engine.setPlayerName(name);
-      window.WebSocket = engine.LocalWebSocket;
+      window.installDeviceRoom(engine);
       stats.wsInstalled = true;
       engineReady = true;
     } catch (err) {
@@ -3397,24 +3417,7 @@
       console.error('[FABLE-ERR] Engine bootstrap failed:', err);
     }
 
-    // Step 2: Best-effort bounded atlas seed (versioned so subsequent launches skip 1.7 MB rewrite)
-    const SEED_VER = 'fable_seed_v1';
-    try {
-      const alreadySeeded = await hasSeededBrowserLocalForage(SEED_VER);
-      if (alreadySeeded) {
-        stats.seeded = true;
-      } else {
-        const seedRes = await window.fetch('/localforage_seed.json');
-        if (seedRes && seedRes.ok) {
-          const rawSeed = await seedRes.json();
-          const preparedSeed = prepareAtlasSeed(rawSeed);
-          stats.seeded = await seedBrowserLocalForage(preparedSeed, SEED_VER);
-        }
-      }
-    } catch (seedErr) {
-      console.warn('[FableLocalEngine] Atlas seed skipped:', seedErr);
-    }
-
+    // Do not seed a December client with the November texture cache.
     const nativeStatus = (window.FableLocalNative && typeof window.FableLocalNative.isNativeReady === 'function')
       ? String(window.FableLocalNative.isNativeReady())
       : 'unavailable';
@@ -3423,7 +3426,7 @@
 
     if (engineReady && mainSrc && !document.querySelector(`script[src="${mainSrc}"]`)) {
       const mainScript = document.createElement('script');
-      mainScript.defer = true;
+      mainScript.type = "module";
       mainScript.src = mainSrc;
       mainScript.onerror = () => {
         stats.errors += 1;

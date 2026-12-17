@@ -14,17 +14,30 @@ val signingProps = Properties().apply {
 val ciKeystorePath: String? = System.getenv("FABLE_KEYSTORE_FILE")?.takeIf { it.isNotBlank() }
 val ciKeystoreFile: File? = ciKeystorePath?.let { File(it) }?.takeIf { it.isFile }
 
+val wifiEdition = providers.gradleProperty("localBloxdWifi").orNull == "true"
+val deviceAssets = tasks.register<Sync>("stageDeviceAssets") {
+    from("src/main/assets") {
+        include("bloxd/local_bloxd_engine.js", "bloxd/original-terrain.js", "bloxd/local-device.js", "bloxd/peer.js",
+            "bloxd/bloxd_protocol_map.json", "bloxd/bloxd_world_meta.json", "bloxd/static/js/7rp1w.156.69c43f4d.chunk.js")
+    }
+    from("client") { include("December-client.zip") }
+    into(layout.buildDirectory.dir("deviceAssets"))
+}
 android {
+    sourceSets.getByName("main") {
+        assets.setSrcDirs(listOf(layout.buildDirectory.dir("deviceAssets").get().asFile))
+        if (wifiEdition) manifest.srcFile("src/wifi/AndroidManifest.xml")
+    }
     namespace = "com.fable.localbloxd"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.fable.localbloxd"
+        applicationId = if (wifiEdition) "com.fable.localbloxd.wifi" else "com.fable.localbloxd.preview"
         minSdk = 26
         targetSdk = 35
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 4
-        versionName = "1.3.0-offline"
+        versionCode = 6
+        versionName = "1.5.1-preview"
 
         externalNativeBuild {
             cmake {
@@ -125,6 +138,9 @@ android {
     }
 }
 
+tasks.matching { it.name == "preBuild" || it.name in setOf("mergeDebugAssets", "mergeReleaseAssets", "generateDebugAssets", "generateReleaseAssets") }.configureEach {
+    dependsOn(deviceAssets)
+}
 kotlin {
     compilerOptions {
         jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)

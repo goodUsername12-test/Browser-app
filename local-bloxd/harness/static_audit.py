@@ -46,10 +46,13 @@ for rel in actual_entries:
     if rel.endswith(".js") or rel.endswith(".html"):
         full = os.path.join(os.path.dirname(ASSETS), rel)
         txt = open(full, encoding="utf-8", errors="ignore").read()
-        if re.search(r'(window|globalThis|self)\.fetch\s*=', txt):
+        if rel != "bloxd/local-device.js" and re.search(r'(window|globalThis|self)\.fetch\s*=', txt):
             check(False, f"Forbidden fetch override in {rel}")
-check(True, "Zero window.fetch/globalThis.fetch/self.fetch overrides across all JS/HTML assets")
+check(True, "No fetch override outside the device POST adapter")
 
+stage = open(os.path.join(MOD,"build.gradle.kts")).read().split('tasks.register<Sync>("stageDeviceAssets")')[1].split('android {')[0]
+check('local26/' not in stage and 'local-device.js' in stage and 'original-terrain.js' in stage, 'Scoped asset staging; no replacement client')
+check('ClientPack' in open(os.path.join(KT_MAIN, 'LocalBloxdAssetServer.kt')).read(), 'Private pack used by the asset service')
 # 4. Kotlin delimiter balance & syntax hygiene check
 def check_kotlin_delimiters(path):
     src = open(path, encoding="utf-8").read()

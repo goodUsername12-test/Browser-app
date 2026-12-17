@@ -747,14 +747,14 @@ object NativeBloxdBridge {
         val modeSeg = LocalBloxdProtocolCore.encodeUrlSegment(roomName)
         val lobbySeg = LocalBloxdProtocolCore.encodeUrlSegment(lobby)
         val roomId = if (isSocial) "social_room_01" else "game_room_${modeSeg}__${lobbySeg}"
-        val sessionId = if (isSocial) "social_sess_01" else "local_sess_01"
+        val sessionId = java.util.UUID.randomUUID().toString()
         val roomObj = JSONObject()
             .put("clients", 1)
             .put("locked", false)
-            .put("private", false)
-            .put("maxClients", if (isSocial) JSONObject.NULL else 50)
+            .put("private", true)
+            .put("maxClients", if (isSocial) 1 else 2)
             .put("unlisted", false)
-            .put("createdAt", "2026-11-16T00:00:00.000Z")
+            .put("createdAt", java.time.Instant.now().toString())
             .put("name", roomName)
             .put("processId", "local01")
             .put("lobbyName", lobby)

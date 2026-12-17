@@ -10,85 +10,32 @@ import java.io.InputStream
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
-class LocalBloxdAssetServer(context: Context) {
+class LocalBloxdAssetServer(context: Context, private val pack: ClientPack) {
     private val appContext = context.applicationContext
     private val assets = appContext.assets
     private val ramCache = ConcurrentHashMap<String, ByteArray>(256)
     private val existingFiles: Set<String>
-    private val gameThumbByFolder: Map<String, String>
-    private val apiSnapshots: Map<String, ByteArray>
-    private val metricsCookieTemplate: String
-    private val fallbackThumbBytes: ByteArray
-    private val dioritePngBytes: ByteArray
-    private val indexHtmlBytes: ByteArray
-
+    private val profile = appContext.getSharedPreferences("local_identity", Context.MODE_PRIVATE)
+    private val localId = profile.getString("uid", null) ?: java.util.UUID.randomUUID().toString().also {
+        profile.edit().putString("uid", it).apply()
+    }
     init {
         NativeBloxdBridge.ensureLoaded(appContext)
-        val discovered = HashSet<String>(1024)
-        val loadedFromManifest = runCatching {
-            assets.open("bloxd/asset_manifest.txt").bufferedReader().useLines { lines ->
-                lines.forEach { line ->
-                    val trimmed = line.trim()
-                    if (trimmed.isNotEmpty()) discovered.add(trimmed)
-                }
-            }
-            discovered.isNotEmpty()
-        }.getOrDefault(false)
-
-        if (!loadedFromManifest) {
-            fun walk(dir: String) {
-                val list = runCatching { assets.list(dir) }.getOrNull() ?: return
-                for (name in list) {
-                    val full = "$dir/$name"
-                    val sub = runCatching { assets.list(full) }.getOrNull()
-                    if (sub != null && sub.isNotEmpty()) walk(full) else discovered.add(full)
-                }
-            }
-            walk("bloxd")
+        if (NativeBloxdBridge.persistedPlayerName.isEmpty()) {
+            NativeBloxdBridge.updatePlayerName(appContext, "Player " + localId.take(6))
         }
-        discovered.add("bloxd/local_bloxd_engine.js")
-        existingFiles = discovered
-
-        val thumbMap = HashMap<String, String>(64)
-        for (p in discovered) {
-            if (p.startsWith("bloxd/textures/games/")) {
-                val parts = p.split('/')
-                if (parts.size >= 4) {
-                    thumbMap.putIfAbsent(parts[3], p)
-                }
-            }
-        }
-        gameThumbByFolder = thumbMap
-
-        val snaps = HashMap<String, ByteArray>(16)
-        var cookieRaw = "{}"
-        runCatching {
-            val raw = assets.open("bloxd/offline_api_cache.json").bufferedReader().use { it.readText() }
-            val obj = JSONObject(raw)
-            val keys = obj.keys()
-            while (keys.hasNext()) {
-                val k = keys.next()
-                val v = obj.optString(k, "{}")
-                if (k == "/index/metrics/cookies") cookieRaw = v
-                snaps[k] = v.toByteArray(Charsets.UTF_8)
-            }
-        }
-        apiSnapshots = snaps
-        metricsCookieTemplate = cookieRaw
-
-        fallbackThumbBytes = runCatching {
-            val anyThumb = thumbMap.values.firstOrNull() ?: "bloxd/android-chrome-192x192.png"
-            assets.open(anyThumb).use { it.readBytes() }
-        }.getOrDefault(ByteArray(0))
-
-        dioritePngBytes = runCatching {
-            assets.open("bloxd/images/Diorite.png").use { it.readBytes() }
-        }.getOrDefault(ByteArray(0))
-
-        indexHtmlBytes = runCatching {
-            assets.open("bloxd/index.html").use { it.readBytes() }
-        }.getOrDefault("<!doctype html><html><head><script src=\"/local_bloxd_engine.js\"></script></head><body><div id=\"root\"></div></body></html>".toByteArray())
+        existingFiles = setOf("local-device.js", "peer.js", "original-terrain.js", "local_bloxd_engine.js",
+            "bloxd_protocol_map.json", "bloxd_world_meta.json", "static/js/7rp1w.156.69c43f4d.chunk.js").map { "bloxd/$it" }.toSet()
     }
+    private fun deviceProfile(): String = JSONObject().apply {
+        put("name", NativeBloxdBridge.persistedPlayerName)
+        put("localId", localId)
+        put("cosmetics", JSONObject())
+        for (k in listOf("ranks", "availableUserContextTypes", "ownedCosmeticPacks", "recentlyPlayedGames")) put(k, org.json.JSONArray())
+        for (k in listOf("accountRecovery", "deleted", "ranksMayChange", "appTrafficCode", "showSuperRankWelcome")) put(k, false)
+        for (k in listOf("superRankInfo", "newPlayerDeal", "gifting", "dailyDrop", "personalWorldLobbyName")) put(k, JSONObject.NULL)
+        put("totalPlayMinutes", 0)
+    }.toString()
 
     private fun headerValue(requestHeaders: Map<String, String>, name: String): String? {
         requestHeaders[name]?.let { return it }
@@ -135,6 +82,12 @@ class LocalBloxdAssetServer(context: Context) {
             out["Access-Control-Max-Age"] = "600"
         }
         out["Cache-Control"] = if (immutable) "public, max-age=31536000, immutable" else "no-store"
+        out["Cross-Origin-Resource-Policy"] = "cross-origin"
+        if (mime == "text/html") {
+            out["Cross-Origin-Opener-Policy"] = "same-origin"
+            out["Cross-Origin-Embedder-Policy"] = "require-corp"
+            out["Content-Security-Policy"] = "default-src 'self' https://*.bloxd.io data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+        }
         out["Content-Type"] = mime
         return out
     }
@@ -313,27 +266,16 @@ class LocalBloxdAssetServer(context: Context) {
             null
         }
 
-        if (rawPath.startsWith("/local26/")) {
-            val rel = rawPath.trimStart('/')
-            return responseAsset("bloxd/$rel", guessMime(rel), false, requestHeaders)
-                ?: responseBytes("text/plain", "Missing local asset".toByteArray(), 404, "Not Found", false, requestHeaders)
+        if (uri.scheme != "https" || !(host == "bloxd.io" || host.endsWith(".bloxd.io")) || rawPath.contains("..") || rawPath.length > 2048) {
+            return responseJson(403, "{}", requestHeaders)
         }
-
-        when (rawPath) {
-            "/local_bloxd_engine.js" -> {
-                return responseAsset("bloxd/local_bloxd_engine.js", "application/javascript", false, requestHeaders)
-                    ?: responseBytes("application/javascript", ByteArray(0), requestHeaders = requestHeaders)
-            }
-            "/localforage_seed.json", "/bloxd_protocol_map.json", "/bloxd_world_meta.json", "/offline_api_cache.json" -> {
-                val rel = rawPath.trimStart('/')
-                return responseAsset("bloxd/$rel", "application/json", true, requestHeaders)
-                    ?: responseBytes("application/json", "{}".toByteArray(), requestHeaders = requestHeaders)
-            }
-            "/images/Diorite.png" -> {
-                return responseBytes("image/png", dioritePngBytes, 200, "OK", false, requestHeaders)
-            }
+        val rel = rawPath.trimStart('/')
+        if (method == "GET" || method == "HEAD") {
+            val page = host == "bloxd.io" && (rel == "" || rel == "index.html" || rel == "game" || rel.startsWith("game/") || rel.startsWith("play/") || rel == "worlds" || rel.startsWith("worlds/"))
+            val target = if (page) "index.html" else rel
+            pack.read(target)?.let { return responseBytes(guessMime(target), it, 200, "OK", false, requestHeaders) }
+            responseAsset("bloxd/$target", guessMime(target), false, requestHeaders)?.let { return it }
         }
-
         if (rawPath.endsWith("/index/name/update")) {
             val (status, json) = NativeBloxdBridge.handleNameUpdateHttp(
                 appContext,
@@ -344,17 +286,7 @@ class LocalBloxdAssetServer(context: Context) {
         }
 
         if (rawPath.endsWith("/index/metrics/cookies")) {
-            NativeBloxdBridge.ensureLoaded(appContext)
-            val savedName = NativeBloxdBridge.persistedPlayerName
-            if (savedName.isNotEmpty()) {
-                val patched = runCatching {
-                    JSONObject(metricsCookieTemplate).put("name", savedName).toString()
-                }.getOrDefault(metricsCookieTemplate)
-                return responseJson(200, patched, requestHeaders)
-            }
-            apiSnapshots["/index/metrics/cookies"]?.let {
-                return responseBytes("application/json", it, requestHeaders = requestHeaders)
-            }
+            return responseJson(200, deviceProfile(), requestHeaders)
         }
 
         if (rawPath.endsWith("/index/schematic/get-owned-schematics")) {
@@ -394,63 +326,6 @@ class LocalBloxdAssetServer(context: Context) {
             return responseJson(status, json, requestHeaders)
         }
 
-        if (host.contains("cloudflare") || rawPath.contains("turnstile")) {
-            val turnstileJs = """
-                (function(){
-                  window.turnstile = {
-                    render: function(container, opts) {
-                      var cb = opts && opts.callback;
-                      if (typeof cb === 'function') {
-                        setTimeout(function(){ try { cb('local_turnstile_ok'); } catch(e){} }, 0);
-                      }
-                      return 'local_widget_1';
-                    },
-                    execute: function(container, opts) {
-                      var cb = opts && opts.callback;
-                      if (typeof cb === 'function') {
-                        setTimeout(function(){ try { cb('local_turnstile_ok'); } catch(e){} }, 0);
-                      }
-                    },
-                    reset: function(){},
-                    remove: function(){},
-                    getResponse: function(){ return 'local_turnstile_ok'; }
-                  };
-                  if (typeof window.onTurnstileLoaded === 'function') {
-                    try { window.onTurnstileLoaded(); } catch(e) {}
-                  }
-                })();
-            """.trimIndent()
-            return responseBytes("application/javascript", turnstileJs.toByteArray(Charsets.UTF_8), requestHeaders = requestHeaders)
-        }
-
-        if (rawPath == "/noop_sdk.js" || host.contains("page-kit") ||
-            host.contains("recaptcha") || host.contains("bytebrew") || host.contains("googletagmanager") ||
-            host.contains("google-analytics") || host.contains("crazygames") || host.contains("jsdelivr")
-        ) {
-            return if (rawPath.endsWith(".html")) {
-                responseBytes("text/html", "<!doctype html><html><body></body></html>".toByteArray(), requestHeaders = requestHeaders)
-            } else {
-                responseBytes("application/javascript", "window.gtag=window.gtag||function(){};".toByteArray(), requestHeaders = requestHeaders)
-            }
-        }
-
-        if (host.contains("firebase") || host.contains("googleapis") || host.contains("gstatic.com") || host.contains("google.com") || host.contains("ytimg.com") || host.contains("imgur.com")) {
-            if (rawPath.endsWith(".woff2") || rawPath.endsWith(".ttf")) {
-                return responseAsset("bloxd/static/rubik-variable.woff2", "font/woff2", true, requestHeaders)
-                    ?: responseBytes("font/woff2", ByteArray(0), requestHeaders = requestHeaders)
-            }
-            if (rawPath.endsWith(".jpg") || rawPath.endsWith(".png") || rawPath.endsWith(".webp")) {
-                return responseBytes("image/jpeg", fallbackThumbBytes, 200, "OK", true, requestHeaders)
-            }
-            if (rawPath.endsWith(".html")) {
-                return responseBytes("text/html", "<!doctype html><html><body></body></html>".toByteArray(), requestHeaders = requestHeaders)
-            }
-            if (rawPath.endsWith(".js")) {
-                return responseBytes("application/javascript", "window.gapi=window.gapi||{load:function(){},loaded_0:function(){}};".toByteArray(), requestHeaders = requestHeaders)
-            }
-            return responseJson(200, "{\"projectId\":\"bloxd-ee1aa\",\"authorizedDomains\":[\"bloxd.io\",\"localhost\"]}", requestHeaders)
-        }
-
         if (rawPath.contains("/social/bloxd-matchmake")) {
             val json = NativeBloxdBridge.handleMatchmakeHttp(
                 appContext,
@@ -466,62 +341,10 @@ class LocalBloxdAssetServer(context: Context) {
             return responseJson(200, json, requestHeaders)
         }
 
-        apiSnapshots[rawPath]?.let { return responseBytes("application/json", it, requestHeaders = requestHeaders) }
-        for ((apiKey, snapBytes) in apiSnapshots) {
-            if (rawPath.endsWith(apiKey)) {
-                return responseBytes("application/json", snapBytes, requestHeaders = requestHeaders)
-            }
+        return when (rawPath) {
+            "/persisted/keep-alive" -> responseJson(200, "{}", requestHeaders)
+            "/social/get-friends", "/social/get-notifications" -> responseJson(200, "[]", requestHeaders)
+            else -> responseJson(404, "{\"error\":\"unavailable_offline\"}", requestHeaders)
         }
-        if (rawPath.contains("/persisted/keep-alive") || rawPath.contains("/social/") || rawPath.contains("/index/")) {
-            return responseJson(200, "{}", requestHeaders)
-        }
-
-        if (rawPath == "/" || rawPath == "/index.html" || rawPath.startsWith("/play") || rawPath.startsWith("/game") || rawPath.startsWith("/worlds")) {
-            if (!rawPath.substringAfterLast('/').contains('.') || rawPath.endsWith(".html")) {
-                return responseBytes("text/html", indexHtmlBytes, 200, "OK", false, requestHeaders)
-            }
-        }
-
-        // Android Uri.getPath() is already percent-decoded; avoid double-decoding.
-        val cleanRel = rawPath.trimStart('/')
-        if (cleanRel.split('/').any { it == ".." }) {
-            return responseBytes("text/plain", "Forbidden".toByteArray(), 403, "Forbidden", false, requestHeaders)
-        }
-        val directAsset = "bloxd/$cleanRel"
-        responseAsset(directAsset, guessMime(cleanRel), true, requestHeaders)?.let { return it }
-
-        if (cleanRel.startsWith("sounds/generatedSprites/")) {
-            val baseSound = cleanRel.substringAfterLast('/').substringBefore('.') + ".ogg"
-            responseAsset("bloxd/sounds/generatedSprites/$baseSound", "audio/ogg", true, requestHeaders)?.let { return it }
-        }
-
-        if (cleanRel.startsWith("textures/games/")) {
-            val parts = cleanRel.split('/')
-            if (parts.size >= 3) {
-                gameThumbByFolder[parts[2]]?.let { match ->
-                    responseAsset(match, guessMime(match), true, requestHeaders)?.let { return it }
-                }
-            }
-            return responseBytes("image/jpeg", fallbackThumbBytes, 200, "OK", true, requestHeaders)
-        }
-
-        if (cleanRel.endsWith(".css")) {
-            return responseBytes("text/css", ByteArray(0), 200, "OK", false, requestHeaders)
-        }
-        if (cleanRel.endsWith(".png") || cleanRel.endsWith(".jpg") || cleanRel.endsWith(".webp")) {
-            return if (dioritePngBytes.isNotEmpty()) {
-                responseBytes("image/png", dioritePngBytes, 200, "OK", true, requestHeaders)
-            } else {
-                responseBytes("image/jpeg", fallbackThumbBytes, 200, "OK", true, requestHeaders)
-            }
-        }
-        if (cleanRel.endsWith(".mp3") || cleanRel.endsWith(".ogg") || cleanRel.endsWith(".wav")) {
-            return responseAsset("bloxd/sounds/generatedSprites/step.ogg", "audio/ogg", true, requestHeaders)
-                ?: responseBytes("audio/ogg", ByteArray(0), requestHeaders = requestHeaders)
-        }
-        if (cleanRel.endsWith(".chunk.js") || cleanRel.endsWith(".js")) {
-            return responseBytes("text/plain", "Not found".toByteArray(), 404, "Not Found", false, requestHeaders)
-        }
-        return responseJson(200, "{}", requestHeaders)
     }
 }

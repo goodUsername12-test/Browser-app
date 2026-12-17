@@ -44,6 +44,8 @@ class LocalBloxdActivity : Activity() {
     private var rendererRecoveryCount: Int = 0
     private var backCallback: Any? = null
 
+    private val link by lazy { DeviceLink(this) { webView } }
+    private lateinit var setup: ClientSetup
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -53,7 +55,21 @@ class LocalBloxdActivity : Activity() {
         val isDebuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         runCatching { WebView.setWebContentsDebuggingEnabled(isDebuggable) }
 
-        assetServer = LocalBloxdAssetServer(applicationContext)
+        setup = ClientSetup(this) { pack -> startClient(pack) }
+        setup.load()
+    }
+
+    @Deprecated("Android document picker callback")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 151) {
+            val uri = data?.data
+            if (resultCode == RESULT_OK && uri != null) setup.load(uri) else finish()
+        }
+    }
+
+    private fun startClient(pack: ClientPack) {
+        assetServer = LocalBloxdAssetServer(applicationContext, pack)
         configureOfflineServiceWorkerController()
         NativeBloxdBridge.boostAsync()
 
@@ -67,13 +83,11 @@ class LocalBloxdActivity : Activity() {
             backCallback = runCatching { Api33BackHelper.register(this) { handleBackNavigation() } }.getOrNull()
         }
 
-        currentUrl = savedInstanceState?.getString("fable_current_url")
-            ?.takeIf { isAllowedBloxdUrl(it) }
-            ?: resolveStartUrl(intent)
-
+        currentUrl = "https://bloxd.io/"
         val wv = createAndAttachWebView(root)
         Log.i(TAG, "Loading offline Bloxd URL: $currentUrl (cpp=${NativeBloxdBridge.hasCpp}, rust=${NativeBloxdBridge.hasRust})")
         wv.loadUrl(currentUrl)
+        reviewInvitation(intent)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -132,7 +146,7 @@ class LocalBloxdActivity : Activity() {
                 // (calling setBlockNetworkLoads(false) throws SecurityException on Android).
                 // Chromium invokes shouldInterceptRequest() before applying the network block.
                 blockNetworkLoads = true
-                cacheMode = WebSettings.LOAD_DEFAULT
+                cacheMode = WebSettings.LOAD_NO_CACHE
                 useWideViewPort = true
                 loadWithOverviewMode = true
                 setSupportZoom(false)
@@ -146,6 +160,7 @@ class LocalBloxdActivity : Activity() {
 
             addJavascriptInterface(NativeBloxdBridge.JsBridge(applicationContext), "FableLocalNative")
 
+            addJavascriptInterface(link, "DeviceLink")
             webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(
                     view: WebView?,
@@ -176,8 +191,7 @@ class LocalBloxdActivity : Activity() {
                     val uri = request?.url ?: return false
                     val scheme = uri.scheme?.lowercase().orEmpty()
                     val host = uri.host?.lowercase().orEmpty()
-                    val allowed = (scheme == "https" || scheme == "http") &&
-                        (host == "bloxd.io" || host.endsWith(".bloxd.io") || host == "localhost")
+                    val allowed = scheme == "https" && host == "bloxd.io" && uri.userInfo == null && uri.port in listOf(-1, 443)
                     if (allowed) {
                         currentUrl = uri.toString()
                         return false
@@ -244,6 +258,7 @@ class LocalBloxdActivity : Activity() {
                     val container = rootLayout
                     if (!isFinishing && !isDestroyed && container != null && rendererRecoveryCount < MAX_RENDERER_RECOVERIES) {
                         rendererRecoveryCount += 1
+                        link.disconnect()
                         val fresh = createAndAttachWebView(container)
                         fresh.loadUrl(currentUrl)
                     }
@@ -288,36 +303,19 @@ class LocalBloxdActivity : Activity() {
         runCatching { wv.destroy() }
     }
 
-    override fun onNewIntent(intent: Intent?) {
+    private fun reviewInvitation(incoming: Intent?) {
+        if (incoming?.data?.scheme == "bloxd-local") {
+            val text = incoming.dataString ?: return
+            incoming.data = null
+            link.offer(text)
+        }
+    }
+    override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent != null) {
-            setIntent(intent)
-            val url = resolveStartUrl(intent)
-            currentUrl = url
-            Log.i(TAG, "Navigating offline Bloxd URL: $url")
-            webView?.loadUrl(url)
-        }
+        setIntent(intent)
+        if (webView != null) reviewInvitation(intent)
     }
-
-    private fun isAllowedBloxdUrl(raw: String?): Boolean {
-        if (raw.isNullOrBlank()) return false
-        val uri = runCatching { Uri.parse(raw.trim()) }.getOrNull() ?: return false
-        val scheme = uri.scheme?.lowercase() ?: return false
-        val host = uri.host?.lowercase() ?: return false
-        return scheme == "https" && (host == "bloxd.io" || host.endsWith(".bloxd.io"))
-    }
-
-    private fun resolveStartUrl(intent: Intent?): String {
-        val extraUrl = intent?.getStringExtra("bloxd_url")?.trim()
-        if (isAllowedBloxdUrl(extraUrl)) {
-            return extraUrl!!
-        }
-        val data = intent?.data
-        if (data != null && isAllowedBloxdUrl(data.toString())) {
-            return data.toString()
-        }
-        return "https://bloxd.io/local26/home.html"
-    }
+    private fun isAllowedBloxdUrl(raw: String?): Boolean = raw?.startsWith("https://bloxd.io/") == true
 
     private fun applyMaxRefreshRate() {
         runCatching {
@@ -377,26 +375,14 @@ class LocalBloxdActivity : Activity() {
             finish()
             return
         }
-        if (wv.url == "https://bloxd.io/local26/home.html") {
-            wv.evaluateJavascript("!!(window.Local26 && window.Local26.back && window.Local26.back())") { handled ->
-                if (handled != "true" && webView === wv && !isFinishing) {
-                    if (wv.canGoBack()) wv.goBack() else finish()
-                }
-            }
-        } else if (wv.canGoBack()) {
-            wv.goBack()
-        } else {
-            finish()
-        }
+        link.menu { if (wv.canGoBack()) wv.goBack() else finish() }
     }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() = handleBackNavigation()
 
     override fun onPause() {
-        if (webView?.url == "https://bloxd.io/local26/home.html") {
-            webView?.evaluateJavascript("window.Local26 && window.Local26.background && window.Local26.background()", null)
-        }
+        webView?.evaluateJavascript("window.DeviceRoom?.save()", null)
         NativeBloxdBridge.flushNowBlocking(applicationContext, 1500L)
         NativeBloxdBridge.relaxAsync()
         webView?.onPause()
@@ -412,6 +398,8 @@ class LocalBloxdActivity : Activity() {
     }
 
     override fun onDestroy() {
+        link.close()
+        if (::setup.isInitialized) setup.close()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             backCallback?.let { cb ->
                 runCatching { Api33BackHelper.unregister(this, cb) }

@@ -1386,10 +1386,10 @@
     const terrain=opts.terrain;
     const december = opts.client === 'december';
     if (december && !terrain) throw Error('The December service requires the supplied generator');
-    const status = { withheld: new Set(), sentChunks: 0, roomAccepted: false, generationError: false };
+    const status = { motionFrames:0,positionSaves:0,saveFailed:false,requested:0,coalesced:0,peak:0,overload:0,withheld: new Set(), sentChunks: 0, roomAccepted: false, generationError: false };
     // Only route payloads with an observed positive signal from the supplied December receiver.
     // The receiver interprets a wire type before passing a logical event to its UI.
-    const verifiedTypes = new Map([[1,72],[106,90],[107,19],[105,73],[18,8],[24,114]]);
+    const verifiedTypes = new Map([[1,72],[106,90],[107,19],[105,73],[18,51],[24,114],[81,107],[64,40],[91,39]]);
     function decemberFrame(socket, input) {
       if (!december || socket._isSocial || (input[0] !== 13 && input[0] !== 17)) return input;
       const local = input[1];
@@ -1723,11 +1723,133 @@
       }
     }
 
+    // In the December client an unsolicited chunk is counted as received but
+    // discarded. Resolve only local, qualified coordinates that it has asked for.
+    // The previously bundled field schema is still valid for this request.
+    // Movement belongs to the bundled simulation. Store the last safe stand, not
+    // the origin-relative pose and never a stale guest's display coordinates.
+    const inRoom = (x,y,z) => [x,y,z].every(Number.isFinite) &&
+      Math.abs(x)<=32768 && Math.abs(z)<=32768 && y>=-60 && y<=250;
+    function safeStand(w,x,y,z){
+      if (!inRoom(x,y,z) || Math.abs(y-Math.round(y))>.001) return false;
+      const base=Math.round(y);
+      const ground=terrain.block(w,Math.floor(x),base-1,Math.floor(z));
+      if (!Number.isInteger(ground)||!isSolidBlock(ground)) return false;
+      for (const px of [Math.floor(x-.29),Math.floor(x+.29)]) {
+        for (const pz of [Math.floor(z-.29),Math.floor(z+.29)]) {
+          for (const py of [base,base+1]) {
+            const id=terrain.block(w,px,py,pz);
+            if (!Number.isInteger(id) || isSolidBlock(id)) return false;
+          }
+        }
+      }
+      return true;
+    }
+    function readMotion(bytes){
+      if (bytes.length<144 || bytes.length>192 || bytes[0]!==17 || bytes[1]!==205 || bytes[2]!==10 || bytes[3]!==38) return null;
+      try {
+        const data = new Uint8Array(bytes.length-4);
+        for(let i=0;i<data.length;i++)data[i]=bytes[i+4]^(3*data.length+i)^33;
+        const end=data.length-4;
+        if(data[end]!==0||data[end+1]!==4||data[end+2]!==118||data[end+3]!==50) return null;
+        const codec=c2sCodecs.get('111');
+        const {value:v,consumed}=codec.decodeWithConsumption(data.subarray(0,end),0);
+        if(consumed!==end||![v.vR,v.bR,v.HQ].every(a=>a.length===3&&a.every(Number.isFinite)) ||
+           !v.HQ.every(x=>Number.isInteger(x)&&Math.abs(x)<=65536)||
+           ![v.RP,v.loF,v.FQ,v.xR,v.Av,v.Tv,v.Qv].every(Number.isFinite)||
+           !Number.isSafeInteger(v.gR)||v.pY!==''||Math.abs(v.FQ)>128) return null;
+        const canon=codec.encode(v);if(canon.length!==end||canon.some((b,i)=>b!==data[i]))return null;
+        const x=v.Av+v.HQ[0],y=v.Tv+v.HQ[1],z=v.Qv+v.HQ[2];
+        if (!inRoom(x,y,z))return null;
+        return {x,y,z, yaw:v.RP, pitch:v.loF};
+      } catch(_){ return null; }
+    }
+    async function flushOne(s){
+      if (!s.dirty || s.guest || s.eId!=='1' || s.ws._session!==s || !s.joined) return;
+      if (s.saveTimer) {clearTimeout(s.saveTimer);s.saveTimer=null;}
+      s.dirty=false;
+      const result=await persistWorld(s.world,s);
+      if(s.ws._session!==s)return;
+      if (!result) {s.dirty=true;status.saveFailed=true;return;}
+      status.saveFailed=false;status.positionSaves++;
+    }
+    function rememberStand(s,p){
+      if (s.guest || s.eId!=='1' || s.ws._session!==s || !s.joined) return;
+      status.motionFrames++;
+      if(s.chunks.delivered===0 || !safeStand(s.world,p.x,p.y,p.z))return;
+      const y=Math.round(p.y);
+      if(s.x===p.x && s.y===y && s.z===p.z && s.xRotation===p.yaw && s.yRotation===p.pitch && !s.dirty && !status.saveFailed)return;
+      s.x=p.x;s.y=y;s.z=p.z;s.xRotation=p.yaw;s.yRotation=p.pitch;
+      // Do not patch the stock simulation back with a stale position.
+      s.dirty=true;
+      if (!s.saveTimer) s.saveTimer=setTimeout(()=>{s.saveTimer=null;flushOne(s);},2000);
+    }
+    function flushLocal(){
+      const writes=[];
+      for(const w of worlds.values())for(const s of w.sessions.values())if(s.dirty)writes.push(flushOne(s));
+      return Promise.all(writes);
+    }
+
+    function localChunkRequest(bytes) {
+      if (bytes.length < 24 || bytes.length > 112 || bytes[0] !== 17 ||
+          bytes[1] !== 205 || bytes[2] !== 122 || bytes[3] !== 38) return null;
+      const size = bytes.length - 4;
+      const payload = new Uint8Array(size);
+      for (let k = 0; k < size; k++) payload[k] = bytes[k+4] ^ (3*size+k) ^ 33;
+      try {
+        const codec = c2sCodecs.get('103');
+        const {value:v, consumed} = codec.decodeWithConsumption(payload,0);
+        if (consumed !== size || !v || !/^(?:-?(?:0|[1-9]\d{0,4})\|){3}overworld$/.test(v.iH) ||
+            (v.JsF !== null && !Number.isSafeInteger(v.JsF)) ||
+            (v.ff !== null && !/^[0-9a-f]{32}$/.test(v.ff)) ||
+            !/^[a-zA-Z0-9_-]{0,18}$/.test(v.Tf) || !Number.isSafeInteger(v.Af)) return null;
+        const pos = v.iH.split('|',3).map(Number);
+        if (pos.some(n=>Math.abs(n)>65535) || pos.join('|')+'|overworld' !== v.iH) return null;
+        const canonical = codec.encode(v);
+        if (canonical.length !== size || canonical.some((b,i)=>b!==payload[i])) return null;
+        return {key:v.iH, pos};
+      } catch (_) { return null; }
+    }
+
+    function streamTerrain(session, request) {
+      const q = session.chunks;
+      if (!q || !session.joined || q.closed) return;
+      if (q.keys.has(request.key)) { status.coalesced++; return; }
+      if (q.keys.size >= 192) { status.overload++; session.ws.close(1013,'Terrain queue full'); return; }
+      q.keys.add(request.key);q.wait.push(request);status.requested++;
+      status.peak = Math.max(status.peak,q.keys.size);
+      function active(){ return !q.closed && session.joined && session.ws._session === session && session.ws.readyState === 1; }
+      function pump(){
+        while (active() && q.busy < 4 && q.wait.length) {
+          const {pos,key} = q.wait.shift();
+          q.busy++;
+          (async()=>{
+            try {
+              const bytes=await terrain.chunk(session.world,...pos,rleEncode);
+              if (!active()) return;
+              q.delivered++;
+              sendS2C(session,op.db||24,{W9:key,ci:false,q_:bytes,sharedBlockData:null,F_:null,Sf:null});
+            } catch (_) {
+              if (active()) {status.generationError=true;session.ws.close(1011,'Local terrain generation failed');}
+            } finally {
+              q.keys.delete(key);q.busy--;if (active()) pump();
+            }
+          })();
+        }
+      }
+      pump();
+    }
+
     function sendS2C(session, opcode, payload) {
       const codec = s2cCodecs.get(String(opcode));
       if (codec) {
         const avroBytes = codec.encode(payload);
-        session.deliverFrame(buildRoomDataBytesFrame(rt, opcode, avroBytes));
+        if (december && opcode === 91) {
+          // The supplied receiver expects the local revision after the inventory flag.
+          const snapshot = new Uint8Array(avroBytes.length + 1);
+          snapshot.set(avroBytes);
+          session.deliverFrame(buildRoomDataBytesFrame(rt, opcode, snapshot));
+        } else session.deliverFrame(buildRoomDataBytesFrame(rt, opcode, avroBytes));
       } else {
         session.deliverFrame(buildRoomDataFrame(rt, opcode, payload));
       }
@@ -3014,13 +3136,27 @@
         if (this._deviceVisitor && !world.sessions.size) throw Error('Host left');
         const eId = world.sessions.size === 0 ? '1' : String(++nextEntityNum);
         const savedP = eId === '1' ? world.savedPlayer : null;
+        let restored = savedP;
+        if (december && savedP) {
+          const {x,y,z}=savedP;
+          restored=null;
+          if (inRoom(x,y,z) && typeof terrain.read==='function') {
+            // Check the actual terrain before restoring. Do not treat a cache miss as air.
+            const keys = new Set();
+            for (const px of [x-.29,x+.29])for(const pz of [z-.29,z+.29])for(const py of [y-1,y+1]) keys.add([px>>5,py>>5,pz>>5].join('|'));
+            for (const key of keys) await terrain.read(world,...key.split('|').map(Number));
+            if (safeStand(world,x,y,z)) restored=savedP;
+            if (this.readyState!==LocalWebSocket.OPEN) return;
+            if (world.sessions.size!==0) throw Error('Local owner joined during restore');
+          }
+        }
 
         const entity = new rt.EntityState();
         entity.type = 'Player';
         entity.name = this._deviceVisitor || persistedPlayerName;
-        entity.x = savedP && Number.isFinite(savedP.x) ? savedP.x : (world.spawn || DEFAULT_SPAWN)[0];
-        entity.y = savedP && Number.isFinite(savedP.y) ? savedP.y : (world.spawn || DEFAULT_SPAWN)[1];
-        entity.z = savedP && Number.isFinite(savedP.z) ? savedP.z : (world.spawn || DEFAULT_SPAWN)[2];
+        entity.x = restored && Number.isFinite(restored.x) ? restored.x : (world.spawn || DEFAULT_SPAWN)[0];
+        entity.y = restored && Number.isFinite(restored.y) ? restored.y : (world.spawn || DEFAULT_SPAWN)[1];
+        entity.z = restored && Number.isFinite(restored.z) ? restored.z : (world.spawn || DEFAULT_SPAWN)[2];
         entity.xRotation = (savedP && Number.isFinite(savedP.xRotation)) ? savedP.xRotation : 0;
         entity.yRotation = (savedP && Number.isFinite(savedP.yRotation)) ? savedP.yRotation : 0;
 
@@ -3103,11 +3239,18 @@
         if (!session) return;
         const world = session.world;
         if (december) {
-          // Until the current request formats are verified, do not route December bytes
-          // through legacy edit, inventory or code handlers that may modify a save.
+          // Dispatch only explicitly recognized local records, never legacy mutations.
           const incoming = ArrayBuffer.isView(rawData) ? new Uint8Array(rawData.buffer,rawData.byteOffset,rawData.byteLength) : rawData instanceof ArrayBuffer ? new Uint8Array(rawData) : null;
           if (!incoming || !incoming.length) return;
           if (incoming[0] === PROTOCOL.LEAVE_ROOM) { this.close(1000, 'Client left room'); return; }
+          if (session.joined && incoming[0] === 17) {
+            if (incoming[2]===10 && incoming[3]===38 && !session.guest) {
+              const motion=readMotion(incoming);
+              if (motion) { rememberStand(session,motion);return; }
+            }
+            const chunk = localChunkRequest(incoming);
+            if (chunk) {streamTerrain(session,chunk);return;}
+          }
           if (incoming.length !== 1 || incoming[0] !== PROTOCOL.JOIN_ROOM) { status.unsupportedRequests = (status.unsupportedRequests || 0)+1; return; }
         }
         const decoded = decodeClientWireFrame(rt, c2sCodecs, rawData, {
@@ -3118,7 +3261,8 @@
         if (decoded.kind === 'join_ack') {
           if (session.joined) return;
           session.joined = true;
-          if (!session.guest) { status.roomAccepted = true;status.sentChunks = 0;status.generationError = false;status.withheld.clear(); }
+          if (december) session.chunks = {keys:new Set(),wait:[],busy:0,delivered:0,closed:false};
+          if (!session.guest) { status.positionSaves=status.motionFrames=0;status.saveFailed=false;status.roomAccepted = true;status.requested=status.peak=status.overload=status.coalesced=status.unsupportedRequests=0;status.sentChunks = 0;status.generationError = false;status.withheld.clear(); }
           if (typeof window !== 'undefined') {
             window.__fableRuntimeStats = window.__fableRuntimeStats || { errors: 0, wsJoins: 0 };
             window.__fableRuntimeStats.wsJoins = (window.__fableRuntimeStats.wsJoins || 0) + 1;
@@ -3129,10 +3273,20 @@
           session.deliverFrame(buildRoomStateFrame(fullState));
           // Send initialization burst
           sendS2C(session, op.sc || 1, buildClientOptions(world.gameMode, world.modeRaw, world.peaceful));
-          sendS2C(session, op.Tb || 64, { aE: session.eId, qE: session.cipherAdjustments.slice() });
+          if (december) {
+            // The December join record continues after the entity ID and its empty
+            // local array. The legacy record stops too early. Use local defaults:
+            // integer 0, two false flags, absent pair, absent string. No account data.
+            const id = s2cCodecs.get('64').encode({aE: session.eId, qE: []});
+            const player = new Uint8Array(id.length + 5);
+            player.set(id);
+            session.deliverFrame(buildRoomDataBytesFrame(rt, 64, player));
+          } else {
+            sendS2C(session, op.Tb || 64, { aE: session.eId, qE: session.cipherAdjustments.slice() });
+          }
           if (terrain) {
             // December map settings: bool, optional seed, empty fixed prefabs, no custom layers, bool.
-            const base=s2cCodecs.get('56').encode({FE:false,pE:world.seed,Bk:[],ck:null});
+            const base=s2cCodecs.get('56').encode({FE:december,pE:world.seed,Bk:[],ck:null});
             const map=new Uint8Array(base.length+1);map.set(base);
             session.deliverFrame(buildRoomDataBytesFrame(rt,81,map));
           } else sendS2C(session, op.oc || 56, { FE: false, pE: world.seed, Bk: [], ck: null });
@@ -3156,21 +3310,6 @@
           broadcastPatch(world);
           // The direct client initializes spawn and camera before the first save.
           if (!world.worldId.startsWith('local26:')) persistWorld(world, session);
-          if (december) {
-            // Preload a bounded 3x3 column around the player's actual saved location.
-            // Do not infer playable state from a successful WebSocket handshake.
-            const cx = Math.floor(session.x/32), cy = Math.floor(session.y/32), cz = Math.floor(session.z/32);
-            const positions = [[0,0],[0,1],[1,0],[0,-1],[-1,0],[1,1],[1,-1],[-1,-1],[-1,1]];
-            (async () => {
-              for (const dy of [0,-1,1]) for (const [dx,dz] of positions) {
-                if (this._session !== session || !session.joined) return;
-                const w = [cx+dx,cy+dy,cz+dz];
-                const bytes = await terrain.chunk(world,...w,rleEncode);
-                if (this._session !== session || !session.joined) return;
-                sendS2C(session,op.db||24,{W9:w.join('|'),ci:false,q_:bytes,sharedBlockData:null,F_:null,Sf:null});
-              }
-            })().catch(() => {if (this._session === session) { status.generationError=true; this.close(1011,'Cannot prepare the original terrain'); }});
-          }
           return;
         }
         if (decoded.kind === 'leave') {
@@ -3191,6 +3330,8 @@
         const session = this._session;
         if (session) {
           const world = session.world;
+          if (session.saveTimer) {clearTimeout(session.saveTimer);session.saveTimer=null;}
+          if (session.chunks) { session.chunks.closed=true;session.chunks.wait.length=0;session.chunks.keys.clear(); }
           if (!session.guest) status.roomAccepted = false;
           for (const docKey of session.joinedDocs) {
             const set = world.codePeers.get(docKey);
@@ -3198,6 +3339,7 @@
           }
           session.joinedDocs.clear();
           persistWorld(world, session);
+          session.joined=false;
           world.sessions.delete(session.sessionId + ':' + session.eId);
           world.state.entities.delete(session.eId);
           broadcastPatch(world);
@@ -3258,6 +3400,7 @@
       s2cCodecs,
       c2sCodecs,
       LocalWebSocket,
+      flushLocal,
       roomStatus() { return {...status, withheld: Array.from(status.withheld)}; },
       setPlayerName,
       getPlayerName: () => persistedPlayerName,
@@ -3453,6 +3596,9 @@
 
       if(!window.originalTerrain || !window.installDeviceRoom || !mainSrc)throw Error('Missing December integration');
       const engine = await createLocalBloxdEngine({protocolMap,worldMeta,terrain:window.originalTerrain,client:'december'});
+      const checkpoint = () => { engine.flushLocal().catch(()=>console.warn('[LOCAL] Checkpoint unavailable')); };
+      window.addEventListener('pagehide',checkpoint);
+      document.addEventListener('visibilitychange',()=>{if(document.hidden)checkpoint();});
       window.__localRoomStatus = engine.roomStatus;
       window.__fableLocalEngine = engine;
       window.__fableSetPlayerName = (name) => engine.setPlayerName(name);

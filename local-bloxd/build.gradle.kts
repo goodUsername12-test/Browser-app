@@ -50,8 +50,8 @@ android {
         minSdk = 26
         targetSdk = 35
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 8
-        versionName = "1.5.3-preview"
+        versionCode = 13
+        versionName = "1.5.8-preview"
 
         externalNativeBuild {
             cmake {
@@ -276,7 +276,7 @@ if (System.getenv("GITHUB_ACTIONS") == "true" &&
                     check(p.waitFor() == 0) { "$tool failed: $text" }
                     return text
                 }
-                for (edition in listOf("offline", "wifi")) {
+                for (edition in listOf("wifi")) {
                     val apk = generated.get().dir("$edition/$kind").asFile
                         .listFiles().orEmpty().single { it.name.endsWith("arm64-v8a-$kind.apk") }
                     ZipFile(apk).use { zip ->

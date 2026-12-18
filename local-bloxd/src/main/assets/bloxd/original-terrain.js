@@ -38,7 +38,7 @@
       if(pending.size>=256)throw Error('Generation queue full');
       const task=(async()=>{
         await (loading||=init().catch(e=>{loading=null;throw e;}));
-        if(w.seed!==seed){worker.postMessage({type:'seed',settings:{fD:false,BD:w.seed,zD:[],SD:null,su:false}});seed=w.seed;}
+        if(w.seed!==seed){worker.postMessage({type:'seed',settings:{fD:true,BD:w.seed,zD:[],SD:null,su:false}});seed=w.seed;}
         const id=++ticket,bytes=new ArrayBuffer(8192),result=wait(id);
         try{worker.postMessage({type:'generate',ticket:id,x:x*32,y:y*32,z:z*32,bytes},[bytes]);}catch(e){failure(e);}
         const val=await result;cache.set(k,val);if(cache.size>192)cache.delete(cache.keys().next().value);return val;

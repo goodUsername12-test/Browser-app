@@ -23,7 +23,8 @@
     }
     function Socket(url,protocols){
       const address=new URL(url,'wss://bloxd.io/');
-      if(!/^wss?:$/.test(address.protocol)||!(address.hostname==='bloxd.io'||address.hostname.endsWith('.bloxd.io')))throw Error('Only on-device game rooms are available');
+      const device=address.origin==='wss://rooms.local.invalid' && !address.username && !address.password;
+      if(!device && (!/^wss?:$/.test(address.protocol)||!(address.hostname==='bloxd.io'||address.hostname.endsWith('.bloxd.io'))))throw Error('Only on-device game rooms are available');
       if(social(url))return new Local(url,protocols);
       if(role==='guest')return new Peer(url,protocols);
       const socket=new Local(url,protocols);current=socket;

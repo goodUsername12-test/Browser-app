@@ -24,7 +24,7 @@ class LocalBloxdAssetServer(context: Context, private val pack: ClientPack) {
         if (NativeBloxdBridge.persistedPlayerName.isEmpty()) {
             NativeBloxdBridge.updatePlayerName(appContext, "Player " + localId.take(6))
         }
-        existingFiles = setOf("local-device.js", "peer.js", "original-terrain.js", "local_bloxd_engine.js",
+        existingFiles = setOf("local-device.js", "device-services.mjs", "peer.js", "original-terrain.js", "local_bloxd_engine.js",
             "bloxd_protocol_map.json", "bloxd_world_meta.json", "static/js/7rp1w.156.69c43f4d.chunk.js").map { "bloxd/$it" }.toSet()
     }
     private fun deviceProfile(): String = JSONObject().apply {
@@ -274,7 +274,7 @@ class LocalBloxdAssetServer(context: Context, private val pack: ClientPack) {
         if (method == "GET" || method == "HEAD") {
             val page = host == "bloxd.io" && (mainFrame || ClientRoutes.action(rawPath) == null)
             val target = if (page) "index.html" else ClientRoutes.asset(rel)
-            pack.read(target)?.let { return responseBytes(guessMime(target), it, 200, "OK", false, requestHeaders) }
+            ClientRoutes.readForDevice(pack, target)?.let { return responseBytes(guessMime(target), it, 200, "OK", false, requestHeaders) }
             responseAsset("bloxd/$target", guessMime(target), false, requestHeaders)?.let { return it }
         }
         if (rawPath.endsWith("/index/name/update")) {

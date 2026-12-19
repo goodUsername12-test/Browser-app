@@ -1,6 +1,39 @@
 package com.fable.localbloxd;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+
 public final class ClientRoutes {
     private ClientRoutes() {}
+    // Only used by the local WebView after ClientPack has verified the entire archive.
+    private static final String ROOT = "static/js/";
+    private static final String MAIN = ROOT + "awn0ps.main.888c7eee.js";
+    private static final String MENU = ROOT + "awn0ps.169.6ab20b44.chunk.js";
+    private static final String PLAY = ROOT + "awn0ps.wasmPlay.d50a965a.chunk.js";
+    private static final String SOURCE = "device-source/";
+    private static final byte[] POST_IMPORT =
+        "\nimport { devicePost as fetch } from '/device-services.mjs';\n".getBytes(StandardCharsets.UTF_8);
+
+    public static byte[] readForDevice(ClientPack pack, String target) throws IOException {
+        if (target.startsWith(SOURCE)) {
+            String source = target.substring(SOURCE.length());
+            return MENU.equals(source) || PLAY.equals(source) ? pack.read(source) : null;
+        }
+        if (MENU.equals(target) || PLAY.equals(target)) {
+            // Import the private factories without altering their frozen module table.
+            String body = "import {id,ids,modules as client} from '/" + SOURCE + target + "';\n" +
+                "import {bindDeviceServices} from '/device-services.mjs';\n" +
+                "export {id,ids};export const modules=bindDeviceServices(id,client);\n";
+            return body.getBytes(StandardCharsets.UTF_8);
+        }
+        byte[] data = pack.read(target);
+        if (!MAIN.equals(target) || data == null) return data;
+        // A module-local import only. The browser's fetch function is never replaced.
+        byte[] result = Arrays.copyOf(data, data.length + POST_IMPORT.length);
+        System.arraycopy(POST_IMPORT, 0, result, data.length, POST_IMPORT.length);
+        return result;
+    }
+
     public static String action(String path) {
         if (path == null || path.length() > 2048 || path.contains("..") || !path.startsWith("/")) return "unavailable";
         int end = path.indexOf('/',1);

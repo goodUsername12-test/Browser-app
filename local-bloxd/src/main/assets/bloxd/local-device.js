@@ -55,15 +55,7 @@
     }
     const tag=native.stagePostBody(String(value));if(!tag)throw Error('Cannot stage offline request');return tag;
   }
-  const original=window.fetch.bind(window);
-  window.fetch=async(input,init)=>{
-    const target=input instanceof Request?input.url:String(input);
-    if(!gameApi(target))return original(input,init);
-    const req=new Request(input,init);
-    if(req.method!=='POST'||!req.body)return original(req);
-    const bytes=await req.clone().arrayBuffer();if(!bytes.byteLength)return original(req);
-    const headers=new Headers(req.headers);headers.set(postHeader,stage(bytes));return original(new Request(req,{headers}));
-  };
+  // Fetch POST bodies are staged only inside the device entry module.
   const xhr=XMLHttpRequest.prototype,open=xhr.open,send=xhr.send,post=new WeakSet();
   xhr.open=function(method,url,...rest){post.delete(this);if(String(method).toUpperCase()==='POST'&&gameApi(url))post.add(this);return open.call(this,method,url,...rest);};
   xhr.send=function(body){if(post.has(this)&&body!=null&&!(body instanceof FormData)&&!(body instanceof Blob))this.setRequestHeader(postHeader,stage(body));return send.call(this,body);};

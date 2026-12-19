@@ -24,9 +24,13 @@ if (tasks.findByName("testDebugUnitTest") == null) {
 val deviceAssets = tasks.register<Sync>("stageDeviceAssets") {
     from("src/main/assets") {
         include("bloxd/local_bloxd_engine.js", "bloxd/original-terrain.js", "bloxd/local-device.js", "bloxd/peer.js",
-            "bloxd/bloxd_protocol_map.json", "bloxd/bloxd_world_meta.json", "bloxd/static/js/7rp1w.156.69c43f4d.chunk.js")
+            "bloxd/bloxd_protocol_map.json", "bloxd/bloxd_world_meta.json", "bloxd/device-services.mjs",
+            "bloxd/static/js/7rp1w.156.69c43f4d.chunk.js")
     }
-    from("client") { include("December-client.zip") }
+    // CI ships the importer only. The verified pack stays on the user's device.
+    if (System.getenv("GITHUB_ACTIONS") != "true" && project.findProperty("localBloxd.bundleClient") == "true") {
+        from("client") { include("December-client.zip") }
+    }
     into(layout.buildDirectory.dir("deviceAssets"))
 }
 android {
@@ -50,8 +54,8 @@ android {
         minSdk = 26
         targetSdk = 35
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 13
-        versionName = "1.5.8-preview"
+        versionCode = 14
+        versionName = "1.6.0-offline-preview"
 
         externalNativeBuild {
             cmake {
@@ -276,24 +280,34 @@ if (System.getenv("GITHUB_ACTIONS") == "true" &&
                     check(p.waitFor() == 0) { "$tool failed: $text" }
                     return text
                 }
-                for (edition in listOf("wifi")) {
+                for (edition in listOf("offline", "wifi")) {
                     val apk = generated.get().dir("$edition/$kind").asFile
                         .listFiles().orEmpty().single { it.name.endsWith("arm64-v8a-$kind.apk") }
                     ZipFile(apk).use { zip ->
                         val names = zip.entries().asSequence().map { it.name }.toSet()
                         check(names.containsAll(listOf("classes.dex", "AndroidManifest.xml", "assets/bloxd/original-terrain.js",
-                            "assets/bloxd/peer.js", "assets/bloxd/local-device.js", "assets/bloxd/local_bloxd_engine.js")))
-                        check(names.none { it.startsWith("assets/bloxd/local26/") || it.endsWith("December-client.zip") })
+                            "assets/bloxd/peer.js", "assets/bloxd/local-device.js", "assets/bloxd/local_bloxd_engine.js",
+                            "assets/bloxd/device-services.mjs", "assets/bloxd/bloxd_protocol_map.json", "assets/bloxd/bloxd_world_meta.json")))
+                        check(names.none { it.startsWith("assets/bloxd/local26/") || it.startsWith("assets/bloxd/static/js/awn0ps.") ||
+                            it.endsWith("December-client.zip") || it.endsWith(".jks") || it.endsWith(".keystore") })
                     }
                     runSdk("apksigner", "verify", apk.absolutePath)
                     val perms = runSdk("aapt", "dump", "permissions", apk.absolutePath)
-                    check(perms.contains("android.permission.INTERNET") == (edition == "wifi"))
-                    check(perms.contains(if (edition == "wifi") "com.fable.localbloxd.wifi" else "com.fable.localbloxd.preview"))
+                    val badging = runSdk("aapt", "dump", "badging", apk.absolutePath)
+                    val pkg = (if (edition == "wifi") "com.fable.localbloxd.wifi" else "com.fable.localbloxd.preview") +
+                        (if (kind == "debug") ".debug" else "")
+                    val launcher = if (edition == "wifi") "Launcher" else "LocalBloxdActivity"
+                    check(badging.contains("package: name='$pkg'")) { "Wrong application ID for $edition/$kind" }
+                    check(badging.contains("launchable-activity: name='com.fable.localbloxd.$launcher'")) { "Wrong launcher for $edition" }
+                    for (permission in listOf("INTERNET", "ACCESS_NETWORK_STATE")) {
+                        check(perms.contains("android.permission.$permission'") == (edition == "wifi")) { "Unexpected $permission for $edition" }
+                    }
                     report.file("permissions-$edition.txt").asFile.writeText(perms)
                     val name = "z-local-bloxd-$edition-arm64-v8a-$kind.apk"
-                    val sha = MessageDigest.getInstance("SHA-256").digest(apk.readBytes()).joinToString("") { "%02x".format(it) }
-                    apk.copyTo(output.file(name).asFile, overwrite = true)
-                    if (kind == "release") apk.copyTo(report.file(name).asFile, overwrite = true)
+                    fun digest(file: File) = MessageDigest.getInstance("SHA-256").digest(file.readBytes()).joinToString("") { "%02x".format(it) }
+                    val sha = digest(apk)
+                    check(digest(apk.copyTo(output.file(name).asFile, overwrite = true)) == sha)
+                    if (kind == "release") check(digest(apk.copyTo(report.file(name).asFile, overwrite = true)) == sha)
                     results.add("$sha  $name")
                     println("Local Bloxd verified contents: $name ${apk.length()} bytes $sha")
                 }

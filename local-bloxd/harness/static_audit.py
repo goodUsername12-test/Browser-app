@@ -43,12 +43,12 @@ check("bloxd/static/js/7rp1w.117.2c551f46.chunk.js" in manifest_entries,
 
 # 3. No window.fetch override anywhere in local-bloxd assets
 for rel in actual_entries:
-    if rel.endswith(".js") or rel.endswith(".html"):
+    if rel.endswith((".js", ".mjs", ".html")):
         full = os.path.join(os.path.dirname(ASSETS), rel)
         txt = open(full, encoding="utf-8", errors="ignore").read()
-        if rel != "bloxd/local-device.js" and re.search(r'(window|globalThis|self)\.fetch\s*=', txt):
+        if re.search(r'(window|globalThis|self)\.fetch\s*=(?!=)', txt):
             check(False, f"Forbidden fetch override in {rel}")
-check(True, "No fetch override outside the device POST adapter")
+check(True, "No browser-global fetch override in Local Bloxd")
 
 stage = open(os.path.join(MOD,"build.gradle.kts")).read().split('tasks.register<Sync>("stageDeviceAssets")')[1].split('android {')[0]
 check('local26/' not in stage and 'local-device.js' in stage and 'original-terrain.js' in stage, 'Scoped asset staging; no replacement client')

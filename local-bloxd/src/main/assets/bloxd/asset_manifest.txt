@@ -4,6 +4,7 @@ bloxd/apple-touch-icon_q4c167347.png
 bloxd/asset_manifest.txt
 bloxd/bloxd_protocol_map.json
 bloxd/bloxd_world_meta.json
+bloxd/device-services.mjs
 bloxd/favicon.svg
 bloxd/halloweenLogo.webp
 bloxd/images/Diorite.png

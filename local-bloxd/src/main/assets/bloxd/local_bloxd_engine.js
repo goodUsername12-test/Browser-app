@@ -1398,7 +1398,7 @@
         status.withheld.add(local);
         return null;
       }
-      const bytes = input.slice(); bytes[1] = mapped;
+      const bytes = new Uint8Array(input); bytes[1] = mapped;
       if (mapped === 114) status.sentChunks++;
       return bytes;
     }
@@ -1514,7 +1514,7 @@
 
       const saved = await persistence.get(`world:${worldId}`);
 
-      const overrides = new Map();
+      const overrides = terrain?.createOverrides?.() ?? new Map();
       if (saved && saved.blockOverrides) {
         for (const [k, v] of Object.entries(saved.blockOverrides)) overrides.set(k, Number(v));
       }
@@ -3205,12 +3205,12 @@
 
       _deliver(u8) {
         if (this.readyState !== LocalWebSocket.OPEN) return;
-        u8 = decemberFrame(this, u8);
-        if (!u8) return;
-        const copy = u8.slice();
-        const data = this.binaryType === 'arraybuffer'
-          ? copy.buffer.slice(copy.byteOffset, copy.byteOffset + copy.byteLength)
-          : copy;
+        const frame = decemberFrame(this, u8);
+        if (!frame) return;
+        // Translated frames already own their buffer. Snapshot all other views
+        // before queuing, so a broadcast cannot alias a different listener.
+        const copy = frame === u8 ? new Uint8Array(u8) : frame;
+        const data = this.binaryType === 'arraybuffer' ? copy.buffer : copy;
         queueMicrotask(() => {
           if (this.readyState === LocalWebSocket.OPEN) {
             this._emit('message', { type: 'message', data, target: this });

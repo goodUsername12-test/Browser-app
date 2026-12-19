@@ -51,9 +51,15 @@ const routes = Object.freeze({
   afterAliasJoinLeft() {}, afterAutoRetryFailed() {}, afterAutoRetryJoined() {},
   afterMatchmade() {}, afterJoined() {}, async waitToRetry() {}
 });
-async function deviceTarget(_unused, place) {
+async function deviceTarget(user, place) {
   validateEndpoint(place.endpoint);
-  const session = world(place.gameNameWithVariation, place.lobbyName);
+  // The text renderer receives this field at attach time. Null means guest;
+  // an omitted field is treated as a string. Never use a display name as an ID.
+  const id = user?.whamm;
+  const session = {
+    ...world(place.gameNameWithVariation, place.lobbyName),
+    playerDbId: typeof id === 'string' && id.length > 0 ? id : null
+  };
   count('deviceTargets');
   return {endpoint: ENDPOINT, roomName: session.gameNameWithVariation, session,
     joinOptions: {lobbyName: session.lobbyName, wasmClient: true}};

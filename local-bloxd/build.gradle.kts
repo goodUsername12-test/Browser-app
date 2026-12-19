@@ -21,6 +21,14 @@ val ciKeystoreFile: File? = ciKeystorePath?.let { File(it) }?.takeIf { it.isFile
 if (tasks.findByName("testDebugUnitTest") == null) {
     tasks.register("testDebugUnitTest") { dependsOn("testOfflineDebugUnitTest", "testWifiDebugUnitTest") }
 }
+// Exercise the offline service contract on the GitHub runner without private assets.
+if (System.getenv("GITHUB_ACTIONS") == "true") {
+    val serviceTests = tasks.register<Exec>("testDeviceServices") {
+        workingDir(projectDir)
+        commandLine("node", "--test", "harness/device-services.test.mjs")
+    }
+    tasks.named("testDebugUnitTest").configure { dependsOn(serviceTests) }
+}
 val deviceAssets = tasks.register<Sync>("stageDeviceAssets") {
     from("src/main/assets") {
         include("bloxd/local_bloxd_engine.js", "bloxd/original-terrain.js", "bloxd/local-device.js", "bloxd/peer.js",
@@ -54,8 +62,8 @@ android {
         minSdk = 26
         targetSdk = 35
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 14
-        versionName = "1.6.0-offline-preview"
+        versionCode = 15
+        versionName = "1.6.1-offline-preview"
 
         externalNativeBuild {
             cmake {

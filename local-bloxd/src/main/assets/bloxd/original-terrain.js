@@ -3,6 +3,37 @@
   const js='/static/js/awn0ps.worldgenWorker.0b750ab0.chunk.js';
   const wasm='/static/media/bloxd_wasm_workers_bg.60aa0ed3565d7a5435cf.wasm';
   const index=(x,y,z)=>((x&31)<<10)+((y&31)<<5)+(z&31);
+  // Preserve the saved Map<"x,y,z", block>. Index only edited voxels, not
+  // complete 64 KiB chunks. The index belongs to a world, not to its seed.
+  class ChunkEdits extends Map {
+    constructor() {
+      super();
+      this.byChunk = new Map();
+    }
+    set(key, id) {
+      const [x,y,z] = key.split(',').map(Number);
+      if (![x,y,z].every(Number.isSafeInteger) || key !== `${x},${y},${z}` ||
+          Math.max(Math.abs(x),Math.abs(y),Math.abs(z)) > 2097151) return this;
+      const bucket = `${x>>5},${y>>5},${z>>5}`;
+      let edits = this.byChunk.get(bucket);
+      if (!edits) this.byChunk.set(bucket, edits = new Map());
+      edits.set(index(x,y,z), id);
+      return super.set(key, id);
+    }
+    delete(key) {
+      if (!super.delete(key)) return false;
+      const [x,y,z] = key.split(',').map(Number);
+      const bucket = `${x>>5},${y>>5},${z>>5}`;
+      const edits = this.byChunk.get(bucket);
+      edits.delete(index(x,y,z));
+      if (!edits.size) this.byChunk.delete(bucket);
+      return true;
+    }
+    clear() {
+      this.byChunk.clear();
+      super.clear();
+    }
+  }
   function unpack(message) {
     const {bytes,len,status}=message;
     if(status!==0||!Number.isInteger(len)||len<34||len>bytes.byteLength)throw Error('Original worker rejected generation');
@@ -45,12 +76,29 @@
       })();pending.set(k,task);try{return await task;}finally{pending.delete(k);}
     }
     function block(w,x,y,z){return w.overrides.get(`${x},${y},${z}`)??cache.get(key(w,x>>5,y>>5,z>>5))?.blocks[index(x,y,z)];}
-    async function chunk(w,x,y,z,encode){const raw=await read(w,x,y,z);let edits=null;
-      for(const [position,id] of w.overrides){const [a,b,c]=position.split(',').map(Number);if(a>>5===x&&b>>5===y&&c>>5===z){edits||=raw.blocks.slice();edits[index(a,b,c)]=id;}}
-      return edits?encode(edits):raw.rle;
+    async function chunk(w,x,y,z,encode){
+      const raw = await read(w,x,y,z);
+      if (!w.overrides.size) return raw.rle;
+      if (w.overrides instanceof ChunkEdits) {
+        const edits = w.overrides.byChunk.get(`${x},${y},${z}`);
+        if (!edits) return raw.rle;
+        const blocks = raw.blocks.slice();
+        for (const [offset,id] of edits) blocks[offset] = id;
+        return encode(blocks);
+      }
+      // A plain Map is still accepted by existing service consumers.
+      let blocks = null;
+      for (const [position,id] of w.overrides) {
+        const [a,b,c] = position.split(',').map(Number);
+        if (a>>5===x && b>>5===y && c>>5===z) {
+          blocks ||= raw.blocks.slice();
+          blocks[index(a,b,c)] = id;
+        }
+      }
+      return blocks ? encode(blocks) : raw.rle;
     }
     async function spawnPoint(w){let empty=0;for(let cy=2;cy>=-4;cy--){await read(w,0,cy,0);for(let y=cy*32+31;y>=cy*32;y--){const id=block(w,16,y,16);if(id===0){empty++;continue;}if(empty>=3)return [16.5,y+1.1,16.5];empty=0;}}throw Error('No safe spawn in the generated column');}
-    return {read,chunk,block,spawnPoint,close:()=>{failure(Error('Closed'));cache.clear();}};
+    return {read,chunk,block,spawnPoint,createOverrides:()=>new ChunkEdits(),close:()=>{failure(Error('Closed'));cache.clear();}};
   }
   if(typeof module!=='undefined'&&module.exports){module.exports={service,unpack,index};return;}
   root.originalTerrain=service(url=>new Worker(url,{type:'module',name:'Room world generation'}),async url=>{const r=await fetch(url);if(!r.ok)throw Error('Missing worker WebAssembly');return WebAssembly.compile(await r.arrayBuffer());});
